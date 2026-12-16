@@ -203,7 +203,14 @@ import { MotionEditorDrawer } from './MotionEditorDrawer';
 import { RetouchModalTab, VisualTextRetouchModal } from './VisualTextRetouchModal';
 import { QualityAuditModal } from './QualityAuditModal';
 import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
-import { LiveDocumentaryPlayerModal } from './LiveDocumentaryPlayerModal';
+import { useLiveStudioAudio } from './useLiveStudioAudio';
+import {
+  loadLiveLayers,
+  saveLiveLayers,
+  toggleLiveLayer,
+  type LiveLayerKey,
+  type LiveLayerState,
+} from '../utils/livePlayerMath';
 import { SceneSfxPopover } from './SceneSfxPopover';
 import {
   MotionAtmosphereChoice,
@@ -235,6 +242,17 @@ import {
   type SceneSaveFeedbackState,
 } from '../utils/sceneMediaReplace';
 
+
+// v5.1.0: Unified Live Studio Player — selectable preview layers (Apple-style tactile check chips)
+const LIVE_LAYER_CHIPS: ReadonlyArray<{ key: LiveLayerKey; emoji: string; label: string; hint: string }> = [
+  { key: 'music', emoji: '🎵', label: 'Müzik', hint: 'Proje fon müziğini (BGM) önizlemede çal' },
+  { key: 'sfx', emoji: '🔊', label: 'Ses Efektleri', hint: 'Sahne SFX\'lerini önizlemede çal' },
+  { key: 'vfx', emoji: '✨', label: 'Görsel Efektler', hint: 'Atmosfer VFX + renk atmosferi önizlemesi' },
+  { key: 'animations', emoji: '🎬', label: 'Animasyonlar', hint: 'Animasyon sahnelerinde render edilmiş .mp4 yerine ham arka planı göster/gizle' },
+  { key: 'chapters', emoji: '🏷️', label: 'Bölüm Başlığı', hint: 'Bölüm başlıklarını önizlemede göster' },
+  { key: 'subtitles', emoji: '📝', label: 'Altyazılar', hint: 'Kinetik + seçme .SRT altyazılarını önizlemede göster' },
+];
+const LIVE_PLAYBACK_RATES = [1, 1.25, 1.5] as const;
 interface Step2TimelineProps {
   projectSlug: string;
   motionThemeId?: MotionThemeId;
@@ -1062,8 +1080,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [animFingerprintStatus, setAnimFingerprintStatus] =
     useState<ProjectAnimationsFingerprintResponse | null>(null);
   const [isCheckingAnimFingerprint, setIsCheckingAnimFingerprint] = useState(false);
-  const [livePlayerOpen, setLivePlayerOpen] = useState(false);
-  const [livePlayerInitialSceneIdx, setLivePlayerInitialSceneIdx] = useState<number>(0);
 
   // Map filename & orderNumber -> objectUrl for instant preview lookup (supports both exact filename and numbered hybrid AI images)
   const { imageUrlByFilename, imageUrlByOrderNumber } = useMemo(() => {
@@ -1417,6 +1433,42 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   const activeIdx = findSceneIndexAtTime(scenes, playheadSec);
   const activeScene = activeIdx >= 0 ? scenes[activeIdx] : null;
+
+  // v5.1.0: Unified Live Studio Player — layer state (preview only), real BGM + SFX playback
+  const [liveLayers, setLiveLayers] = useState<LiveLayerState>(() => loadLiveLayers());
+  const [liveRate, setLiveRate] = useState<(typeof LIVE_PLAYBACK_RATES)[number]>(1);
+  const handleToggleLiveLayer = (key: LiveLayerKey) => {
+    setLiveLayers((prev) => {
+      const next = toggleLiveLayer(prev, key);
+      saveLiveLayers(next);
+      return next;
+    });
+  };
+  const liveAudio = useLiveStudioAudio({
+    projectSlug: projectSlug || null,
+    scenes,
+    activeIdx,
+    isPlaying,
+    playheadSec,
+    playbackRate: liveRate,
+    masterVolume: isPlayerMuted || playerVolume <= 0.001 ? 0 : playerVolume,
+    layers: liveLayers,
+    matchedRealSfxBySceneIndex,
+    autoSfxPreviewMap,
+    userSfxDefaults,
+  });
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = liveRate;
+  }, [liveRate, audioObjectUrl, isPlaying]);
+  const handleMuteActiveSceneSfx = () => {
+    if (!activeScene || activeIdx < 0) return;
+    liveAudio.stopAllSfx(true);
+    handleChangeSceneSfx(activeIdx, activeScene, { muteAutoSfx: true, sfxLocked: true, customSfx: null });
+  };
+  const resolvePreviewMoodGrade = (sc: TimelineScene | null | undefined) =>
+    liveLayers.vfx
+      ? resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, sc)
+      : resolveEffectiveSceneMoodGrade('neutral', sc ? { ...sc, lightingMood: undefined } : sc);
   const prevScene = activeIdx > 0 ? scenes[activeIdx - 1] : null;
 
   const isInDissolve =
@@ -1447,7 +1499,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     : { transform: 'scale(1)', scale: 1.0 };
 
   // v5.0.1: 1:1 Cinema Volumetric VFX Live Preview (lightning, rain, smoke, embers, mist_wind, god_rays)
-  const activeVfxPreviewProfile = resolvePreviewAtmosphereProfile(activeScene, atmosphereFxMode);
+  const activeVfxPreviewProfile = liveLayers.vfx
+    ? resolvePreviewAtmosphereProfile(activeScene, atmosphereFxMode)
+    : null;
 
   const prevCameraMotion = prevScene ? resolveSceneCameraMotion(prevScene) : 'zoom_out';
   const prevProgress01 =
@@ -1465,7 +1519,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       : { transform: 'scale(1)', scale: 1.0 };
 
   // Resolve visual URLs (image or video) for active and previous scenes
-  const activeImgUrl = resolveSceneImageUrl(
+  const activeImgUrlBase = resolveSceneImageUrl(
     activeScene,
     projectSlug,
     imageUrlByFilename,
@@ -1479,7 +1533,16 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     imageUrlByOrderNumber,
     mediaCacheBust
   );
-  const activeVideoTarget = resolveSceneVideoTarget(
+  // v5.1.0: 🎬 Animasyonlar katmanı kapalıyken motion_graphic sahnelerinde ham arka plan görseli gösterilir
+  const animationsHidden = !liveLayers.animations && activeMediaType === 'motion_graphic';
+  const motionBackdropUrl = (() => {
+    if (!animationsHidden || !activeScene || !projectSlug) return null;
+    const md = (activeScene.motionSpec?.data || {}) as Record<string, unknown>;
+    const raw = String(md.imagePath || md.backdrop || activeScene.imagePath || activeScene.filename || '').trim();
+    return raw && !isVideoPath(raw) ? buildProjectMediaUrl(projectSlug, raw) : null;
+  })();
+  const activeImgUrl = activeImgUrlBase || motionBackdropUrl;
+  const rawActiveVideoTarget = resolveSceneVideoTarget(
     activeScene,
     activeElapsedSec,
     projectSlug,
@@ -1487,6 +1550,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     zoomSpeedPerSec,
     measuredClipDurations
   );
+  const activeVideoTarget = animationsHidden ? null : rawActiveVideoTarget;
 
   // Synchronize HTML5 <video> element with narration timeline & 0-loop slow-mo + hold_zoom state
   useEffect(() => {
@@ -1667,7 +1731,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }, [isKineticActive, kineticCueGroups, playheadSec, activeScene, safeSubtitleSyncOffsetSec]);
 
   const activeSubtitleText = useMemo(() => {
-    if (!burnSubtitles || activeSubtitleSegments.length === 0) return '';
+    if (!liveLayers.subtitles || !burnSubtitles || activeSubtitleSegments.length === 0) return '';
     const candidate = findSubtitleAtTime(
       activeSubtitleSegments,
       playheadSec,
@@ -1678,7 +1742,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       return '';
     }
     return candidate;
-  }, [burnSubtitles, activeSubtitleSegments, playheadSec, activeScene, safeSubtitleSyncOffsetSec]);
+  }, [liveLayers.subtitles, burnSubtitles, activeSubtitleSegments, playheadSec, activeScene, safeSubtitleSyncOffsetSec]);
 
   const hasActiveSelectiveSubtitleNow = Boolean(burnSubtitles && activeSubtitleText);
 
@@ -1693,9 +1757,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   );
 
   const activeChapterOverlay = useMemo(() => {
-    if (!burnChapterTitles || chapterTitles.length === 0) return null;
+    if (!liveLayers.chapters || !burnChapterTitles || chapterTitles.length === 0) return null;
     return evalChapterTitleAtTime(chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs);
-  }, [burnChapterTitles, chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs]);
+  }, [liveLayers.chapters, burnChapterTitles, chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs]);
 
   const handleStepScene = useCallback(
     (delta: number) => {
@@ -4629,21 +4693,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               </div>
             )}
 
-            {/* v5.0.8: Canlı Tam-Belgesel Önizleme (0 sn Render) */}
-            <button
-              type="button"
-              disabled={scenes.length === 0}
-              onClick={() => {
-                setLivePlayerInitialSceneIdx(Math.max(0, activeIdx));
-                setLivePlayerOpen(true);
-              }}
-              title="Final render beklemeden ses, müzik, SFX, animasyon ve altyazıları canlı izle (0 sn)"
-              className="flex items-center gap-1.5 rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-100 transition-colors hover:border-emerald-300/70 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-            >
-              <Play className="h-3.5 w-3.5 fill-current text-emerald-300" />
-              <span>Belgeseli Canlı İzle (0 sn)</span>
-            </button>
-
             {/* Single Categorized 🧰 Araçlar ▾ Dropdown Menu */}
             <div ref={toolsMenuRef} className="relative">
               <button
@@ -5021,7 +5070,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         });
                       }
                     }}
-                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`flex min-w-fit flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       hasChanges
                         ? 'border-violet-400/50 bg-violet-500/15 text-violet-100 hover:border-violet-300/70 hover:bg-violet-500/25'
                         : allMotionReady
@@ -5029,7 +5078,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           : 'border-white/[0.1] bg-[#0B0F17] text-[#CBD5E1]'
                     }`}
                   >
-                    <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap">
                       {isCheckingAnimFingerprint ? (
                         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-violet-300" />
                       ) : hasChanges ? (
@@ -5041,7 +5090,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                           }`}
                         />
                       )}
-                      <span className="truncate">
+                      <span className="whitespace-nowrap">
                         {totalMotion === 0
                           ? 'Animasyon Yok (0)'
                           : hasChanges
@@ -5666,7 +5715,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             >
               {/* Previous Static Clip underneath during dissolve overlap */}
               {isInDissolve && prevScene && prevImgUrl && (() => {
-                const prevMood = resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, prevScene);
+                const prevMood = resolvePreviewMoodGrade(prevScene);
                 return (
                   <img
                     src={prevImgUrl}
@@ -5683,7 +5732,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
               {/* Active Clip: Real synchronized 0-loop <video> OR 7-motion static <img> OR Sleek Pending Media Card */}
               {(() => {
-                const activeMood = resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, activeScene);
+                const activeMood = resolvePreviewMoodGrade(activeScene);
                 const mediaFilterStyle =
                   activeMood.mediaFilterCss !== 'none' ? { filter: activeMood.mediaFilterCss } : undefined;
                 return (
@@ -5958,7 +6007,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               )}
 
               {/* Live Single-Capsule Compact Kinetic Documentary Subtitles (yields to Selective .SRT on collision seconds) */}
-              {isKineticActive && activeKineticState && !hasActiveSelectiveSubtitleNow && (
+              {liveLayers.subtitles && isKineticActive && activeKineticState && !hasActiveSelectiveSubtitleNow && (
                 <div className="pointer-events-none absolute inset-x-4 bottom-4 z-20 flex justify-center sm:inset-x-10 sm:bottom-6">
                   <div
                     className={`inline-flex max-w-[92%] flex-wrap items-center justify-center rounded-xl border border-white/15 bg-black/70 shadow-[0_6px_22px_rgba(0,0,0,0.48)] backdrop-blur-md ${
@@ -6312,6 +6361,90 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* v5.1.0: Seçmeli Katman Kontrol Çubuğu — yalnızca stüdyo önizlemesini etkiler (timeline.json / render ayarlarına dokunmaz) */}
+            <div
+              data-testid="live-layer-bar"
+              className="flex flex-wrap items-center gap-x-2 gap-y-2 border-t border-white/[0.06] pt-2.5"
+            >
+              {LIVE_LAYER_CHIPS.map((chip) => {
+                const on = liveLayers[chip.key];
+                const musicMissing = chip.key === 'music' && !liveAudio.bgmTrack;
+                const musicTitle =
+                  chip.key === 'music'
+                    ? liveAudio.bgmTrack
+                      ? `${chip.hint} — ${liveAudio.bgmTrack.filename}${liveAudio.bgmStatus === 'error' ? ' (dosya yüklenemedi)' : ''}`
+                      : 'Bu projede aktif fon müziği yok (Dışa Aktar → Marka Paketi)'
+                    : chip.hint;
+                return (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    role="checkbox"
+                    aria-checked={on}
+                    data-testid={`live-layer-${chip.key}`}
+                    title={musicTitle}
+                    onClick={() => handleToggleLiveLayer(chip.key)}
+                    className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.97] ${
+                      on
+                        ? 'border-[#D99B26]/55 bg-[#D99B26]/12 text-[#F1F5F9]'
+                        : 'border-white/[0.1] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#E2E8F0]'
+                    } ${musicMissing ? 'opacity-55' : ''}`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
+                        on ? 'border-[#D99B26] bg-[#D99B26] text-[#0B0F17]' : 'border-white/25 bg-transparent'
+                      }`}
+                    >
+                      {on && <Check className="h-3 w-3" strokeWidth={3} />}
+                    </span>
+                    <span>
+                      {chip.emoji} {chip.label}
+                    </span>
+                  </button>
+                );
+              })}
+
+              <div
+                className="ml-auto inline-flex items-center overflow-hidden rounded-full border border-white/[0.1] bg-[#0B0F17]"
+                role="group"
+                aria-label="Oynatma hızı"
+              >
+                {LIVE_PLAYBACK_RATES.map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setLiveRate(r)}
+                    className={`px-2.5 py-1.5 font-mono text-[11px] tabular-nums transition-colors ${
+                      liveRate === r ? 'bg-[#D99B26]/20 text-[#FDE68A]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                    }`}
+                  >
+                    {r}×
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {activeScene && liveLayers.sfx && liveAudio.sfxPlan.active && (
+              <div
+                data-testid="live-sfx-info"
+                className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]"
+              >
+                <span className="font-mono tabular-nums text-sky-200/90">
+                  🔊 #{activeScene.orderNumber} {liveAudio.sfxPlan.source === 'custom' ? '' : 'Oto: '}
+                  {liveAudio.sfxPlan.label || liveAudio.sfxPlan.filePath} · {Math.round(liveAudio.sfxPlan.volumeDb)} dB
+                </span>
+                <button
+                  type="button"
+                  onClick={handleMuteActiveSceneSfx}
+                  title="Bu sahnenin SFX'ini sustur (sahneye kaydedilir)"
+                  className="inline-flex items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/50 hover:text-rose-200 active:scale-[0.97]"
+                >
+                  🔇 Bu Sahneyi Sustur
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -8200,45 +8333,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         isAiBotActive={isAiBotActive}
         onEnsureProjectSlug={onEnsureProjectSlug}
         onStartOmniVideoBot={handleStartOmniVideoBot}
-      />
-
-      <LiveDocumentaryPlayerModal
-        isOpen={livePlayerOpen}
-        onClose={() => setLivePlayerOpen(false)}
-        projectSlug={projectSlug || null}
-        projectTitle={
-          projectSlug
-            ? projectSlug.replace(/[_-]+/g, ' ')
-            : audioFileName.replace(/\.[^.]+$/, '') || 'Belgesel Projesi'
-        }
-        audioUrl={audioObjectUrl || (projectSlug ? buildProjectAudioUrl(projectSlug) : null)}
-        totalDurationSec={totalAudioDuration}
-        scenes={scenes}
-        chapters={chapterTitles}
-        subtitleSegments={activeSubtitleSegments}
-        subtitlesSrtText={transcriptSegments.length > 0 ? segmentsToSrt(transcriptSegments) : undefined}
-        subtitleSyncOffsetSec={safeSubtitleSyncOffsetSec}
-        dissolveDurationSec={dissolveSec}
-        zoomSpeedPerSec={zoomSpeedPerSec}
-        visualMoodPreset={effectiveVisualMoodPreset}
-        atmosphereFxMode={atmosphereFxMode}
-        realSfxEvents={Array.from(matchedRealSfxBySceneIndex.values())}
-        userSfxDefaults={userSfxDefaults}
-        initialSceneIndex={livePlayerInitialSceneIdx}
-        onMuteSceneSfx={(sceneId) => {
-          const idx = scenes.findIndex((s) => s.id === sceneId);
-          if (idx >= 0) {
-            handleChangeSceneSfx(idx, scenes[idx], {
-              muteAutoSfx: true,
-              sfxLocked: true,
-              customSfx: null,
-            });
-          }
-        }}
-        onJumpToScene={(_sceneIdx, sceneId) => {
-          setLivePlayerOpen(false);
-          scrollToTimelineSceneCard(sceneId, 2000);
-        }}
       />
 
       {/* v5.0.9: Canlı 16:9 Görsel Efekt & Animasyon Önizleme Pop-up'ı */}

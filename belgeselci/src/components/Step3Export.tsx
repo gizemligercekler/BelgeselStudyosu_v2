@@ -129,7 +129,6 @@ import {
 } from './ChapterTitleStyleEditor';
 import { SfxLibraryModal } from './SfxLibraryModal';
 import { QualityAuditModal } from './QualityAuditModal';
-import { LiveDocumentaryPlayerModal } from './LiveDocumentaryPlayerModal';
 import { getQualityAuditStatusSummary } from '../utils/qualityAuditFormat';
 import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
@@ -285,7 +284,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [finalRenderError, setFinalRenderError] = useState<string | null>(null);
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
-  const [livePlayerOpen, setLivePlayerOpen] = useState(false);
   const [audioFileObjectUrl, setAudioFileObjectUrl] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1937,16 +1935,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-          <button
-            type="button"
-            disabled={scenes.length === 0}
-            onClick={() => setLivePlayerOpen(true)}
-            title="Final render beklemeden ses, müzik, SFX, animasyon ve altyazıları canlı izle (0 sn)"
-            className="flex shrink-0 items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-100 transition-colors hover:border-emerald-300/70 hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
-          >
-            <Play className="h-3.5 w-3.5 fill-current text-emerald-300" />
-            <span>Belgeseli Canlı İzle (0 sn)</span>
-          </button>
           {onOpenYoutubePackager && (
             <button
               type="button"
@@ -4773,49 +4761,6 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
       )}
 
-      <LiveDocumentaryPlayerModal
-        isOpen={livePlayerOpen}
-        onClose={() => setLivePlayerOpen(false)}
-        projectSlug={(activeRenderSlug || projectSlug || '').trim() || null}
-        projectTitle={
-          defaultMusicTopic || audioFileName.replace(/\.[^.]+$/, '') || 'Belgesel Projesi'
-        }
-        audioUrl={
-          audioFileObjectUrl ||
-          ((activeRenderSlug || projectSlug || '').trim()
-            ? buildProjectAudioUrl((activeRenderSlug || projectSlug).trim())
-            : null)
-        }
-        totalDurationSec={totalAudioDuration}
-        scenes={scenes}
-        chapters={chapterTitles}
-        subtitleSegments={activeSubtitleSegments}
-        subtitlesSrtText={effectiveBurnSubtitles ? subtitlesSrtStr : undefined}
-        subtitleSyncOffsetSec={safeSubtitleSyncOffsetSec}
-        dissolveDurationSec={FIXED_DISSOLVE_SEC}
-        zoomSpeedPerSec={zoomSpeedPerSec}
-        visualMoodPreset={visualMoodPreset}
-        atmosphereFxMode={atmosphereFxMode}
-        realSfxEvents={realSfxEnabled ? matchedRealSfxEvents : []}
-        userSfxDefaults={sfxLibraryStatus?.userDefaults ?? null}
-        brandConfig={brandConfig}
-        brandMusicTracks={brandMusicPool}
-        onMuteSceneSfx={(sceneId) => {
-          const idx = scenes.findIndex((s) => s.id === sceneId);
-          if (idx >= 0) {
-            void handleMuteRealSfxScene(idx, scenes[idx].orderNumber);
-          }
-        }}
-        onJumpToScene={(sceneIdx) => {
-          setLivePlayerOpen(false);
-          const target = scenes[sceneIdx];
-          if (onJumpToScene) {
-            onJumpToScene(sceneIdx, target?.orderNumber);
-          } else {
-            onBackToTimeline();
-          }
-        }}
-      />
     </div>
   );
 };
