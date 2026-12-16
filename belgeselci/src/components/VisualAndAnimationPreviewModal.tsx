@@ -24,6 +24,10 @@ import { fetchCustomMotionHtml } from '../services/editorApi';
 import { buildProjectMediaUrl } from '../utils/sceneMediaMeta';
 import { resolveSceneMediaType } from '../utils/timelineMath';
 import {
+  forceMuteVideoElement,
+  handleForceMuteVideoEvent,
+} from '../utils/videoMute';
+import {
   buildActiveFlatVfxList,
   normalizeAtmosphereFxLayers,
   serializeFlatVfxListToScenePatch,
@@ -479,6 +483,7 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
   useEffect(() => {
     const vid = videoElRef.current;
     if (!vid) return;
+    forceMuteVideoElement(vid);
     if (!isOpen) {
       vid.pause();
       return;
@@ -488,7 +493,7 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
     } else if (!isPlaying && !vid.paused) {
       vid.pause();
     }
-  }, [isOpen, isPlaying, animTab, renderedMotionUrl, mediaUrl]);
+  }, [isOpen, isPlaying, mode, animTab, renderedMotionUrl, mediaUrl]);
 
   useEffect(() => {
     return () => {
@@ -661,8 +666,10 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
                   src={mediaUrl}
                   autoPlay
                   loop
-                  muted
+                  muted={true}
                   playsInline
+                  onLoadedMetadata={handleForceMuteVideoEvent}
+                  onPlay={handleForceMuteVideoEvent}
                   className="h-full w-full object-cover"
                 />
               ) : sceneBackdropUrl ? (
@@ -730,8 +737,11 @@ export const VisualAndAnimationPreviewModal: React.FC<VisualAndAnimationPreviewM
                 src={renderedMotionUrl}
                 autoPlay
                 loop={loopVideo}
+                muted={true}
                 controls
                 playsInline
+                onLoadedMetadata={handleForceMuteVideoEvent}
+                onPlay={handleForceMuteVideoEvent}
                 className="h-full w-full object-contain bg-black"
               />
               {sceneSfxSummary && (

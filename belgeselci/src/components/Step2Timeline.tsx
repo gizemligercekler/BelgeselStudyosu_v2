@@ -104,6 +104,10 @@ import {
 } from '../utils/timelineMath';
 import { segmentsToSrt } from '../utils/mediaUtils';
 import {
+  forceMuteVideoElement,
+  handleForceMuteVideoEvent,
+} from '../utils/videoMute';
+import {
   buildTimelineJson,
   downloadTextFile,
   generateChaptersAss,
@@ -1597,6 +1601,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (!vid || !activeVideoTarget) return;
 
     const syncTimeAndPlayback = () => {
+      forceMuteVideoElement(vid);
       const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 0;
       const desiredRate = Math.max(0.75, Math.min(1.0, activeVideoTarget.playbackRate || 1.0));
       if (Math.abs(vid.playbackRate - desiredRate) > 0.01) {
@@ -1659,9 +1664,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     isPlaying,
   ]);
 
-  // Apply persistent volume & mute to both narration <audio> and active clip <video>
-  // v5.0.4: `ai_video` clips stay muted in preview by default (matching final render 1:1)
-  // unless `studioFlow.enableAiVideoAudio === true`.
+  // Apply persistent volume & mute to narration <audio> and unconditionally force-mute active clip <video>
+  // v5.1.5: All <video> clips (stock_video, ai_video, motion_graphic) stay 100% muted in studio preview
+  // to match final render 1:1 — only narration <audio>, BGM, and useLiveStudioAudio SFX produce sound.
   useEffect(() => {
     const audioEl = audioRef.current;
     const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
@@ -1671,26 +1676,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
     const vid = activeVideoRef.current;
     if (vid) {
-      const isAiVideoScene = Boolean(
-        activeScene && resolveSceneMediaType(activeScene) === 'ai_video'
-      );
-      const aiClipMuted = isAiVideoScene && studioFlow.enableAiVideoAudio !== true;
-      if (effectiveMuted || aiClipMuted) {
-        vid.muted = true;
-        vid.volume = 0;
-      } else if (isAiVideoScene) {
-        const db =
-          typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
-          Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
-            ? studioFlow.aiVideoAudioVolumeDb
-            : -22;
-        const linear = Math.max(0.08, Math.min(1, Math.pow(10, db / 20)));
-        vid.muted = false;
-        vid.volume = Math.max(0, Math.min(1, playerVolume * linear));
-      } else {
-        vid.muted = false;
-        vid.volume = playerVolume;
-      }
+      forceMuteVideoElement(vid);
     }
   }, [
     playerVolume,
@@ -1699,8 +1685,6 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     activeVideoTarget?.url,
     activeScene,
     activeScene?.mediaType,
-    studioFlow.enableAiVideoAudio,
-    studioFlow.aiVideoAudioVolumeDb,
   ]);
 
   const [subtitleMenuOpen, setSubtitleMenuOpen] = useState(false);
@@ -5833,41 +5817,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         ref={activeVideoRef}
                         key={activeVideoTarget.url}
                         src={activeVideoTarget.url}
-                        muted={
-                          isPlayerMuted ||
-                          playerVolume <= 0.001 ||
-                          (resolveSceneMediaType(activeScene) === 'ai_video' &&
-                            studioFlow.enableAiVideoAudio !== true)
-                        }
+                        muted={true}
                         playsInline
                         preload="auto"
+                        onPlay={handleForceMuteVideoEvent}
                         onLoadedMetadata={(e) => {
                           const el = e.currentTarget;
-                          const effectiveMuted = isPlayerMuted || playerVolume <= 0.001;
-                          const isAiVideoScene = resolveSceneMediaType(activeScene) === 'ai_video';
-                          const aiClipMuted =
-                            isAiVideoScene && studioFlow.enableAiVideoAudio !== true;
-                          if (effectiveMuted || aiClipMuted) {
-                            el.muted = true;
-                            el.volume = 0;
-                          } else if (isAiVideoScene) {
-                            const db =
-                              typeof studioFlow.aiVideoAudioVolumeDb === 'number' &&
-                              Number.isFinite(studioFlow.aiVideoAudioVolumeDb)
-                                ? studioFlow.aiVideoAudioVolumeDb
-                                : -22;
-                            el.muted = false;
-                            el.volume = Math.max(
-                              0,
-                              Math.min(
-                                1,
-                                playerVolume * Math.max(0.08, Math.min(1, Math.pow(10, db / 20)))
-                              )
-                            );
-                          } else {
-                            el.muted = false;
-                            el.volume = playerVolume;
-                          }
+                          forceMuteVideoElement(el);
                           const dur = el.duration;
                           if (Number.isFinite(dur) && dur > 0.2) {
                             const baseKey = activeVideoTarget.baseUrl;
@@ -6727,8 +6683,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       <div className="relative h-20 w-36 shrink-0 overflow-hidden rounded-lg border border-emerald-500/45 bg-black shadow-sm transition-all duration-200 group-hover:border-emerald-400/75 sm:h-[90px] sm:w-40">
                         <video
                           src={videoTarget.url}
-                          muted
+                          muted={true}
                           preload="metadata"
+                          onLoadedMetadata={handleForceMuteVideoEvent}
+                          onPlay={handleForceMuteVideoEvent}
                           className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
                         />
                         <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
@@ -8374,9 +8332,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                             {item.mediaType === 'stock_video' ? (
                               <video
                                 src={previewSrc}
-                                muted
+                                muted={true}
                                 playsInline
                                 preload="metadata"
+                                onLoadedMetadata={handleForceMuteVideoEvent}
+                                onPlay={handleForceMuteVideoEvent}
                                 className="h-full w-full object-cover"
                               />
                             ) : (

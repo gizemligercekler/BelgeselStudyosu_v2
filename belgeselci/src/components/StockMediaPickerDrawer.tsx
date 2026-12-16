@@ -41,6 +41,10 @@ import {
   StockDuplicateMediaError,
   uploadSceneMediaFile,
 } from '../services/editorApi';
+import {
+  forceMuteVideoElement,
+  handleForceMuteVideoEvent,
+} from '../utils/videoMute';
 
 export type MediaArchiveTab = 'pick' | 'manage';
 type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate' | 'bad_name';
@@ -147,6 +151,7 @@ const CandidateCard: React.FC<{
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
+    forceMuteVideoElement(el);
     if (hovering) {
       el.currentTime = 0;
       void el.play().catch(() => undefined);
@@ -171,10 +176,12 @@ const CandidateCard: React.FC<{
             ref={videoRef}
             src={candidate.previewUrl}
             poster={!isLocal && candidate.thumbnailUrl ? candidate.thumbnailUrl : undefined}
-            muted
+            muted={true}
             loop
             playsInline
             preload="metadata"
+            onLoadedMetadata={handleForceMuteVideoEvent}
+            onPlay={handleForceMuteVideoEvent}
             className="h-full w-full object-cover"
           />
         ) : candidate.thumbnailUrl ? (
@@ -366,11 +373,14 @@ const ArchiveManagerCard: React.FC<{
         {item.mediaKind === 'video' ? (
           <video
             src={item.previewUrl}
-            muted
+            muted={true}
             loop
             playsInline
             preload="metadata"
+            onLoadedMetadata={handleForceMuteVideoEvent}
+            onPlay={handleForceMuteVideoEvent}
             onMouseEnter={(e) => {
+              forceMuteVideoElement(e.currentTarget);
               void e.currentTarget.play().catch(() => undefined);
             }}
             onMouseLeave={(e) => {
