@@ -248,12 +248,11 @@ try {
     const step2 = readRel(BELGESELCI_ROOT, 'src/components/Step2Timeline.tsx');
     const step3 = readRel(BELGESELCI_ROOT, 'src/components/Step3Export.tsx');
 
-    assert.ok(popover.includes('➕ Üstüne Ekle'), 'Kütüphanede "➕ Üstüne Ekle" butonu bulunmalı');
-    assert.ok(popover.includes('Ana Ses (Katman 1)'), 'Ana Ses (Katman 1) başlığı bulunmalı');
-    assert.ok(popover.includes('Ek Ses Katmanları'), 'Ek Ses Katmanları bölümü bulunmalı');
-    assert.ok(popover.includes('× Çıkar'), 'Ek katman çıkarma butonu bulunmalı');
-    assert.ok(popover.includes('SCENE_EXTRA_SFX_MIN_DB = -40'), 'Ek katman dB aralığı -40..0 olmalı');
-    assert.ok(popover.includes('🔊 Ses (${totalActiveSfxLayers}):'), 'Çoklu katman rozeti "🔊 Ses (N):" göstermeli');
+    assert.ok(popover.includes('+ Ekle'), 'Kütüphanede "+ Ekle" butonu bulunmalı');
+    assert.ok(popover.includes('Aktif Sesler'), 'Tek düz "Aktif Sesler" bölümü bulunmalı');
+    assert.ok(popover.includes('× Çıkar'), 'Her ses için "× Çıkar" butonu bulunmalı');
+    assert.ok(popover.includes('SCENE_EXTRA_SFX_MIN_DB = -40'), 'Ses katmanı dB aralığı -40..0 olmalı');
+    assert.ok(popover.includes('🔊 Ses (${activeCount}):'), 'Çoklu katman rozeti "🔊 Ses (N):" göstermeli');
 
     assert.ok(audioHook.includes('resolveSceneEffectiveLiveSfxList('), 'useLiveStudioAudio çoklu liste çözümleyici kullanmalı');
     assert.ok(audioHook.includes('activeSfxMapRef'), 'useLiveStudioAudio eşzamanlı çoklu AudioBufferSourceNode yönetmeli');

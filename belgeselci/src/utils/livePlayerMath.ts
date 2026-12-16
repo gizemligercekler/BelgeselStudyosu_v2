@@ -597,3 +597,20 @@ export function formatLiveTimecode(sec: number): string {
   const rem = Math.floor(safe % 60);
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
+
+export {
+  MAX_ACTIVE_FLAT_SFX,
+  FLAT_SFX_MIN_DB,
+  FLAT_SFX_MAX_DB,
+  FLAT_SFX_DEFAULT_CUSTOM_DB,
+  FLAT_SFX_DEFAULT_AUTO_DB,
+  normalizeFlatSfxPathKey,
+  clampFlatSfxDb,
+  buildActiveFlatSfxList,
+  appendLibraryItemToFlatSfxList,
+  serializeFlatSfxListToScenePatch,
+  buildResetAutoSfxPatch,
+  type ActiveFlatSfxItem,
+  type BuildActiveFlatSfxListParams,
+  type SceneSfxPatch,
+} from './sfxFlatList';
