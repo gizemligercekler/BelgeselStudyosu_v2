@@ -2275,14 +2275,80 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
     return heldCount;
   }
 
+  // v5.0.6: Frame-0 Opening Background Photo Visibility Shield —
+  // Never let a loaded full-screen background photo (#sceneBgImg / [id*="bgImg"] / .bg-photo /
+  // .bg-img / full-bleed <img>) stay hidden (opacity < 0.75) at t = 0.0 (prevents 4s blank brown chapter lead-ins).
+  function isLoadedOpeningBgPhoto(el) {
+    if (!el || (el.tagName || '').toUpperCase() !== 'IMG') return false;
+    const id = String(el.id || '');
+    if (/^(?:brandLogo|channelLogoImg)$/i.test(id)) return false;
+    if (!el.complete || !(el.naturalWidth > 0)) return false;
+    const cs = window.getComputedStyle(el);
+    if (!cs || cs.display === 'none' || cs.visibility === 'hidden') return false;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:sceneBgImg|bgImg|bg[-_]?img|bg[-_]?photo|scene[-_]?bg|photo[-_]?backdrop)/i.test(id)) return true;
+    if (/(?:^|\s)(?:bg-photo|bg-img|bg-image|scene-bg-img|photo-bg|cv5-photo-backdrop|backdrop-img|backdrop-photo)(?:\s|$)/i.test(cls)) return true;
+    const r = el.getBoundingClientRect();
+    if (r && r.width >= 1440 && r.height >= 810) return true;
+    return false;
+  }
+
+  function enforceOpeningBgPhotoVisible(tSec) {
+    let forcedCount = 0;
+    const atStart = (typeof tSec !== 'number' || !Number.isFinite(tSec) || tSec <= 0.05);
+    const imgs = document.querySelectorAll('img');
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
+      if (!isLoadedOpeningBgPhoto(img)) continue;
+      const cs = window.getComputedStyle(img);
+      const curOp = parseFloat(cs.opacity || '1');
+      const safeOp = Number.isFinite(curOp) ? curOp : 1;
+      let effOp = safeOp;
+      const hiddenAncs = [];
+      let anc = img.parentElement;
+      while (anc && anc !== document.body && anc !== document.documentElement) {
+        const acs = window.getComputedStyle(anc);
+        const aop = parseFloat(acs.opacity || '1');
+        if (Number.isFinite(aop)) {
+          effOp *= aop;
+          if (aop < 0.75) hiddenAncs.push(anc);
+        }
+        anc = anc.parentElement;
+      }
+      const hasFloor = img.getAttribute('data-v506-bg-floor') === '0.88';
+      if ((atStart && (safeOp < 0.75 || effOp < 0.75)) || (hasFloor && safeOp < 0.88)) {
+        img.setAttribute('data-v506-bg-floor', '0.88');
+        img.style.opacity = '0.88';
+        const afterOp = parseFloat(window.getComputedStyle(img).opacity || '0');
+        if (!Number.isFinite(afterOp) || afterOp < 0.85) {
+          img.style.setProperty('opacity', '0.88', 'important');
+        }
+        for (let j = 0; j < hiddenAncs.length; j++) {
+          hiddenAncs[j].setAttribute('data-v506-bg-wrap-floor', '1');
+          hiddenAncs[j].style.opacity = '1';
+        }
+        forcedCount += 1;
+      } else if (hasFloor && hiddenAncs.length > 0) {
+        for (let k = 0; k < hiddenAncs.length; k++) {
+          if (hiddenAncs[k].getAttribute('data-v506-bg-wrap-floor') === '1') {
+            hiddenAncs[k].style.opacity = '1';
+          }
+        }
+      }
+    }
+    return forcedCount;
+  }
+  window.enforceOpeningBgPhotoVisible = enforceOpeningBgPhotoVisible;
+
   window.enforceSafeViewportAndLabelSpacing = function enforceSafeViewportAndLabelSpacing(tSec, durationSec) {
+    const forcedOpeningBg = enforceOpeningBgPhotoVisible(tSec === undefined ? 0 : Number(tSec));
     const heldFadeOut = enforceNoEarlyFadeOut(Number(tSec), Number(durationSec));
     let rescuedClipped = 0;
     try { rescuedClipped = rescueClippedTextContainers(); } catch (_) { rescuedClipped = 0; }
     const separatedGroups = separateCollidingSiblingLabels();
     const container = findPrimaryForegroundContainer();
     if (!container || isFullViewportBackgroundHost(container)) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped, forcedOpeningBg };
     }
 
     // Reset only our own previous safe-fit adjustment before re-measuring (idempotent across setTime ticks)
@@ -2295,7 +2361,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
 
     const union = measureForegroundUnionRect();
     if (!union) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped, forcedOpeningBg };
     }
 
     const overflows =
@@ -2305,7 +2371,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       union.bottom > SAFE_BOTTOM;
 
     if (!overflows) {
-      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped, union };
+      return { scaled: false, scale: 1, dx: 0, dy: 0, separatedGroups, heldFadeOut, rescuedClipped, forcedOpeningBg, union };
     }
 
     // v4.9.8: Proportional scale clamped STRICTLY to >= 0.90 (never shrink frame into a small boxed inset!)
@@ -2348,6 +2414,7 @@ ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS = r"""
       separatedGroups,
       heldFadeOut,
       rescuedClipped,
+      forcedOpeningBg,
       afterUnion: measureForegroundUnionRect(),
     };
   };
@@ -2482,7 +2549,12 @@ def _render_html_to_mp4_core(
             page.goto(file_url, wait_until="load", timeout=30_000)
 
         # Call optional initMotion(data) hook + apply CinemaV6 runtime theme (skipping protected brand templates)
-        is_protected = is_protected_brand_template(template_name=html_path.name)
+        raw_html_for_guard = ""
+        try:
+            raw_html_for_guard = html_path.read_text(encoding="utf-8-sig")
+        except Exception:
+            raw_html_for_guard = ""
+        is_protected = is_protected_brand_template(raw_html=raw_html_for_guard, template_name=html_path.name)
         page.evaluate(
             """([d, skipTheme]) => {
                 if (!skipTheme && window.CinemaV6 && typeof window.CinemaV6.applyTheme === 'function') {
@@ -2503,12 +2575,13 @@ def _render_html_to_mp4_core(
                 f"{html_path.name}: {img_stats['failed']}/{img_stats['total']} <img> failed to decode; procedural fallback active.",
             )
 
-        # v4.9.6: Inject 0-LLM DOM Safe-Viewport & Label Collision Shield (brand_intro / brand_outro excluded!)
+        # v4.9.6 + v5.0.6: Inject 0-LLM DOM Safe-Viewport, Label Collision & Frame-0 Bg-Photo Shield
+        # (brand_intro.html / brand_outro.html / youtube_cta_overlay.html strictly excluded!)
         apply_dom_shield = (not is_protected) and (is_custom_html or html_path.name.lower() not in ("brand_intro.html", "brand_outro.html", "youtube_cta_overlay.html"))
         if apply_dom_shield:
             try:
                 page.evaluate(ENFORCE_SAFE_VIEWPORT_AND_LABEL_SPACING_JS)
-                page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing()")
+                page.evaluate("() => window.enforceSafeViewportAndLabelSpacing && window.enforceSafeViewportAndLabelSpacing(0, 0)")
             except Exception as shield_err:
                 safe_log("WARN", f"{html_path.name}: DOM safe-box shield init warning: {shield_err}")
 

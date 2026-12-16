@@ -655,8 +655,67 @@ _V498_FLAT_HOLD_SCRIPT = """<script id="cinema-v498-flat-hold" data-v498-flat-2d
     var out = String(fl).replace(/blur\\(\\s*[^)]*\\)/gi, 'blur(0px)').trim();
     return out || 'none';
   }
+  function isLoadedBgPhotoImg(el) {
+    if (!el || (el.tagName || '').toUpperCase() !== 'IMG') return false;
+    var id = String(el.id || '');
+    if (/^(?:brandLogo|channelLogoImg)$/i.test(id)) return false;
+    if (!el.complete || !(el.naturalWidth > 0)) return false;
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:sceneBgImg|bgImg|bg[-_]?img|bg[-_]?photo|scene[-_]?bg|photo[-_]?backdrop)/i.test(id)) return true;
+    if (/(?:^|\\s)(?:bg-photo|bg-img|bg-image|scene-bg-img|photo-bg|cv5-photo-backdrop|backdrop-img|backdrop-photo)(?:\\s|$)/i.test(cls)) return true;
+    var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (r && r.width >= 1440 && r.height >= 810) return true;
+    return false;
+  }
+  function enforceOpeningBgPhotoVisible(t) {
+    try {
+      var imgs = document.querySelectorAll('img');
+      var atStart = (typeof t !== 'number' || !isFinite(t) || t <= 0.05);
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        if (!isLoadedBgPhotoImg(img)) continue;
+        var cs = window.getComputedStyle ? window.getComputedStyle(img) : null;
+        var curOp = cs ? parseFloat(cs.opacity || '1') : parseFloat(img.style.opacity || '1');
+        if (!isFinite(curOp)) curOp = 1;
+        var effOp = curOp;
+        var hiddenAncs = [];
+        var anc = img.parentElement;
+        while (anc && anc !== document.body && anc !== document.documentElement) {
+          var acs = window.getComputedStyle ? window.getComputedStyle(anc) : null;
+          var aop = acs ? parseFloat(acs.opacity || '1') : 1;
+          if (isFinite(aop)) {
+            effOp *= aop;
+            if (aop < 0.75) hiddenAncs.push(anc);
+          }
+          anc = anc.parentElement;
+        }
+        var hasFloor = img.getAttribute('data-v506-bg-floor') === '0.88';
+        if ((atStart && (curOp < 0.75 || effOp < 0.75)) || (hasFloor && curOp < 0.88)) {
+          img.setAttribute('data-v506-bg-floor', '0.88');
+          img.style.opacity = '0.88';
+          var afterOp = window.getComputedStyle ? parseFloat(window.getComputedStyle(img).opacity || '0') : 0.88;
+          if (!isFinite(afterOp) || afterOp < 0.85) {
+            img.style.setProperty('opacity', '0.88', 'important');
+          }
+          for (var j = 0; j < hiddenAncs.length; j++) {
+            hiddenAncs[j].setAttribute('data-v506-bg-wrap-floor', '1');
+            hiddenAncs[j].style.opacity = '1';
+          }
+        } else if (hasFloor && hiddenAncs.length > 0) {
+          for (var k = 0; k < hiddenAncs.length; k++) {
+            if (hiddenAncs[k].getAttribute('data-v506-bg-wrap-floor') === '1') {
+              hiddenAncs[k].style.opacity = '1';
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+  }
   function enforceV498FlatAndAlive(t, dur) {
     try {
+      enforceOpeningBgPhotoVisible(t);
       var nodes = document.querySelectorAll('*');
       var nearEnd = (typeof dur === 'number' && dur > 0 && typeof t === 'number' && t >= Math.max(0.5, dur * 0.72));
       for (var i = 0; i < nodes.length; i++) {
@@ -701,9 +760,11 @@ _V498_FLAT_HOLD_SCRIPT = """<script id="cinema-v498-flat-hold" data-v498-flat-2d
     window.setTime = wrapped;
   }
   wrapSetTime();
+  enforceOpeningBgPhotoVisible(0);
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', wrapSetTime);
+    document.addEventListener('DOMContentLoaded', function(){ wrapSetTime(); enforceOpeningBgPhotoVisible(0); });
   }
+  window.addEventListener('load', function(){ wrapSetTime(); enforceOpeningBgPhotoVisible(0); });
 })();
 </script>"""
 
@@ -972,11 +1033,84 @@ def _sharpen_heavy_entrance_blur(html_text: str) -> str:
     return "".join(out_lines)
 
 
+_BG_PHOTO_SELECTOR_RE = re.compile(
+    r"(?:#sceneBgImg|#bgImg|#bgPhoto|\.bg-photo|\.bg-img|\.bg-image|\.scene-bg-img|\.photo-bg|\.cv5-photo-backdrop|\[id\*=['\"]?bgImg['\"]?\])",
+    flags=re.IGNORECASE,
+)
+_CSS_RULE_BLOCK_RE = re.compile(r"([^{}@/][^{}]*)\{([^{}]+)\}")
+_CSS_OPACITY_DECL_RE = re.compile(
+    r"(\bopacity\s*:\s*)([0-9]*\.?[0-9]+)(\s*(?:!important)?)",
+    flags=re.IGNORECASE,
+)
+_BG_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", flags=re.IGNORECASE)
+_BG_IMG_ATTR_RE = re.compile(
+    r'(?:\bid\s*=\s*["\'][^"\']*(?:sceneBgImg|bgImg|bg[-_]?img|bg[-_]?photo|scene[-_]?bg)[^"\']*["\']|\bclass\s*=\s*["\'][^"\']*\b(?:bg-photo|bg-img|bg-image|scene-bg-img|photo-bg|cv5-photo-backdrop)\b[^"\']*["\'])',
+    flags=re.IGNORECASE,
+)
+
+
+def _ensure_opening_bg_photo_visible(html_text: str) -> str:
+    """
+    v5.0.6 Opening Frame-0 Background Photo Shield:
+    Prevents loaded background photo layers (`#sceneBgImg`, `.bg-photo`, `.bg-img`, etc.)
+    from starting hidden at `opacity: 0` (or `< 0.75`) in CSS / inline styles so frame 0
+    (and chapter_pause holds) NEVER display an empty dark-brown canvas.
+    """
+    if not html_text or not isinstance(html_text, str):
+        return html_text
+
+    def _bump_opacity(m: re.Match[str]) -> str:
+        try:
+            val = float(m.group(2))
+        except ValueError:
+            return m.group(0)
+        if val < 0.75:
+            return f"{m.group(1)}0.88{m.group(3)}"
+        return m.group(0)
+
+    def _fix_style_block(style_m: re.Match[str]) -> str:
+        open_tag, body, close_tag = style_m.group(1), style_m.group(2), style_m.group(3)
+
+        def _fix_rule(rule_m: re.Match[str]) -> str:
+            selector = rule_m.group(1)
+            decls = rule_m.group(2)
+            if not _BG_PHOTO_SELECTOR_RE.search(selector):
+                return rule_m.group(0)
+            if not _CSS_OPACITY_DECL_RE.search(decls):
+                return rule_m.group(0)
+            fixed_decls = _CSS_OPACITY_DECL_RE.sub(_bump_opacity, decls)
+            return f"{selector}{{{fixed_decls}}}"
+
+        return open_tag + _CSS_RULE_BLOCK_RE.sub(_fix_rule, body) + close_tag
+
+    out = re.sub(
+        r"(<style\b[^>]*>)([\s\S]*?)(</style>)",
+        _fix_style_block,
+        html_text,
+        flags=re.IGNORECASE,
+    )
+
+    def _fix_img_tag(img_m: re.Match[str]) -> str:
+        tag = img_m.group(0)
+        if not _BG_IMG_ATTR_RE.search(tag):
+            return tag
+        if not re.search(r'\bstyle\s*=', tag, flags=re.IGNORECASE):
+            return tag
+        return re.sub(
+            r'(\bstyle\s*=\s*["\'])([^"\']*)(["\'])',
+            lambda sm: sm.group(1) + _CSS_OPACITY_DECL_RE.sub(_bump_opacity, sm.group(2)) + sm.group(3),
+            tag,
+            flags=re.IGNORECASE,
+        )
+
+    return _BG_IMG_TAG_RE.sub(_fix_img_tag, out)
+
+
 def _prevent_early_fadeout_exit(html_text: str) -> str:
     """
-    v4.9.8 Anti-Dead-Frame Shield:
-    Injects deterministic flat-2D & end-of-scene visibility hold script so custom_html scenes
-    never fade out their main cards to a blank dark/brown screen before t = duration.
+    v4.9.8 + v5.0.6 Anti-Dead-Frame Shield:
+    Injects deterministic flat-2D, frame-0 opening background photo visibility & end-of-scene
+    visibility hold script so custom_html scenes never open or end on a blank dark/brown screen.
     """
     out = _EXISTING_V498_HOLD_SCRIPT_RE.sub("", html_text)
     body_close = re.search(r"</body\s*>", out, flags=re.IGNORECASE)
@@ -1100,9 +1234,11 @@ def retheme_and_sharpen_custom_html(
 
         out = _RGB_CALL_RE.sub(_repl_rgb, out)
 
-    # v4.9.8: Zero all non-backdrop blur(>0px), flatten all 3D perspective/rotate/skew to 0deg, hold end visibility
+    # v4.9.8 + v5.0.6: Zero all non-backdrop blur(>0px), flatten all 3D perspective/rotate/skew to 0deg,
+    # prevent frame-0 hidden background photos (#sceneBgImg/.bg-photo/.bg-img opacity:0), and hold end visibility
     out = _sharpen_heavy_entrance_blur(out)
     out = _clamp_excessive_3d_tilt_and_scale(out)
+    out = _ensure_opening_bg_photo_visible(out)
     out = _prevent_early_fadeout_exit(out)
 
     # Inject `<style id="cinema-theme-override">` with full theme variables + v4.9.8 flat 2D & safe-box shield

@@ -823,8 +823,67 @@ const V498_FLAT_HOLD_SCRIPT = `<script id="cinema-v498-flat-hold" data-v498-flat
     var out = String(fl).replace(/blur\\(\\s*[^)]*\\)/gi, 'blur(0px)').trim();
     return out || 'none';
   }
+  function isLoadedBgPhotoImg(el) {
+    if (!el || (el.tagName || '').toUpperCase() !== 'IMG') return false;
+    var id = String(el.id || '');
+    if (/^(?:brandLogo|channelLogoImg)$/i.test(id)) return false;
+    if (!el.complete || !(el.naturalWidth > 0)) return false;
+    var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+    var cls = typeof el.className === 'string' ? el.className : '';
+    if (/(?:sceneBgImg|bgImg|bg[-_]?img|bg[-_]?photo|scene[-_]?bg|photo[-_]?backdrop)/i.test(id)) return true;
+    if (/(?:^|\\s)(?:bg-photo|bg-img|bg-image|scene-bg-img|photo-bg|cv5-photo-backdrop|backdrop-img|backdrop-photo)(?:\\s|$)/i.test(cls)) return true;
+    var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (r && r.width >= 1440 && r.height >= 810) return true;
+    return false;
+  }
+  function enforceOpeningBgPhotoVisible(t) {
+    try {
+      var imgs = document.querySelectorAll('img');
+      var atStart = (typeof t !== 'number' || !isFinite(t) || t <= 0.05);
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        if (!isLoadedBgPhotoImg(img)) continue;
+        var cs = window.getComputedStyle ? window.getComputedStyle(img) : null;
+        var curOp = cs ? parseFloat(cs.opacity || '1') : parseFloat(img.style.opacity || '1');
+        if (!isFinite(curOp)) curOp = 1;
+        var effOp = curOp;
+        var hiddenAncs = [];
+        var anc = img.parentElement;
+        while (anc && anc !== document.body && anc !== document.documentElement) {
+          var acs = window.getComputedStyle ? window.getComputedStyle(anc) : null;
+          var aop = acs ? parseFloat(acs.opacity || '1') : 1;
+          if (isFinite(aop)) {
+            effOp *= aop;
+            if (aop < 0.75) hiddenAncs.push(anc);
+          }
+          anc = anc.parentElement;
+        }
+        var hasFloor = img.getAttribute('data-v506-bg-floor') === '0.88';
+        if ((atStart && (curOp < 0.75 || effOp < 0.75)) || (hasFloor && curOp < 0.88)) {
+          img.setAttribute('data-v506-bg-floor', '0.88');
+          img.style.opacity = '0.88';
+          var afterOp = window.getComputedStyle ? parseFloat(window.getComputedStyle(img).opacity || '0') : 0.88;
+          if (!isFinite(afterOp) || afterOp < 0.85) {
+            img.style.setProperty('opacity', '0.88', 'important');
+          }
+          for (var j = 0; j < hiddenAncs.length; j++) {
+            hiddenAncs[j].setAttribute('data-v506-bg-wrap-floor', '1');
+            hiddenAncs[j].style.opacity = '1';
+          }
+        } else if (hasFloor && hiddenAncs.length > 0) {
+          for (var k = 0; k < hiddenAncs.length; k++) {
+            if (hiddenAncs[k].getAttribute('data-v506-bg-wrap-floor') === '1') {
+              hiddenAncs[k].style.opacity = '1';
+            }
+          }
+        }
+      }
+    } catch (_e) {}
+  }
   function enforceV498FlatAndAlive(t, dur) {
     try {
+      enforceOpeningBgPhotoVisible(t);
       var nodes = document.querySelectorAll('*');
       var nearEnd = (typeof dur === 'number' && dur > 0 && typeof t === 'number' && t >= Math.max(0.5, dur * 0.72));
       for (var i = 0; i < nodes.length; i++) {
@@ -869,9 +928,11 @@ const V498_FLAT_HOLD_SCRIPT = `<script id="cinema-v498-flat-hold" data-v498-flat
     window.setTime = wrapped;
   }
   wrapSetTime();
+  enforceOpeningBgPhotoVisible(0);
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', wrapSetTime);
+    document.addEventListener('DOMContentLoaded', function(){ wrapSetTime(); enforceOpeningBgPhotoVisible(0); });
   }
+  window.addEventListener('load', function(){ wrapSetTime(); enforceOpeningBgPhotoVisible(0); });
 })();
 </script>`;
 
@@ -1111,6 +1172,55 @@ function sharpenHeavyEntranceBlur(htmlText: string): string {
   return lines.join('');
 }
 
+const BG_PHOTO_SELECTOR_RE =
+  /(?:#sceneBgImg|#bgImg|#bgPhoto|\.bg-photo|\.bg-img|\.bg-image|\.scene-bg-img|\.photo-bg|\.cv5-photo-backdrop|\[id\*=['"]?bgImg['"]?\])/i;
+const BG_IMG_ATTR_RE =
+  /(?:\bid\s*=\s*["'][^"']*(?:sceneBgImg|bgImg|bg[-_]?img|bg[-_]?photo|scene[-_]?bg)[^"']*["']|\bclass\s*=\s*["'][^"']*\b(?:bg-photo|bg-img|bg-image|scene-bg-img|photo-bg|cv5-photo-backdrop)\b[^"']*["'])/i;
+
+/**
+ * v5.0.6 Opening Frame-0 Background Photo Shield (1:1 mirror of `motion_themes.py`):
+ * Prevents `#sceneBgImg`, `.bg-photo`, `.bg-img`, etc. from starting hidden at `opacity: 0`
+ * (or `< 0.75`) in CSS or inline styles so frame 0 / chapter_pause never opens blank dark-brown.
+ */
+function ensureOpeningBgPhotoVisible(htmlText: string): string {
+  if (!htmlText || typeof htmlText !== 'string') return htmlText;
+  const bumpOpacity = (full: string, pre: string, numStr: string, suf: string) => {
+    const val = Number.parseFloat(numStr);
+    return Number.isFinite(val) && val < 0.75 ? `${pre}0.88${suf}` : full;
+  };
+
+  let out = htmlText.replace(
+    /(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi,
+    (_m, openTag: string, body: string, closeTag: string) => {
+      const fixedBody = body.replace(
+        /([^{}@/][^{}]*)\{([^{}]+)\}/g,
+        (ruleFull, selector: string, decls: string) => {
+          if (!BG_PHOTO_SELECTOR_RE.test(selector)) return ruleFull;
+          if (!/\bopacity\s*:\s*[0-9]*\.?[0-9]+/i.test(decls)) return ruleFull;
+          const fixedDecls = decls.replace(
+            /(\bopacity\s*:\s*)([0-9]*\.?[0-9]+)(\s*(?:!important)?)/gi,
+            bumpOpacity
+          );
+          return `${selector}{${fixedDecls}}`;
+        }
+      );
+      return `${openTag}${fixedBody}${closeTag}`;
+    }
+  );
+
+  out = out.replace(/<img\b[^>]*>/gi, (tag: string) => {
+    if (!BG_IMG_ATTR_RE.test(tag)) return tag;
+    if (!/\bstyle\s*=/i.test(tag)) return tag;
+    return tag.replace(
+      /(\bstyle\s*=\s*["'])([^"']*)(["'])/gi,
+      (_sm, pre: string, styleBody: string, suf: string) =>
+        `${pre}${styleBody.replace(/(\bopacity\s*:\s*)([0-9]*\.?[0-9]+)(\s*(?:!important)?)/gi, bumpOpacity)}${suf}`
+    );
+  });
+
+  return out;
+}
+
 function preventEarlyFadeoutExit(htmlText: string): string {
   const cleaned = htmlText.replace(EXISTING_V498_HOLD_SCRIPT_RE, '');
   const bodyCloseMatch = /<\/body\s*>/i.exec(cleaned);
@@ -1232,6 +1342,7 @@ export function rethemeAndSharpenCustomHtml(
 
   out = sharpenHeavyEntranceBlur(out);
   out = clampExcessive3dTiltAndScale(out);
+  out = ensureOpeningBgPhotoVisible(out);
   out = preventEarlyFadeoutExit(out);
 
   const overrideStyle = buildMotionThemeOverrideStyle(targetId);

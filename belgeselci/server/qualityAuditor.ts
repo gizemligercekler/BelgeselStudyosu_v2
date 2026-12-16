@@ -2889,15 +2889,16 @@ export async function auditVideoDeadFramesDeterministic(params: {
   const sampleFps = 4;
   const stepSec = 1 / sampleFps;
 
-  const segments: Array<{ labelTr: string; seekSec: number; winSec: number }> = [];
+  const segments: Array<{ labelTr: string; seekSec: number; winSec: number; isOpeningSeg?: boolean }> = [];
   if (duration <= 6.5) {
     segments.push({ labelTr: 'tüm klip', seekSec: 0, winSec: duration });
   } else {
-    const headWin = Math.min(2.5, duration * 0.28);
+    // v5.0.6: Always scan full opening 3.0s (`ilk 3 sn`) in addition to mid & ending 3.0-3.5s
+    const headWin = Math.min(3.0, Math.max(1.0, duration - 1.5));
     const midWin = Math.min(2.0, duration * 0.25);
-    const tailWin = Math.min(3.5, duration * 0.38);
+    const tailWin = Math.min(3.5, Math.max(3.0, duration * 0.35));
     segments.push(
-      { labelTr: 'başlangıç', seekSec: 0, winSec: headWin },
+      { labelTr: 'açılış (ilk 3 sn)', seekSec: 0, winSec: headWin, isOpeningSeg: true },
       { labelTr: 'orta bölüm', seekSec: Math.max(0, duration * 0.45), winSec: midWin },
       { labelTr: 'son 3 sn', seekSec: Math.max(0, duration - tailWin), winSec: tailWin }
     );
@@ -2908,6 +2909,7 @@ export async function auditVideoDeadFramesDeterministic(params: {
     runSec: number;
     absStartSec: number;
     meanYavg: number;
+    isOpening: boolean;
   } | null = null;
 
   for (const seg of segments) {
@@ -2933,12 +2935,28 @@ export async function auditVideoDeadFramesDeterministic(params: {
     if (samples.length === 0) continue;
     const run = findLongestDeadRunSec(samples, stepSec);
     if (run.maxRunSec >= minDeadRunSec) {
+      const absStartSec = Number((seg.seekSec + run.startOffsetSec).toFixed(2));
+      const isOpening =
+        Boolean(seg.isOpeningSeg) ||
+        (seg.seekSec === 0 && absStartSec < 3.0 && absStartSec <= 0.75);
+      const isEnding =
+        !isOpening && absStartSec + run.maxRunSec >= Math.max(0, duration - 0.5);
+      const resolvedLabelTr =
+        seg.labelTr === 'tüm klip'
+          ? isOpening
+            ? 'açılış (ilk 3 sn)'
+            : isEnding
+              ? 'son 3 sn'
+              : 'orta bölüm'
+          : seg.labelTr;
+
       if (!worst || run.maxRunSec > worst.runSec) {
         worst = {
-          labelTr: seg.labelTr,
+          labelTr: resolvedLabelTr,
           runSec: run.maxRunSec,
-          absStartSec: Number((seg.seekSec + run.startOffsetSec).toFixed(2)),
+          absStartSec,
           meanYavg: run.meanYavg,
+          isOpening,
         };
       }
     }
@@ -2951,6 +2969,9 @@ export async function auditVideoDeadFramesDeterministic(params: {
       ? 'siyah boş ekran'
       : 'tek-renk koyu kahverengi/düz boş ekran';
   const evidence = `Video/animasyon klibinin ${worst.labelTr} kısmında (t≈${worst.absStartSec}s) ${worst.runSec} sn süren ${colorHint} tespit edildi (YAVG=${worst.meanYavg}, düşük varyans).`;
+  const fixHint = worst.isOpening
+    ? 'Açılışta gizli başlayan arka plan fotoğrafını (#sceneBgImg / .bg-photo opacity: 0) 0. kareden görünür yapıp animasyonu yeniden render edin; final renderda bölüm nefesi ilk-canlı-kare kilidi ölü açılışı otomatik atlar.'
+    : 'Erken kapanan custom_html çıkış animasyonunu kaldırıp (0-kota düzeltme + yeniden render) veya klibin boş kuyruğunu keserek sahnenin son kareye kadar dolu kalmasını sağlayın.';
 
   return [
     {
@@ -2968,8 +2989,7 @@ export async function auditVideoDeadFramesDeterministic(params: {
       issueCode: 'local_dead_frame',
       visualObservation: `Sahne videosunda ${worst.runSec} saniye boyunca ${colorHint} görünüyor (${worst.labelTr}).`,
       evidence,
-      fixHint:
-        'Erken kapanan custom_html çıkış animasyonunu kaldırıp (0-kota düzeltme + yeniden render) veya klibin boş kuyruğunu keserek sahnenin son kareye kadar dolu kalmasını sağlayın.',
+      fixHint,
       source: 'local',
     },
   ];

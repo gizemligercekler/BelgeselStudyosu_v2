@@ -7390,7 +7390,9 @@ def detect_video_dead_frame_bounds(
     last_alive_sec = dur_f
 
     # 1) Head scan (first ~4s at 4 fps) -> detect pre-reveal blank/dark-brown opening frames
-    h_win = max(0.5, min(float(head_scan_sec), dur_f * 0.45))
+    # v5.0.6: Scan up to min(head_scan_sec, dur_f - 0.4, dur_f * 0.72) so 2.0s-3.5s dead heads
+    # even on compact 4s-5s clips reliably reach `first_alive_sec`.
+    h_win = max(0.5, min(float(head_scan_sec), max(0.5, dur_f - 0.4), dur_f * 0.72))
     head_cmd = [
         ffmpeg_bin,
         "-hide_banner",
@@ -7404,9 +7406,10 @@ def detect_video_dead_frame_bounds(
     ]
     head_frames = _parse_signalstats_frames(_run_blackdetect_edge_probe(head_cmd, timeout_sec=timeout_sec))
     if head_frames and bool(head_frames[0]["dead"]):
+        max_head_cap = max(0.0, dur_f - 0.6)
         for fr in head_frames:
             if not bool(fr["dead"]):
-                first_alive_sec = min(dur_f * 0.45, max(0.0, float(fr["t"])))
+                first_alive_sec = min(max_head_cap, max(0.0, float(fr["t"])))
                 break
 
     # 2) Tail scan (last ~4.5s at 4 fps) -> detect early fade-out / dead dark-brown tail frames
@@ -7434,6 +7437,80 @@ def detect_video_dead_frame_bounds(
                 break
 
     return (round(first_alive_sec, 4), round(last_alive_sec, 4))
+
+
+CHAPTER_PAUSE_DEAD_HEAD_THRESHOLD_SEC = 0.20
+
+
+def resolve_chapter_pause_alive_head(
+    video_path: Path | str,
+    ffmpeg_bin: str,
+    raw_dur: float,
+    *,
+    trim_start: float = 0.0,
+    eff_in_dur: float | None = None,
+    is_chapter_start: bool = False,
+    chapter_pause_frames: int = 0,
+    alive_head_sec: float | None = None,
+    dead_head_threshold_sec: float = CHAPTER_PAUSE_DEAD_HEAD_THRESHOLD_SEC,
+    min_usable_dur_sec: float = 0.8,
+) -> dict[str, float | bool]:
+    """
+    v5.0.6 Chapter-Pause First-Alive-Frame Lock:
+    When a chapter-start scene (`is_chapter_start=True` and `chapter_pause_frames > 0`)
+    has a blank/dark-brown dead opening tail (`first_alive_sec > 0.20s`), NEVER freeze
+    `t = 0.0` during the chapter pause:
+      1. Lock the chapter-pause lead-in hold strictly to `first_alive_sec`.
+      2. Advance `trim_start` past the dead opening tail (when >= `min_usable_dur_sec` remains)
+         so the transition from chapter pause into active playback starts immediately on
+         live visuals with zero jump back to blank brown!
+    """
+    dur_f = max(0.0, float(raw_dur or 0.0))
+    cur_trim = max(0.0, float(trim_start or 0.0))
+    cur_eff = max(0.05, float(eff_in_dur)) if eff_in_dur is not None else max(0.05, dur_f - cur_trim)
+
+    detected_head = (
+        float(alive_head_sec)
+        if alive_head_sec is not None
+        else float(detect_video_dead_frame_bounds(video_path, ffmpeg_bin, dur_f)[0])
+    )
+    first_alive = max(cur_trim, detected_head)
+    has_chapter_pause = bool(is_chapter_start) and int(chapter_pause_frames or 0) > 0
+    dead_offset = max(0.0, first_alive - cur_trim)
+
+    if has_chapter_pause and first_alive > float(dead_head_threshold_sec) and dead_offset > 0.05:
+        if cur_eff - dead_offset >= float(min_usable_dur_sec):
+            new_trim = round(first_alive, 4)
+            new_eff = round(max(float(min_usable_dur_sec), cur_eff - dead_offset), 4)
+            return {
+                "first_alive_sec": round(first_alive, 4),
+                "trim_start": new_trim,
+                "eff_in_dur": new_eff,
+                "lead_seek_sec": new_trim,
+                "lead_pick_offset_sec": 0.0,
+                "skipped_dead_head_sec": round(dead_offset, 4),
+                "locked_alive_head": True,
+            }
+        safe_lead = round(min(max(cur_trim, dur_f - 0.1), first_alive), 4)
+        return {
+            "first_alive_sec": round(first_alive, 4),
+            "trim_start": round(cur_trim, 4),
+            "eff_in_dur": round(cur_eff, 4),
+            "lead_seek_sec": safe_lead,
+            "lead_pick_offset_sec": round(max(0.0, safe_lead - cur_trim), 4),
+            "skipped_dead_head_sec": 0.0,
+            "locked_alive_head": True,
+        }
+
+    return {
+        "first_alive_sec": round(first_alive, 4),
+        "trim_start": round(cur_trim, 4),
+        "eff_in_dur": round(cur_eff, 4),
+        "lead_seek_sec": round(first_alive, 4),
+        "lead_pick_offset_sec": round(max(0.0, first_alive - cur_trim), 4),
+        "skipped_dead_head_sec": 0.0,
+        "locked_alive_head": False,
+    }
 
 
 def prepare_video_scene(
@@ -7467,10 +7544,16 @@ def prepare_video_scene(
     media_type = str(scene_meta.get("media_type") or "").strip().lower()
     should_trim_black_edges = media_type != "motion_graphic"
 
+    is_chapter_start_flag: bool = (
+        bool(scene_meta.get("is_chapter_start"))
+        if scene_meta.get("is_chapter_start") is not None
+        else (lead_in_frames > 0)
+    )
+
     # Measure effective duration of each sub-clip
     clip_infos: list[dict] = []
     source_dur = 0.0
-    for cl in clips:
+    for clip_idx, cl in enumerate(clips):
         cl_path: Path = cl["path"]
         raw_dur = probe_media_duration(ffprobe_bin, cl_path)
         trim_start = max(0.0, float(cl.get("trimStartSec") or 0.0))
@@ -7483,6 +7566,8 @@ def prepare_video_scene(
         edge_head_trim = 0.0
         edge_tail_trim = 0.0
         first_alive_sec = trim_start
+        lead_seek_sec = trim_start
+        lead_pick_offset_sec = 0.0
         if should_trim_black_edges and cl_path.suffix.lower() in VIDEO_BLACK_EDGE_EXTS:
             h_trim, t_trim = detect_video_black_edges(
                 video_path=cl_path,
@@ -7505,14 +7590,13 @@ def prepare_video_scene(
                         eff_in_dur = max(0.05, eff_in_dur - extra_tail)
                         edge_tail_trim = t_trim
 
-        # v4.9.8: Universal dead/solid dark-brown head & tail guard (covers BOTH video & motion_graphic)
+        # v4.9.8 + v5.0.6: Universal dead/solid dark-brown head & tail guard (covers BOTH video & motion_graphic)
         if cl_path.suffix.lower() in VIDEO_BLACK_EDGE_EXTS and raw_dur >= 1.2:
             alive_head, alive_tail = detect_video_dead_frame_bounds(
                 video_path=cl_path,
                 ffmpeg_bin=ffmpeg_bin,
                 clip_duration_sec=raw_dur,
             )
-            first_alive_sec = max(trim_start, alive_head)
             if alive_tail < raw_dur - 0.15:
                 clip_end_pos = trim_start + eff_in_dur
                 if clip_end_pos > alive_tail:
@@ -7521,6 +7605,34 @@ def prepare_video_scene(
                         eff_in_dur = max(0.8, eff_in_dur - extra_dead_tail)
                         edge_tail_trim = max(edge_tail_trim, round(raw_dur - alive_tail, 4))
 
+            # v5.0.6: Chapter-pause first-alive-frame lock — skip dead dark-brown opening head (> 0.20s)
+            # and hold first alive frame across chapter_pause so blank frame 0 is NEVER frozen!
+            head_lock = resolve_chapter_pause_alive_head(
+                video_path=cl_path,
+                ffmpeg_bin=ffmpeg_bin,
+                raw_dur=raw_dur,
+                trim_start=trim_start,
+                eff_in_dur=eff_in_dur,
+                is_chapter_start=(clip_idx == 0 and is_chapter_start_flag),
+                chapter_pause_frames=(lead_in_frames if clip_idx == 0 else 0),
+                alive_head_sec=alive_head,
+            )
+            first_alive_sec = float(head_lock["first_alive_sec"])
+            trim_start = float(head_lock["trim_start"])
+            eff_in_dur = float(head_lock["eff_in_dur"])
+            lead_seek_sec = float(head_lock["lead_seek_sec"])
+            lead_pick_offset_sec = float(head_lock["lead_pick_offset_sec"])
+            if bool(head_lock["locked_alive_head"]):
+                skipped_sec = float(head_lock["skipped_dead_head_sec"])
+                if skipped_sec > 0.0:
+                    edge_head_trim = max(edge_head_trim, skipped_sec)
+                print(
+                    f"  [CHAPTER_PAUSE_ALIVE_LOCK] Sahne {scene_meta.get('scene_num')}: "
+                    f"olu acilis ({first_alive_sec:.2f}s) tespit edildi; "
+                    f"bolum nefesi ilk canli kareye (t={lead_seek_sec:.2f}s, atlanan={skipped_sec:.2f}s) kilitlendi.",
+                    flush=True,
+                )
+
         speed = float(cl.get("speed") or 1.0)
         speed = max(0.25, min(4.0, speed))
         eff_out_dur = eff_in_dur / speed
@@ -7528,6 +7640,8 @@ def prepare_video_scene(
             "path": cl_path,
             "trim_start": trim_start,
             "first_alive_sec": first_alive_sec,
+            "lead_seek_sec": lead_seek_sec,
+            "lead_pick_offset_sec": lead_pick_offset_sec,
             "eff_in_dur": eff_in_dur,
             "speed": speed,
             "eff_out_dur": eff_out_dur,
@@ -7617,7 +7731,13 @@ def prepare_video_scene(
             if first_ci is not None:
                 lead_offset_sec = max(
                     0.0,
-                    float(first_ci.get("first_alive_sec", first_ci["trim_start"])) - float(first_ci["trim_start"]),
+                    float(
+                        first_ci.get(
+                            "lead_pick_offset_sec",
+                            float(first_ci.get("first_alive_sec", first_ci["trim_start"]))
+                            - float(first_ci["trim_start"]),
+                        )
+                    ),
                 )
             max_pick_frame = max(0, int(round(max(0.0, source_dur - 0.1) * fps)))
             lead_pick_frame = max(0, min(max_pick_frame, int(round(lead_offset_sec * fps))))
@@ -7638,7 +7758,10 @@ def prepare_video_scene(
                 ext_cmd = [
                     ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
                 ]
-                lead_seek_sec = max(float(first_ci["trim_start"]), float(first_ci.get("first_alive_sec", 0.0)))
+                lead_seek_sec = max(
+                    float(first_ci["trim_start"]),
+                    float(first_ci.get("lead_seek_sec", first_ci.get("first_alive_sec", 0.0))),
+                )
                 if lead_seek_sec > 0.001:
                     ext_cmd.extend(["-ss", f"{lead_seek_sec:.4f}"])
                 ext_cmd.extend([
@@ -8929,9 +9052,11 @@ def compute_prep_video_fingerprint(sm: dict, fps: int, zoom_speed: float) -> str
         "media_type": str(sm.get("media_type") or ""),
         "video_fit_mode": str(sm.get("video_fit_mode") or ""),
         "l_frames": int(sm.get("l_frames") or 0),
+        "is_chapter_start": bool(sm.get("is_chapter_start")),
+        "chapter_pause_frames": int(sm.get("chapter_pause_frames") or 0),
         "fps": int(fps),
         "zoom_speed": round(float(zoom_speed), 6),
-        "black_edge_trimmer": "v4.7.5",
+        "black_edge_trimmer": "v5.0.6",
         "clips": clips_sig,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -11921,6 +12046,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 "orig_start_sec": sp["orig_start_sec"],
                 "timeline_f": sp["timeline_f"],
                 "orig_timeline_f": sp["orig_timeline_f"],
+                "is_chapter_start": bool(sp.get("is_chapter_start") or ps.get("is_chapter_start")),
                 "chapter_pause_frames": sp["chapter_pause_frames"],
                 "chapter_pause_sec": sp["chapter_pause_sec"],
                 "l_frames": l_frames,
