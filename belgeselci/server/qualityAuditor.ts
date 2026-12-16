@@ -9574,7 +9574,16 @@ export async function runZeroClickSafeAutoHeal(
   );
 
   // Apply all timeline.json mutations (inlineHtml, needsRerender, SFX, chapter cuts) in ONE atomic lock!
-  if (htmlMutations.length > 0 || sfxUpdates.length > 0 || chapterSnaps.length > 0) {
+  // v5.0.5: Also persist `sfxAutoSynced = true` so `render_v2.py` / `micro_sfx.py` never injects
+  // unseen event SFX behind empty UI cards ("Görmediğin Ses Çalmaz!").
+  const needsSfxSyncMarker =
+    scenes.length > 0 && (timeline as Record<string, unknown>).sfxAutoSynced !== true;
+  if (
+    htmlMutations.length > 0 ||
+    sfxUpdates.length > 0 ||
+    chapterSnaps.length > 0 ||
+    needsSfxSyncMarker
+  ) {
     await withProjectTimelineLock(projectSlug, async () => {
       const doc = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
       const docScenes = Array.isArray(doc.scenes)
@@ -9737,6 +9746,10 @@ export async function runZeroClickSafeAutoHeal(
           detailTr: desc,
         });
         chapterCutCount += 1;
+      }
+
+      if (docScenes.length > 0) {
+        doc.sfxAutoSynced = true;
       }
 
       await writeJsonFileAtomic(timelinePath, doc);

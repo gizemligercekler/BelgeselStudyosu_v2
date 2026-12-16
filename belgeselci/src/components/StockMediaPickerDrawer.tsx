@@ -14,11 +14,13 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  ArchiveCleanNameSuggestion,
   ArchiveListStats,
   ArchiveManagedItem,
   ArchiveQualityFlag,
@@ -28,19 +30,45 @@ import {
   TimelineScene,
 } from '../types/editor';
 import {
+  cleanArchiveNamesApi,
   deleteArchiveItemsApi,
   downloadStockMedia,
   exportApprovedProjectMediaToArchiveApi,
   fetchArchiveItemsApi,
+  renameArchiveItemApi,
   searchStockMedia,
   StockDownloadResponse,
   StockDuplicateMediaError,
-  updateArchiveItemMetaApi,
   uploadSceneMediaFile,
 } from '../services/editorApi';
 
 export type MediaArchiveTab = 'pick' | 'manage';
-type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate';
+type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate' | 'bad_name';
+
+const ARCHIVE_CLOSED_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'mimari_tapinak', label: 'Mimari & Tapınak (mimari_tapinak)' },
+  { id: 'rituel_sunak', label: 'Ritüel & Sunak (rituel_sunak)' },
+  { id: 'arkeoloji_eser', label: 'Arkeoloji & Eser (arkeoloji_eser)' },
+  { id: 'harita_belge', label: 'Harita & Belge (harita_belge)' },
+  { id: 'doga_atmosfer', label: 'Doğa & Atmosfer (doga_atmosfer)' },
+  { id: 'insan_topluluk', label: 'İnsan & Topluluk (insan_topluluk)' },
+  { id: 'savas_kusatma', label: 'Savaş & Kuşatma (savas_kusatma)' },
+  { id: 'deniz_ticaret', label: 'Deniz & Ticaret (deniz_ticaret)' },
+  { id: 'kent_gunluk_yasam', label: 'Kent & Günlük Yaşam (kent_gunluk_yasam)' },
+  { id: 'bilim_teknoloji', label: 'Bilim & Teknoloji (bilim_teknoloji)' },
+];
+
+const ARCHIVE_CLOSED_ERAS: readonly string[] = [
+  'Tarih Öncesi',
+  'Neolitik Çağ',
+  'Tunç Çağı',
+  'Demir Çağı',
+  'Antik Çağ',
+  'Orta Çağ',
+  'Yakın Çağ',
+  'Modern Çağ',
+  'Doğa / Zamansız',
+];
 
 interface StockMediaPickerDrawerProps {
   scene?: TimelineScene;
@@ -86,6 +114,10 @@ const QUALITY_FLAG_META: Record<
   duplicate: {
     label: 'Tekrar',
     className: 'border-violet-500/40 bg-violet-500/15 text-violet-200',
+  },
+  bad_name: {
+    label: 'Bozuk İsim',
+    className: 'border-orange-500/45 bg-orange-500/20 text-orange-200',
   },
   untagged: {
     label: 'Etiketsiz',
@@ -237,11 +269,14 @@ const ArchiveManagerCard: React.FC<{
   isDeleting: boolean;
   isSavingEdit: boolean;
   onToggleSelect: () => void;
+  onSuggestCleanName: () => Promise<ArchiveCleanNameSuggestion | null>;
   onSaveEdit: (patch: {
+    titleTr: string;
     category: string;
     era: string;
     tagsTr: string[];
     qualityNote: string;
+    renameDiskFile: boolean;
   }) => Promise<void>;
   onDeleteSingle: () => Promise<void>;
 }> = ({
@@ -250,22 +285,49 @@ const ArchiveManagerCard: React.FC<{
   isDeleting,
   isSavingEdit,
   onToggleSelect,
+  onSuggestCleanName,
   onSaveEdit,
   onDeleteSingle,
 }) => {
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [titleInput, setTitleInput] = useState(item.titleTr || item.filename || '');
   const [categoryInput, setCategoryInput] = useState(item.category || '');
   const [eraInput, setEraInput] = useState(item.era || '');
   const [tagsInput, setTagsInput] = useState((item.tagsTr || []).join(', '));
   const [noteInput, setNoteInput] = useState(item.qualityNote || '');
+  const [renameDiskFile, setRenameDiskFile] = useState(Boolean(item.hasBadName));
+  const [isSuggestingName, setIsSuggestingName] = useState(false);
+  const [suggestedFilenamePreview, setSuggestedFilenamePreview] = useState('');
 
   useEffect(() => {
+    setTitleInput(item.titleTr || item.filename || '');
     setCategoryInput(item.category || '');
     setEraInput(item.era || '');
     setTagsInput((item.tagsTr || []).join(', '));
     setNoteInput(item.qualityNote || '');
-  }, [item.category, item.era, item.tagsTr, item.qualityNote]);
+    setRenameDiskFile(Boolean(item.hasBadName));
+    setSuggestedFilenamePreview('');
+  }, [item.titleTr, item.filename, item.category, item.era, item.tagsTr, item.qualityNote, item.hasBadName]);
+
+  const handleSuggestClick = async () => {
+    setIsSuggestingName(true);
+    try {
+      const sug = await onSuggestCleanName();
+      if (sug) {
+        setTitleInput(sug.titleTr);
+        setCategoryInput(sug.category);
+        setEraInput(sug.era);
+        if (Array.isArray(sug.tagsTr) && sug.tagsTr.length > 0) {
+          setTagsInput(sug.tagsTr.join(', '));
+        }
+        setSuggestedFilenamePreview(sug.suggestedFilename || '');
+        setRenameDiskFile(true);
+      }
+    } finally {
+      setIsSuggestingName(false);
+    }
+  };
 
   const handleSubmitEdit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -274,13 +336,18 @@ const ArchiveManagerCard: React.FC<{
       .map((t) => t.trim())
       .filter(Boolean);
     await onSaveEdit({
-      category: categoryInput.trim() || 'genel',
+      titleTr: titleInput.trim() || item.titleTr || item.filename,
+      category: categoryInput.trim() || 'arkeoloji_eser',
       era: eraInput.trim(),
       tagsTr: tags,
       qualityNote: noteInput.trim(),
+      renameDiskFile,
     });
     setEditing(false);
   };
+
+  const categoryHasOption = ARCHIVE_CLOSED_CATEGORIES.some((c) => c.id === categoryInput);
+  const eraHasOption = ARCHIVE_CLOSED_ERAS.includes(eraInput);
 
   return (
     <div
@@ -289,7 +356,9 @@ const ArchiveManagerCard: React.FC<{
           ? 'border-[#D99B26]/70 bg-[#171C28]'
           : item.hasProblem
             ? 'border-amber-500/30 bg-[#101520] hover:border-amber-400/50'
-            : 'border-white/[0.08] bg-[#0B0F17] hover:border-white/[0.2]'
+            : item.hasBadName
+              ? 'border-orange-500/35 bg-[#101520] hover:border-orange-400/55'
+              : 'border-white/[0.08] bg-[#0B0F17] hover:border-white/[0.2]'
       }`}
     >
       {/* Media Preview */}
@@ -384,21 +453,64 @@ const ArchiveManagerCard: React.FC<{
 
         {editing ? (
           <form onSubmit={(e) => void handleSubmitEdit(e)} className="space-y-1.5 border-t border-white/[0.08] pt-2">
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="flex items-center gap-1">
               <input
                 type="text"
+                value={titleInput}
+                onChange={(e) => setTitleInput(e.target.value)}
+                placeholder="Temiz Türkçe ad (örn. Antik Taş Sunak)"
+                className="min-w-0 flex-1 rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={isSuggestingName || isSavingEdit}
+                onClick={() => void handleSuggestClick()}
+                title="Kapalı Türkçe taksonomi ile temiz başlık, kategori ve dönem öner"
+                className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded border border-[#D99B26]/55 bg-[#D99B26]/15 px-2 py-1 text-[10px] font-semibold text-[#FDE68A] transition-all hover:border-[#D99B26]/80 hover:bg-[#D99B26]/25 active:scale-[0.98] disabled:opacity-50"
+              >
+                {isSuggestingName ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-[#D99B26]" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-[#D99B26]" />
+                )}
+                <span>✨ Temiz Türkçe Öner</span>
+              </button>
+            </div>
+            {suggestedFilenamePreview && (
+              <p className="truncate font-mono text-[10px] text-emerald-300/90">
+                → {suggestedFilenamePreview}
+              </p>
+            )}
+            <div className="grid grid-cols-2 gap-1.5">
+              <select
                 value={categoryInput}
                 onChange={(e) => setCategoryInput(e.target.value)}
-                placeholder="Kategori (örn. kenan)"
-                className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
-              />
-              <input
-                type="text"
+                aria-label="Kategori seçimi"
+                className="rounded border border-white/[0.12] bg-[#0B0F17] px-1.5 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+              >
+                {!categoryHasOption && categoryInput && (
+                  <option value={categoryInput}>{categoryInput}</option>
+                )}
+                {ARCHIVE_CLOSED_CATEGORIES.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+              <select
                 value={eraInput}
                 onChange={(e) => setEraInput(e.target.value)}
-                placeholder="Dönem (örn. tunç çağı)"
-                className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
-              />
+                aria-label="Dönem seçimi"
+                className="rounded border border-white/[0.12] bg-[#0B0F17] px-1.5 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
+              >
+                <option value="">Dönem Seç...</option>
+                {!eraHasOption && eraInput && <option value={eraInput}>{eraInput}</option>}
+                {ARCHIVE_CLOSED_ERAS.map((eraOpt) => (
+                  <option key={eraOpt} value={eraOpt}>
+                    {eraOpt}
+                  </option>
+                ))}
+              </select>
             </div>
             <input
               type="text"
@@ -414,6 +526,15 @@ const ArchiveManagerCard: React.FC<{
               placeholder="Kalite notu (isteğe bağlı)"
               className="w-full rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-1 text-[11px] text-[#F1F5F9] focus:border-[#D99B26]/60 focus:outline-none"
             />
+            <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-[#94A3B8]">
+              <input
+                type="checkbox"
+                checked={renameDiskFile}
+                onChange={(e) => setRenameDiskFile(e.target.checked)}
+                className="h-3 w-3 accent-[#D99B26]"
+              />
+              <span>Disk dosya adını da temizle (yalnızca media-library/)</span>
+            </label>
             <div className="flex items-center justify-end gap-1.5 pt-0.5">
               <button
                 type="button"
@@ -550,7 +671,9 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           ? archiveFilterChip
           : 'all';
       const quality =
-        archiveFilterChip === 'problematic' || archiveFilterChip === 'duplicate'
+        archiveFilterChip === 'problematic' ||
+        archiveFilterChip === 'duplicate' ||
+        archiveFilterChip === 'bad_name'
           ? archiveFilterChip
           : 'all';
       const res = await fetchArchiveItemsApi({
@@ -601,16 +724,52 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     setSelectedArchiveIds(new Set(ids));
   };
 
+  const handleSuggestArchiveCleanName = async (
+    itemId: string
+  ): Promise<ArchiveCleanNameSuggestion | null> => {
+    setArchiveError(null);
+    try {
+      const res = await cleanArchiveNamesApi({
+        ids: [itemId],
+        onlySuggest: true,
+        renameDiskFile: true,
+      });
+      return res.suggestions?.[0] || null;
+    } catch (err) {
+      setArchiveError(err instanceof Error ? err.message : 'Temiz Türkçe ad önerilemedi.');
+      return null;
+    }
+  };
+
   const handleSaveArchiveEdit = async (
     itemId: string,
-    patch: { category: string; era: string; tagsTr: string[]; qualityNote: string }
+    patch: {
+      titleTr: string;
+      category: string;
+      era: string;
+      tagsTr: string[];
+      qualityNote: string;
+      renameDiskFile: boolean;
+    }
   ) => {
     setSavingItemId(itemId);
     setArchiveError(null);
     try {
-      const res = await updateArchiveItemMetaApi(itemId, patch);
+      const res = await renameArchiveItemApi(itemId, {
+        titleTr: patch.titleTr,
+        category: patch.category,
+        era: patch.era,
+        tagsTr: patch.tagsTr,
+        qualityNote: patch.qualityNote,
+        renameDiskFile: patch.renameDiskFile,
+      });
       setArchiveItems((prev) => prev.map((it) => (it.id === itemId ? res.item : it)));
-      setArchiveNotice('✓ Arşiv tasnifi güncellendi.');
+      setArchiveNotice(
+        res.renamedOnDisk
+          ? `✓ Temiz Türkçe ad kaydedildi: ${res.item.titleTr} (${res.newFilename})`
+          : `✓ Arşiv tasnifi güncellendi: ${res.item.titleTr}`
+      );
+      void loadArchiveItems();
     } catch (err) {
       setArchiveError(err instanceof Error ? err.message : 'Tasnif güncellenemedi.');
     } finally {
@@ -1140,6 +1299,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                     label: `Sorunlu/Düşük Kalite (${archiveStats?.problematic ?? 0})`,
                   },
                   { id: 'duplicate', label: `Tekrar (${archiveStats?.duplicates ?? 0})` },
+                  { id: 'bad_name', label: `🏷️ Bozuk İsim (${archiveStats?.badNames ?? 0})` },
                 ] as Array<{ id: ArchiveFilterChip; label: string }>
               ).map((chip) => (
                 <button
@@ -1318,6 +1478,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                   isDeleting={isDeletingArchive}
                   isSavingEdit={savingItemId === item.id}
                   onToggleSelect={() => handleToggleArchiveSelect(item.id)}
+                  onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
                   onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
                   onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
                 />

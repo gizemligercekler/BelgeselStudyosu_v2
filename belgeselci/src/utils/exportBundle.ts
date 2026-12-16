@@ -114,6 +114,7 @@ export interface ExportTimelinePayload {
     chapterTitle?: string;
     is_chapter_start?: boolean;
     muteAutoSfx?: boolean;
+    sfxLocked?: boolean;
     customSfx?: SceneCustomSfxConfig | null;
     sfxVolumeDb?: number | null;
   }>;
@@ -578,6 +579,7 @@ export function buildTimelineJson(
           ? { kineticSubtitleOverride: sc.kineticSubtitleOverride }
           : {}),
         ...(sc.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
+        ...(sc.sfxLocked === true ? { sfxLocked: true } : {}),
         ...(typeof sc.sfxVolumeDb === 'number' && Number.isFinite(sc.sfxVolumeDb)
           ? { sfxVolumeDb: Math.max(-30, Math.min(-4, Math.round(sc.sfxVolumeDb * 10) / 10)) }
           : {}),

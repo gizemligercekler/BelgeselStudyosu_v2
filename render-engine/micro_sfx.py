@@ -690,11 +690,9 @@ EVENT_SFX_CATALOG: tuple[dict[str, Any], ...] = (
         ),
         "text_terms": (
             "gokgurultusu", "gok gurultusu", "gok gurultu", "gok gurultuleri",
-            "gok gurledi", "gurle", "gurledi", "gurluyor", "gurleyen", "gurlemesi",
-            "yildirim", "yildirimlar", "yildirimi", "yildirimlari",
+            "gok gurledi", "yildirim", "yildirimlar", "yildirimi", "yildirimlari",
             "simsek", "simsekler", "simsegi", "simsekleri",
-            "firtina", "firtinasi", "firtinalar", "firtinada", "firtinanin",
-            "thunder", "thunderbolt", "thunderstorm", "lightning", "storm", "storms",
+            "thunder", "thunderbolt", "thunderstorm", "lightning",
         ),
     },
     {
@@ -1447,13 +1445,14 @@ def _confirm_physical_concept_in_visual(
     vis_f = _fold_ascii_lower(visual_context_text)
 
     if concept == "thunder":
-        if re.search(r"\b(?:lightning|thunder|storm|simsek|yildirim|firtina)\b", atmo_f):
+        # v5.0.5 Rule A: Thunder/lightning MUST NEVER trigger from generic dark clouds,
+        # smoke, siege, or stormy sky alone — strictly requires explicit lightning/thunder!
+        if re.search(
+            r"\b(?:lightning|thunder|thunderbolt|thunderstorm|simsek\w*|yildirim\w*|gok\s*gurultu\w*|gokgurultu\w*)\b",
+            atmo_f,
+        ):
             return (True, "atmosphere_lightning")
-        m = re.search(
-            r"\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s+clouds?|stormy\s+sky|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\w*)\b",
-            vis_f,
-        )
-        return (True, m.group(0)) if m else (False, None)
+        return confirm_thunder_lightning_in_visual(visual_context_text)
     if concept == "rain":
         if re.search(r"\b(?:rain|rainfall|downpour|yagmur|saganak)\b", atmo_f):
             return (True, "atmosphere_rain")
@@ -1533,6 +1532,95 @@ def confirm_raptor_concept_in_visual(visual_context_text: str) -> tuple[bool, st
     return (False, None)
 
 
+STRICT_THUNDER_LIGHTNING_VISUAL_RE = re.compile(
+    r"\b(?:"
+    r"lightning(?:\s+bolts?|\s+strikes?|\s+flash(?:es)?)?|"
+    r"bolts?\s+of\s+lightning|"
+    r"thunderbolt\w*|"
+    r"thunderstorm\w*|"
+    r"thunder(?:ing|clap\w*)?|"
+    r"simsek\w*|"
+    r"yildirim\w*|"
+    r"gok\s*gurultu\w*|"
+    r"gokgurultu\w*|"
+    r"atmo[_\s]+[a-z0-9_\s]*lightning[a-z0-9_]*"
+    r")\b"
+)
+
+
+def confirm_thunder_lightning_in_visual(visual_context_text: str) -> tuple[bool, str | None]:
+    """
+    v5.0.5 Strict Lightning-Only Thunder Guard:
+    `thunder_lightning` (`thunder_crack_rumble.mp3`) NEVER triggers from dark clouds,
+    dark sky, smoke, stormy weather, or siege scenes (`kara bulut`, `karanlık gökyüzü`,
+    `duman`, `fırtınalı hava`, `storm clouds`, `kuşatma`).
+    Matches ONLY when explicit lightning / thunderbolt / thunderstorm / şimşek / yıldırım /
+    gök gürültüsü appears in a non-negated, non-depiction visual context.
+    """
+    raw = str(visual_context_text or "").strip()
+    if not raw:
+        return (False, None)
+
+    for sent in re.split(r"[.!?;:\n]+", raw):
+        sent_folded = _fold_ascii_lower(sent)
+        if not sent_folded:
+            continue
+        for m in STRICT_THUNDER_LIGHTNING_VISUAL_RE.finditer(sent_folded):
+            if _is_match_negated_in_sentence(sent_folded, m.start(), m.end()):
+                continue
+            prefix_slice = sent_folded[max(0, m.start() - 12):m.start()]
+            if re.search(r"\b(?:0|zero|sifir)\s*$", prefix_slice):
+                continue
+            matched_tok = m.group(0)
+            if not matched_tok.startswith("atmo"):
+                if find_depiction_or_motif_context(sent_folded, m.start(), m.end()) is not None:
+                    continue
+            return (True, matched_tok)
+    return (False, None)
+
+
+def timeline_has_explicit_sfx_plan(
+    timeline_data: dict[str, Any] | None,
+    scenes: list[dict[str, Any]] | None = None,
+) -> bool:
+    """
+    v5.0.5 Rule B ("Görmediğin Ses Çalmaz!" — WYSIWYG Event SFX Guard):
+    Returns True when the timeline has already passed v5.0.0+ automatic SFX sync
+    (`sfxAutoSynced` / `explicitSfxPlan` / `sfxWysiwygMode`) or carries an explicit
+    visible real-SFX track (`realSfxTrack` / `realSfxEvents`), so `micro_sfx.py`
+    never silently injects unseen background event SFX (`thunder` / `vulture` / `battle`)
+    behind scenes where the user's card shows an empty `+ 🔊 SFX` slot.
+    """
+    if isinstance(timeline_data, dict):
+        if (
+            timeline_data.get("sfxAutoSynced") is True
+            or timeline_data.get("explicitSfxPlan") is True
+            or timeline_data.get("sfxWysiwygMode") is True
+        ):
+            return True
+        studio_flow = timeline_data.get("studioFlow")
+        if isinstance(studio_flow, dict) and (
+            studio_flow.get("sfxAutoSynced") is True
+            or studio_flow.get("explicitSfxPlan") is True
+            or studio_flow.get("sfxWysiwygMode") is True
+        ):
+            return True
+        for track_key in ("realSfxTrack", "realSfxEvents"):
+            track_val = timeline_data.get(track_key)
+            if isinstance(track_val, list) and len(track_val) > 0:
+                return True
+    if isinstance(scenes, list):
+        for sc in scenes:
+            if not isinstance(sc, dict):
+                continue
+            if sc.get("sfxAutoSynced") is True:
+                return True
+            raw = sc.get("raw")
+            if isinstance(raw, dict) and raw.get("sfxAutoSynced") is True:
+                return True
+    return False
+
+
 def _extract_scene_prompt_text(scene: dict[str, Any]) -> str:
     parts: list[str] = []
     for key in ("imagePrompt", "visualPrompt", "visualDescription", "image_prompt", "visual_prompt"):
@@ -1571,20 +1659,34 @@ def plan_event_sfx_events(
     probe_duration_fn: Callable[[Path], float] | None = None,
     sfx_root: Path | str | None = None,
     user_sfx_defaults: dict[str, float] | None = None,
+    explicit_sfx_plan: bool = False,
+    timeline_data: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Plans deterministic, 0.0000s-drift cultural & nature Event SFX from `sfx-library/events/`.
     Rules:
+      - v5.0.5 Rule A: `thunder_lightning` strictly requires explicit lightning/thunder in
+        visual/atmosphere (never dark clouds, smoke, siege, or generic stormy sky).
+      - v5.0.5 Rule B ("Görmediğin Ses Çalmaz!" — WYSIWYG): When `explicit_sfx_plan` or
+        `timeline_has_explicit_sfx_plan(timeline_data, scenes)` is True, NEVER secretly inject
+        unseen event SFX behind scenes with an empty `+ 🔊 SFX` card.
       - v4.9.7 Audio-Visual Harmony Rule 1: Physical/nature SFX (rain, thunder, fire, sea, wind, battle)
         NEVER trigger from narration text alone; visualPrompt/atmosphereFx/mediaMeta confirmation is required.
-      - v4.9.7 Audio-Visual Harmony Rule 2: Active visual/atmosphere physical cues (e.g. `atmo_v495_lightning_subtle`,
-        storm/lightning, rain, fire, sea, wind) auto-trigger matching SFX even if narration omits the word.
       - Strict negative-context shield & depiction/relief/stone/monument/infographic shield.
-      - Per-scene `muteAutoSfx: true` or valid `customSfx` overrides skip automatic Event-SFX on that scene only.
+      - Per-scene `muteAutoSfx: true`, `sfxMuted: true`, `sfxLocked: true` (without `customSfx`),
+        or valid `customSfx` overrides skip automatic Event-SFX on that scene only.
       - Max 1 event per scene; minimum `45.0s` cooldown between consecutive event SFX.
       - Subtle `-27.0 dB` level with smooth fades & exact `0.0000s` drift via `TimelineOffsetMapper.map_narration`.
     """
     if not event_library or not isinstance(scenes, list) or not scenes:
+        return []
+
+    if explicit_sfx_plan or timeline_has_explicit_sfx_plan(timeline_data, scenes):
+        print(
+            "[EVENT_SFX] WYSIWYG kalkanı aktif (sfxAutoSynced / explicitSfxPlan) -> "
+            "kartta görünmeyen gizli olay SFX'i eklenmedi.",
+            flush=True,
+        )
         return []
 
     eff_cooldown = max(0.0, float(cooldown_sec))
@@ -1904,14 +2006,25 @@ def resolve_user_sfx_default_db(
 
 
 def is_scene_auto_sfx_muted(scene: dict[str, Any] | None) -> bool:
-    """Returns True if the scene explicitly sets `muteAutoSfx: true`."""
+    """
+    Returns True if automatic SFX MUST be suppressed on this scene:
+      - `muteAutoSfx: true` or `sfxMuted: true` (top-level or inside `raw`), OR
+      - `sfxLocked: true` with NO explicit `customSfx` (v5.0.5 WYSIWYG locked-empty guard).
+    """
     if not isinstance(scene, dict):
         return False
-    if scene.get("muteAutoSfx") is True:
-        return True
     raw = scene.get("raw")
-    if isinstance(raw, dict) and raw.get("muteAutoSfx") is True:
+    raw_dict = raw if isinstance(raw, dict) else {}
+
+    if scene.get("muteAutoSfx") is True or raw_dict.get("muteAutoSfx") is True:
         return True
+    if scene.get("sfxMuted") is True or raw_dict.get("sfxMuted") is True:
+        return True
+
+    is_locked = scene.get("sfxLocked") is True or raw_dict.get("sfxLocked") is True
+    if is_locked and extract_scene_custom_sfx(scene) is None:
+        return True
+
     return False
 
 

@@ -1,10 +1,13 @@
 import {
   AmbienceStatusResponse,
+  ArchiveCleanNamesResponse,
   ArchiveDeleteResult,
   ArchiveExportApprovedResult,
   ArchiveListResponse,
   ArchiveManagedItem,
   ArchivePatchInput,
+  ArchiveRenameInput,
+  ArchiveRenameResponse,
   AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
@@ -5399,7 +5402,7 @@ export async function generateMusicPromptApi(
 export async function fetchArchiveItemsApi(
   filters?: {
     kind?: 'all' | 'image' | 'video';
-    quality?: 'all' | 'problematic' | 'duplicate' | 'ok' | 'untagged';
+    quality?: 'all' | 'problematic' | 'duplicate' | 'bad_name' | 'ok' | 'untagged';
     category?: string;
     era?: string;
     search?: string;
@@ -5440,6 +5443,52 @@ export async function updateArchiveItemMetaApi(
       body: JSON.stringify(patch),
     },
     'Arşiv Öğesi Güncelleme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function renameArchiveItemApi(
+  itemId: string,
+  payload: ArchiveRenameInput,
+  signal?: AbortSignal
+): Promise<ArchiveRenameResponse> {
+  const result = await runSingleFetch<ArchiveRenameResponse>(
+    `/api/archive/items/${encodeURIComponent(itemId)}/rename`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Arşiv Öğesi Yeniden Adlandırma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function cleanArchiveNamesApi(
+  payload: {
+    ids?: string[];
+    onlySuggest?: boolean;
+    renameDiskFile?: boolean;
+    useLlm?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<ArchiveCleanNamesResponse> {
+  const result = await runSingleFetch<ArchiveCleanNamesResponse>(
+    '/api/archive/items/clean-names',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    'Arşiv Temiz Türkçe İsimlendirme',
     signal
   );
   if (!result.ok) {

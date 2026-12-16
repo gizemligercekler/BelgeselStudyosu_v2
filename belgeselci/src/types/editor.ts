@@ -1376,7 +1376,13 @@ export interface YoutubePackagerGenerateResponse {
 // ---------------------------------------------------------------------------
 // v4.9.7: Single-Screen Media Archive Management Center (`media-library/`)
 // ---------------------------------------------------------------------------
-export type ArchiveQualityFlag = 'low_res' | 'non_16_9' | 'duplicate' | 'untagged' | 'ok';
+export type ArchiveQualityFlag =
+  | 'low_res'
+  | 'non_16_9'
+  | 'duplicate'
+  | 'untagged'
+  | 'bad_name'
+  | 'ok';
 
 export interface ArchiveManagedItem {
   id: string;
@@ -1397,6 +1403,8 @@ export interface ArchiveManagedItem {
   qualityNote: string;
   qualityFlags: ArchiveQualityFlag[];
   hasProblem: boolean;
+  hasBadName: boolean;
+  badNameReasons?: string[];
   isDuplicate: boolean;
   duplicateGroupHash?: string;
   sha256: string;
@@ -1414,6 +1422,7 @@ export interface ArchiveListStats {
   non169: number;
   duplicates: number;
   untagged: number;
+  badNames: number;
   totalSizeBytes: number;
 }
 
@@ -1432,6 +1441,41 @@ export interface ArchivePatchInput {
   tagsTr?: string[];
   tagsEn?: string[];
   qualityNote?: string;
+}
+
+export interface ArchiveRenameInput extends ArchivePatchInput {
+  titleTr: string;
+  renameDiskFile?: boolean;
+}
+
+export interface ArchiveRenameResponse {
+  ok: boolean;
+  item: ArchiveManagedItem;
+  renamedOnDisk: boolean;
+  oldFilename: string;
+  newFilename: string;
+  oldRelPath: string;
+  newRelPath: string;
+}
+
+export interface ArchiveCleanNameSuggestion {
+  id: string;
+  titleTr: string;
+  category: string;
+  era: string;
+  suggestedFilename: string;
+  tagsTr: string[];
+  reason: string;
+}
+
+export interface ArchiveCleanNamesResponse {
+  ok: boolean;
+  modelUsed: string;
+  usedLlm: boolean;
+  cleanedCount: number;
+  suggestions: ArchiveCleanNameSuggestion[];
+  updatedItems: ArchiveManagedItem[];
+  errors: Array<{ id: string; reason: string }>;
 }
 
 export interface ArchiveDeleteResult {

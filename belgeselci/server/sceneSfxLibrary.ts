@@ -486,11 +486,9 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
     ],
     textTerms: [
       'gokgurultusu', 'gok gurultusu', 'gok gurultu', 'gok gurultuleri',
-      'gok gurledi', 'gurle', 'gurledi', 'gurluyor', 'gurleyen', 'gurlemesi',
-      'yildirim', 'yildirimlar', 'yildirimi', 'yildirimlari',
+      'gok gurledi', 'yildirim', 'yildirimlar', 'yildirimi', 'yildirimlari',
       'simsek', 'simsekler', 'simsegi', 'simsekleri',
-      'firtina', 'firtinasi', 'firtinalar', 'firtinada', 'firtinanin',
-      'thunder', 'thunderbolt', 'thunderstorm', 'lightning', 'storm', 'storms',
+      'thunder', 'thunderbolt', 'thunderstorm', 'lightning',
     ],
   },
   {
@@ -1052,15 +1050,16 @@ function matchPhysicalConceptInVisualOrAtmosphere(
   const visFolded = foldAsciiLower(visualContextText);
 
   // Explicit atmosphereFx / atmosphereTag triggers (e.g. atmo_v495_lightning_subtle)
+  // v5.0.5 Rule A: Thunder strictly requires explicit lightning/thunder — NEVER dark clouds, smoke, siege, or generic storm!
   if (concept === 'thunder') {
-    if (/\b(?:lightning|thunder|storm|simsek|yildirim|firtina)\b/.test(atmoFolded)) {
+    if (
+      /\b(?:lightning|thunder|thunderbolt|thunderstorm|simsek\w*|yildirim\w*|gok\s*gurultu\w*|gokgurultu\w*)\b/.test(
+        atmoFolded
+      )
+    ) {
       return { confirmed: true, matchedTerm: 'atmosphere_lightning' };
     }
-    const m = visFolded.match(
-      /\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s+clouds?|stormy\s+sky|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\w*)\b/
-    );
-    if (m) return { confirmed: true, matchedTerm: m[0] };
-    return { confirmed: false, matchedTerm: null };
+    return confirmThunderLightningInVisualTs(visualContextText);
   }
   if (concept === 'rain') {
     if (/\b(?:rain|rainfall|downpour|yagmur|saganak)\b/.test(atmoFolded)) {
@@ -1154,6 +1153,42 @@ export function confirmRaptorConceptInVisualTs(
   return { confirmed: false, matchedTerm: null };
 }
 
+const STRICT_THUNDER_LIGHTNING_VISUAL_RE =
+  /\b(?:lightning(?:\s+bolts?|\s+strikes?|\s+flash(?:es)?)?|bolts?\s+of\s+lightning|thunderbolt\w*|thunderstorm\w*|thunder(?:ing|clap\w*)?|simsek\w*|yildirim\w*|gok\s*gurultu\w*|gokgurultu\w*|atmo[_\s]+[a-z0-9_\s]*lightning[a-z0-9_]*)\b/g;
+
+/**
+ * v5.0.5 Strict Lightning-Only Thunder Guard:
+ * NEVER matches dark clouds, dark sky, smoke, stormy weather, or siege scenes.
+ */
+export function confirmThunderLightningInVisualTs(
+  visualContextText: string
+): { confirmed: boolean; matchedTerm: string | null } {
+  const raw = String(visualContextText || '').trim();
+  if (!raw) return { confirmed: false, matchedTerm: null };
+
+  const sentences = raw.split(/[.!?;:\n]+/);
+  for (const sent of sentences) {
+    const sentFolded = foldAsciiLower(sent);
+    if (!sentFolded) continue;
+    const re = new RegExp(STRICT_THUNDER_LIGHTNING_VISUAL_RE.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(sentFolded)) !== null) {
+      if (isMatchNegatedInSentence(sentFolded, m.index, m.index + m[0].length)) {
+        continue;
+      }
+      const prefixSlice = sentFolded.slice(Math.max(0, m.index - 12), m.index);
+      if (/\b(?:0|zero|sifir)\s*$/.test(prefixSlice)) {
+        continue;
+      }
+      if (!m[0].startsWith('atmo') && findDepictionOrMotifContextTs(sentFolded, m.index, m.index + m[0].length) !== null) {
+        continue;
+      }
+      return { confirmed: true, matchedTerm: m[0] };
+    }
+  }
+  return { confirmed: false, matchedTerm: null };
+}
+
 /**
  * 0-Quota preview of which automatic Event-SFX (and infographic Micro-SFX) would trigger
  * per scene, fully honoring `render-engine/micro_sfx.py` depiction/stone/relief/monument
@@ -1191,11 +1226,12 @@ export async function computeAutoSfxPlanPreview(params: {
     const scDur = Number.isFinite(rawDur) ? Math.max(0, rawDur) : 0;
     curStart = scStart + scDur;
 
-    const isMuted = sc.muteAutoSfx === true;
     const customObj = sc.customSfx as { path?: unknown } | null | undefined;
     const hasCustomSfx = Boolean(
       customObj && typeof customObj === 'object' && typeof customObj.path === 'string' && customObj.path.trim()
     );
+    const isLockedEmpty = sc.sfxLocked === true && !hasCustomSfx;
+    const isMuted = sc.muteAutoSfx === true || sc.sfxMuted === true || isLockedEmpty;
 
     const {
       titleText,
@@ -1214,6 +1250,11 @@ export async function computeAutoSfxPlanPreview(params: {
       orderNumber,
       kind: 'none',
     };
+
+    if (isLockedEmpty) {
+      results.push(item);
+      continue;
+    }
 
     if (eventRules.length > 0 && (sceneText || visualContextText)) {
       let blockedReason: string | null = null;

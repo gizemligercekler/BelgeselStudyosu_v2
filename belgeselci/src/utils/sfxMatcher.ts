@@ -207,9 +207,51 @@ export function hasExplicitVisualRaptor(visualFolded: string): boolean {
   return false;
 }
 
+// v5.0.5 Strict Visual Lightning Guard: thunder_lightning NEVER triggers from dark clouds,
+// dark sky, smoke, siege, or generic stormy sky alone — strictly requires explicit lightning/thunder.
+const STRICT_THUNDER_VISUAL_PATTERN =
+  /\b(?:lightning(?:\s+bolts?|\s+strikes?|\s+flash(?:es)?)?|bolts?\s+of\s+lightning|thunderbolt\w*|thunderstorm\w*|thunder(?:ing|clap\w*)?|atmo[_\s]+[a-z0-9_\s]*lightning[a-z0-9_]*|simsek\w*|yildirim\w*|gok\s*gurultu\w*|gokgurultu\w*)\b/;
+
+export function hasExplicitVisualLightning(visualFolded: string, atmosphereFolded = ''): boolean {
+  const normalizedAtmo = atmosphereFolded ? atmosphereFolded.replace(/[_-]+/g, ' ') : '';
+  if (
+    normalizedAtmo &&
+    /\b(?:lightning|thunder|thunderbolt|thunderstorm|simsek\w*|yildirim\w*|gok\s*gurultu\w*|gokgurultu\w*)\b/.test(
+      normalizedAtmo
+    )
+  ) {
+    return true;
+  }
+  if (!visualFolded) return false;
+  const sentences = visualFolded.split(/[.!?;:\n]+/);
+  for (const sent of sentences) {
+    const clean = sent.trim();
+    if (!clean) continue;
+    const re = new RegExp(STRICT_THUNDER_VISUAL_PATTERN.source, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(clean)) !== null) {
+      const before = clean.slice(Math.max(0, m.index - 24), m.index);
+      const after = clean.slice(m.index + m[0].length, Math.min(clean.length, m.index + m[0].length + 28));
+      if (RAPTOR_NEGATION_BEFORE_RE.test(before) || RAPTOR_NEGATION_AFTER_RE.test(after)) {
+        continue;
+      }
+      if (!m[0].startsWith('atmo')) {
+        const localWindow = clean.slice(
+          Math.max(0, m.index - 40),
+          Math.min(clean.length, m.index + m[0].length + 40)
+        );
+        if (RAPTOR_DEPICTION_CONTEXT_RE.test(localWindow)) {
+          continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 const PHYSICAL_CONCEPT_VISUAL_PATTERNS: Readonly<Record<PhysicalSfxConcept, RegExp>> = {
-  thunder:
-    /\b(?:lightning|thunder|thunderbolt|thunderstorm|storm\s*cloud\w*|stormy\s*sky|bolt\s*of\s*lightning|atmo\s*v495\s*lightning|simsek\w*|yildirim\w*|gok\s*gurultu\w*|firtina\s*bulut\w*|firtinali\s*gok\w*)\b/,
+  thunder: STRICT_THUNDER_VISUAL_PATTERN,
   rain:
     /\b(?:rain|raining|rainy|rainfall|raindrop\w*|rainstorm|downpour|drizzle|monsoon|pouring\s*rain|wet\s*rain|yagmur\w*|saganak\w*)\b/,
   fire:
@@ -298,12 +340,14 @@ function detectVisualPhysicalConcepts(
   const detected = new Set<PhysicalSfxConcept>();
 
   // 1. Explicit atmosphereFx / atmosphereTag triggers (highest reliability — Rule 2)
+  // v5.0.5: Strictly require explicit lightning/thunder (NEVER generic storm/firtina/clouds/smoke!)
   if (
     atmosphereFolded.includes('lightning') ||
     atmosphereFolded.includes('thunder') ||
-    atmosphereFolded.includes('storm') ||
     atmosphereFolded.includes('simsek') ||
-    atmosphereFolded.includes('firtina')
+    atmosphereFolded.includes('yildirim') ||
+    atmosphereFolded.includes('gok gurultu') ||
+    atmosphereFolded.includes('gokgurultu')
   ) {
     detected.add('thunder');
   }
@@ -354,6 +398,12 @@ function detectVisualPhysicalConcepts(
         }
         continue;
       }
+      if (concept === 'thunder') {
+        if (hasExplicitVisualLightning(visualFolded, atmosphereFolded)) {
+          detected.add('thunder');
+        }
+        continue;
+      }
       if (pattern.test(visualFolded)) {
         detected.add(concept);
       }
@@ -361,6 +411,9 @@ function detectVisualPhysicalConcepts(
   }
   if (actorTokens.has('vulture')) {
     detected.add('vulture');
+  }
+  if (actorTokens.has('lightning')) {
+    detected.add('thunder');
   }
 
   return detected;
@@ -473,7 +526,7 @@ function extractSceneSignals(scene: SfxMatchableScene): ExtractedSceneSignals {
         actorTokens.add('dust');
       }
     }
-    if (/lightning|storm|thunder/i.test(customHtml)) {
+    if (/lightning|thunder/i.test(customHtml)) {
       actorTokens.add('lightning');
     }
   }
@@ -630,11 +683,7 @@ export function detectSceneSfxVisualMismatch(
     const highPriorityOrder: PhysicalSfxConcept[] = ['thunder', 'rain', 'fire', 'sea', 'wind'];
     const isStrongAtmosphereCue = (c: PhysicalSfxConcept): boolean => {
       if (c === 'thunder') {
-        return (
-          sig.atmosphereFolded.includes('lightning') ||
-          sig.atmosphereFolded.includes('storm') ||
-          /\b(?:lightning|thunder|thunderstorm|simsek|yildirim)\b/.test(sig.visualFolded)
-        );
+        return hasExplicitVisualLightning(sig.visualFolded, sig.atmosphereFolded);
       }
       if (c === 'rain') {
         return (

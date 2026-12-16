@@ -11534,6 +11534,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
         if probe_has_audio_stream(ffprobe_bin, Path(entry["path"]))
     ]
     event_sfx_events: list[dict] = []
+    has_explicit_sfx_plan = micro_sfx.timeline_has_explicit_sfx_plan(data, scenes)
     if event_sfx_enabled and (not args.no_audio) and event_sfx_library:
         event_sfx_events = micro_sfx.plan_event_sfx_events(
             event_library=event_sfx_library,
@@ -11543,6 +11544,8 @@ def _run_render_main(args: argparse.Namespace) -> None:
             overridden_scene_indices=custom_sfx_scene_indices,
             probe_duration_fn=lambda p: probe_media_duration(ffprobe_bin, p),
             sfx_root=effective_sfx_library_dir,
+            explicit_sfx_plan=has_explicit_sfx_plan,
+            timeline_data=data,
         )
         if event_sfx_events:
             all_real_sfx_events.extend(event_sfx_events)

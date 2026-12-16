@@ -276,6 +276,7 @@ export function applySfxPatchToMatchingScenes(params: {
 
 function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
   if (sc.muteAutoSfx === true) return false;
+  if ((sc as unknown as Record<string, unknown>).sfxMuted === true) return false;
   if (sc.sfxLocked === true) return false;
   if (sc.customSfx?.path && sc.customSfx.path.trim().length > 0) return false;
   const scRec = sc as unknown as Record<string, unknown>;
@@ -289,8 +290,10 @@ function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
   if (
     atm.includes('lightning') ||
     atm.includes('thunder') ||
-    atm.includes('storm') ||
-    atm.includes('simsek')
+    atm.includes('simsek') ||
+    atm.includes('şimşek') ||
+    atm.includes('yildirim') ||
+    atm.includes('yıldırım')
   ) {
     return true;
   }
@@ -303,7 +306,7 @@ function sceneHasVisualOrAtmosphereLightning(sc: TimelineScene): boolean {
   ]
     .join(' ')
     .toLowerCase();
-  return /\b(?:lightning|thunderbolt|thunderstorm|storm\s*cloud|bolt\s*of\s*lightning|şimşek|simsek|yıldırım|yildirim)\b/.test(
+  return /\b(?:lightning|thunderbolt|thunderstorm|bolt\s*of\s*lightning|şimşek|simsek|yıldırım|yildirim|gök\s*gürültü|gok\s*gurultu)\b/.test(
     visual
   );
 }

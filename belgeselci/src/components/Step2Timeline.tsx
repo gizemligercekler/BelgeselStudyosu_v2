@@ -6056,29 +6056,31 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       <Play className="h-3.5 w-3.5 fill-current" />
                     </button>
 
-                    {/* Media Thumbnail */}
+                    {/* Media Thumbnail (v5.0.5: Enlarged 16:9 guide preview) */}
                     {thumbImgUrl ? (
-                      <img
-                        src={thumbImgUrl}
-                        alt={scene.cleanTitle}
-                        className="h-12 w-20 shrink-0 rounded-sm border border-white/[0.08] object-cover"
-                      />
+                      <div className="relative h-20 w-36 shrink-0 overflow-hidden rounded-lg border border-white/[0.14] bg-black shadow-sm transition-all duration-200 group-hover:border-[#D99B26]/55 sm:h-[90px] sm:w-40">
+                        <img
+                          src={thumbImgUrl}
+                          alt={scene.cleanTitle}
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
+                        />
+                      </div>
                     ) : videoTarget ? (
-                      <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-sm border border-emerald-500/35 bg-black">
+                      <div className="relative h-20 w-36 shrink-0 overflow-hidden rounded-lg border border-emerald-500/45 bg-black shadow-sm transition-all duration-200 group-hover:border-emerald-400/75 sm:h-[90px] sm:w-40">
                         <video
                           src={videoTarget.url}
                           muted
                           preload="metadata"
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.04]"
                         />
-                        <span className="absolute bottom-0.5 right-0.5 rounded bg-black/80 px-1 font-mono text-[9px] text-emerald-300">
+                        <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-300">
                           {videoTarget.clipCount > 1 ? `${videoTarget.clipCount}x` : 'MP4'}
                         </span>
                       </div>
                     ) : (
-                      <div className="flex h-12 w-20 shrink-0 flex-col items-center justify-center rounded-sm border border-white/[0.08] bg-[#0B0F17] font-mono text-[10px] text-[#64748B]">
-                        <span>#{scene.orderNumber}</span>
-                        <span className="text-[9px] opacity-75">Bekliyor</span>
+                      <div className="flex h-20 w-36 shrink-0 flex-col items-center justify-center rounded-lg border border-white/[0.12] bg-[#0B0F17] font-mono text-xs text-[#64748B] transition-colors group-hover:border-white/[0.22] sm:h-[90px] sm:w-40">
+                        <span className="font-semibold text-[#94A3B8]">#{scene.orderNumber}</span>
+                        <span className="mt-0.5 text-[10px] opacity-75">Bekliyor</span>
                       </div>
                     )}
 

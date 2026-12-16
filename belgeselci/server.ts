@@ -113,6 +113,7 @@ import {
 } from './server/aiImageBackup.ts';
 import {
   classifyAndOrganizeIntake,
+  cleanArchiveItemNamesWithLlm,
   isMeaninglessFilename,
   safeMoveFile,
   sanitizeAsciiSlug,
@@ -214,9 +215,11 @@ import {
   deleteArchiveItems,
   exportApprovedProjectMediaToArchive,
   listArchiveItems,
+  renameArchiveItem,
   resolveArchiveItemFileById,
   updateArchiveItemMeta,
   type ArchivePatchInput,
+  type ArchiveRenameInput,
 } from './server/mediaArchiveManager.ts';
 import {
   analyzeScriptHealth,
@@ -21212,11 +21215,18 @@ KURALLAR:
   // =========================================================================
   const ARCHIVE_ROOT_DIR = path.dirname(LOCAL_LIBRARY_JSON);
 
-  app.get('/api/archive/items', async (_req: Request, res: Response) => {
+  app.get('/api/archive/items', async (req: Request, res: Response) => {
     try {
       const data = await listArchiveItems({
         mediaLibraryRoot: ARCHIVE_ROOT_DIR,
         localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        filters: {
+          kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
+          quality: typeof req.query.quality === 'string' ? req.query.quality : undefined,
+          category: typeof req.query.category === 'string' ? req.query.category : undefined,
+          era: typeof req.query.era === 'string' ? req.query.era : undefined,
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        },
       });
       res.json(data);
     } catch (err) {
@@ -21328,6 +21338,154 @@ KURALLAR:
       const msg = err instanceof Error ? err.message : 'Arşiv metadatası güncellenemedi.';
       console.error('[PATCH /api/archive/items/:id] error:', msg);
       res.status(400).json({ error: msg });
+    }
+  });
+
+  // v5.0.5 — Safe root-jailed archive rename (titleTr + closed taxonomy + optional clean disk slug)
+  app.post('/api/archive/items/:id/rename', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      if (!id || id.includes('..') || id.includes('/') || id.includes('\\') || id.includes('\0')) {
+        res.status(400).json({ error: 'Geçersiz arşiv öğesi ID.' });
+        return;
+      }
+      const body = (req.body || {}) as ArchiveRenameInput;
+      const result = await renameArchiveItem({
+        id,
+        input: body,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv öğesi yeniden adlandırılamadı.';
+      console.error('[POST /api/archive/items/:id/rename] error:', msg);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  // v5.0.5 — Clean Turkish archive naming & broken Qwen name cleanup shield
+  // Priority: gemini-4-hydrogen (allowFlashFallback: false) -> deterministic 0-LLM fallback
+  app.post('/api/archive/items/clean-names', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        ids?: unknown;
+        onlySuggest?: unknown;
+        renameDiskFile?: unknown;
+        useLlm?: unknown;
+      };
+      const onlySuggest = body.onlySuggest === true;
+      const renameDiskFile = body.renameDiskFile !== false;
+      const useLlm = body.useLlm !== false;
+
+      const requestedIds: string[] = Array.isArray(body.ids)
+        ? body.ids
+            .map((v) => String(v || '').trim())
+            .filter((v) => v.length > 0 && !v.includes('..') && !v.includes('/') && !v.includes('\\') && !v.includes('\0'))
+        : [];
+
+      const listed = await listArchiveItems({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+
+      const targetItems =
+        requestedIds.length > 0
+          ? listed.items.filter((it) => requestedIds.includes(it.id))
+          : listed.items.filter((it) => it.hasBadName).slice(0, 25);
+
+      if (targetItems.length === 0) {
+        res.json({
+          ok: true,
+          modelUsed: '',
+          usedLlm: false,
+          cleanedCount: 0,
+          suggestions: [],
+          updatedItems: [],
+          errors: [],
+        });
+        return;
+      }
+
+      // Collect existing sibling filenames per folder for collision-safe slug preview
+      const folderSiblings = new Map<string, string[]>();
+      for (const it of listed.items) {
+        const dir = path.dirname(it.relPath);
+        const arr = folderSiblings.get(dir) || [];
+        arr.push(it.filename);
+        folderSiblings.set(dir, arr);
+      }
+
+      const invokers = useLlm ? await buildStrictMediaIntakeInvokers(req) : undefined;
+      const cleaned = await cleanArchiveItemNamesWithLlm({
+        items: targetItems.map((it) => ({
+          id: it.id,
+          filename: it.filename,
+          titleTr: it.titleTr,
+          category: it.category,
+          era: it.era,
+          tagsTr: it.tagsTr,
+          tagsEn: it.tagsEn,
+          relPath: it.relPath,
+          existingFilenames: (folderSiblings.get(path.dirname(it.relPath)) || []).filter(
+            (name) => name.toLowerCase() !== it.filename.toLowerCase()
+          ),
+        })),
+        llmInvoker: invokers?.llmInvoker,
+        parseJsonArray: parseJsonArrayFromLlmResponse,
+      });
+
+      if (onlySuggest) {
+        res.json({
+          ok: true,
+          modelUsed: cleaned.modelUsed,
+          usedLlm: cleaned.usedLlm,
+          cleanedCount: 0,
+          suggestions: cleaned.suggestions,
+          updatedItems: [],
+          errors: [],
+        });
+        return;
+      }
+
+      const updatedItems = [];
+      const errors: Array<{ id: string; reason: string }> = [];
+      for (const sug of cleaned.suggestions) {
+        try {
+          const renamed = await renameArchiveItem({
+            id: sug.id,
+            input: {
+              titleTr: sug.titleTr,
+              category: sug.category,
+              era: sug.era,
+              tagsTr: sug.tagsTr,
+              renameDiskFile,
+            },
+            mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+            localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+          });
+          updatedItems.push(renamed.item);
+        } catch (renameErr) {
+          errors.push({
+            id: sug.id,
+            reason: renameErr instanceof Error ? renameErr.message : 'Yeniden adlandırılamadı.',
+          });
+        }
+      }
+
+      res.json({
+        ok: true,
+        modelUsed: cleaned.modelUsed,
+        usedLlm: cleaned.usedLlm,
+        cleanedCount: updatedItems.length,
+        suggestions: cleaned.suggestions,
+        updatedItems,
+        errors,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv isim temizleme başarısız oldu.';
+      console.error('[POST /api/archive/items/clean-names] error:', msg);
+      res.status(500).json({ error: msg });
     }
   });
 
