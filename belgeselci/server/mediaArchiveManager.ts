@@ -112,6 +112,7 @@ function probeImageDimensionsSync(filePath: string): { width: number; height: nu
 }
 
 export type ArchiveQualityFlag =
+  | 'corrupt'
   | 'low_res'
   | 'non_16_9'
   | 'duplicate'
@@ -479,6 +480,7 @@ function scanMediaFilesRecursive(rootDir: string): Array<{
 }
 
 function computeQualityFlags(params: {
+  mediaKind: 'image' | 'video';
   width: number;
   height: number;
   isDuplicate: boolean;
@@ -488,9 +490,11 @@ function computeQualityFlags(params: {
   tagsEn: string[];
 }): ArchiveQualityFlag[] {
   const flags: ArchiveQualityFlag[] = [];
-  const { width, height, isDuplicate, isBadName, category, tagsTr, tagsEn } = params;
+  const { mediaKind, width, height, isDuplicate, isBadName, category, tagsTr, tagsEn } = params;
 
-  if (width > 0 && height > 0) {
+  if (mediaKind === 'image' && (width === 0 || height === 0)) {
+    flags.push('corrupt');
+  } else if (width > 0 && height > 0) {
     if (width < 1280 || height < 720) {
       flags.push('low_res');
     }
@@ -583,11 +587,16 @@ export async function listArchiveItems(options: {
 
     let width = typeof rec?.width === 'number' && rec.width > 0 ? rec.width : 0;
     let height = typeof rec?.height === 'number' && rec.height > 0 ? rec.height : 0;
-    if (df.mediaKind === 'image' && (width === 0 || height === 0)) {
-      const dims = probeImageDimensionsSync(df.absPath);
-      if (dims) {
-        width = dims.width;
-        height = dims.height;
+    if (df.mediaKind === 'image') {
+      if (df.sizeBytes === 0) {
+        width = 0;
+        height = 0;
+      } else if (width === 0 || height === 0) {
+        const dims = probeImageDimensionsSync(df.absPath);
+        if (dims) {
+          width = dims.width;
+          height = dims.height;
+        }
       }
     }
 
@@ -611,10 +620,11 @@ export async function listArchiveItems(options: {
     const tagsEn = Array.isArray(rec?.tagsEn)
       ? rec.tagsEn.map((t) => String(t).trim()).filter(Boolean)
       : [];
-    const qualityNote = repairTurkishMojibake(String(rec?.qualityNote || '').trim());
+    const rawQualityNote = repairTurkishMojibake(String(rec?.qualityNote || '').trim());
     const id = String(rec?.id || buildDeterministicFsId(df.relPath));
 
     const qualityFlags = computeQualityFlags({
+      mediaKind: df.mediaKind,
       width,
       height,
       isDuplicate,
@@ -623,8 +633,17 @@ export async function listArchiveItems(options: {
       tagsTr,
       tagsEn,
     });
-    // Keep hasProblem focused on low-res/aspect/duplicate so bulk-delete never targets good high-res images that only need renaming.
-    const hasProblem = qualityFlags.some((f) => f === 'low_res' || f === 'non_16_9' || f === 'duplicate');
+    const qualityNote =
+      qualityFlags.includes('corrupt') &&
+      !rawQualityNote.toLocaleLowerCase('tr-TR').includes('bozuk görsel')
+        ? rawQualityNote
+          ? `Bozuk Görsel · ${rawQualityNote}`
+          : 'Bozuk Görsel'
+        : rawQualityNote;
+    // Keep hasProblem focused on corrupt/low-res/aspect/duplicate so bulk-delete never targets good high-res images that only need renaming.
+    const hasProblem = qualityFlags.some(
+      (f) => f === 'corrupt' || f === 'low_res' || f === 'non_16_9' || f === 'duplicate'
+    );
 
     if (category) categoriesSet.add(category);
     if (era) erasSet.add(era);

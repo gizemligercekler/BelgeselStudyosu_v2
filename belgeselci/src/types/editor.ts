@@ -1539,6 +1539,7 @@ export interface YoutubePackagerGenerateResponse {
 // v4.9.7: Single-Screen Media Archive Management Center (`media-library/`)
 // ---------------------------------------------------------------------------
 export type ArchiveQualityFlag =
+  | 'corrupt'
   | 'low_res'
   | 'non_16_9'
   | 'duplicate'

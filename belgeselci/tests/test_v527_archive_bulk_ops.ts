@@ -4,6 +4,7 @@
  *   2. Image + Video (.mp4/.mkv) + Depth-0 Root Intake Classification, Iconography Rules (Hazreti Muhammed, Billur Köşk), ffmpeg fallback, allowFlashFallback: false
  *   3. 0-LLM Turkish Mojibake Repair (MÃ¼ze -> Müze, DÃ¶nemi -> Dönemi) + Batch Clean Names & Disk Rename + UI/API wiring guards
  *   4. Offline User Guide v5.2.7 invariants (0 CDN, >= 9 inline <svg>, v5.2.7, v5.2.6, v4.8.2, (00:23)) & Constitution Red-Lines
+ *   5. v5.2.7-ui-zoomfix: Corrupt image (0x0 / unreadable header) detection as Bozuk Görsel + UI zoom/grid scroll isolation, broken-image onError fallback, and 60-item incremental pagination guards
  *
  * Strictly uses os.tmpdir(), 0 live LLM calls, cleans up in finally.
  */
@@ -238,7 +239,7 @@ async function runTests(): Promise<void> {
       assert.equal(secondRun.deletedCount, 0);
 
       passed += 1;
-      console.log('PASS [1/4]: Smart SHA-256 deduplication priority, cleanup, local_library sync & root-jail verified');
+      console.log('PASS [1/5]: Smart SHA-256 deduplication priority, cleanup, local_library sync & root-jail verified');
     }
 
     // =========================================================================
@@ -448,7 +449,7 @@ async function runTests(): Promise<void> {
       assert.equal(fs.existsSync(flashGuardFile), true, 'File must stay untouched when Flash approval is required');
 
       passed += 1;
-      console.log('PASS [2/4]: Image + Video (.mkv/.mp4) + root intake, Vision mid-frame hook, Iconography & Flash guard verified');
+      console.log('PASS [2/5]: Image + Video (.mkv/.mp4) + root intake, Vision mid-frame hook, Iconography & Flash guard verified');
     }
 
     // =========================================================================
@@ -668,7 +669,7 @@ async function runTests(): Promise<void> {
       assert.ok(drawerTsx.includes('işlendi...'), 'Drawer must show live progress count');
 
       passed += 1;
-      console.log('PASS [3/4]: 0-LLM mojibake repair, batch clean-names disk rename & UI/API wiring verified');
+      console.log('PASS [3/5]: 0-LLM mojibake repair, batch clean-names disk rename & UI/API wiring verified');
     }
 
     // =========================================================================
@@ -697,11 +698,140 @@ async function runTests(): Promise<void> {
 
       passed += 1;
       console.log(
-        `PASS [4/4]: Offline guide verified (0 CDN, ${inlineSvgCount} inline <svg>, v5.2.7, v5.2.6, v4.8.2, (00:23)) & red-lines intact`
+        `PASS [4/5]: Offline guide verified (0 CDN, ${inlineSvgCount} inline <svg>, v5.2.7, v5.2.6, v4.8.2, (00:23)) & red-lines intact`
       );
     }
 
-    console.log(`\nALL ${passed}/4 v5.2.7 TS TESTS PASSED.`);
+    // =========================================================================
+    // 5. v5.2.7-ui-zoomfix: Corrupt Image Detection + Zoom/Grid Wrap + onError + Pagination Guards
+    // =========================================================================
+    {
+      const mediaLib = path.join(tmpRoot, 'suite5', 'media-library');
+      const localLibJson = path.join(mediaLib, 'local_library.json');
+      const digerDir = path.join(mediaLib, 'Diger');
+      const mimariDir = path.join(mediaLib, 'mimari_tapinak');
+      fs.mkdirSync(digerDir, { recursive: true });
+      fs.mkdirSync(mimariDir, { recursive: true });
+
+      // 1) All-zero corrupt .jpg (mirrors col_vadisinde_kalabalik_ticari_pazar.jpg)
+      const corruptZeroJpg = path.join(digerDir, 'bozuk_sifir_gorsel.jpg');
+      fs.writeFileSync(corruptZeroJpg, Buffer.alloc(4096, 0));
+
+      // 2) Random garbage bytes .png (unreadable header)
+      const corruptGarbagePng = path.join(digerDir, 'bozuk_header_gorsel.png');
+      fs.writeFileSync(corruptGarbagePng, Buffer.from('NOT_A_VALID_PNG_FILE_HEADER_1234567890', 'utf-8'));
+
+      // 3) Valid 1920x1080 PNG header (non-corrupt control)
+      const validHdPng = Buffer.from(VALID_1X1_PNG);
+      validHdPng.writeUInt32BE(1920, 16);
+      validHdPng.writeUInt32BE(1080, 20);
+      const validControlPath = path.join(mimariDir, 'saglam_antik_tapinak.png');
+      fs.writeFileSync(validControlPath, validHdPng);
+
+      const allRes = await listArchiveItems({
+        mediaLibraryRoot: mediaLib,
+        localLibraryJsonPath: localLibJson,
+      });
+      assert.equal(allRes.stats.total, 3);
+      assert.equal(allRes.stats.problematic, 2, 'Both corrupt images must count toward stats.problematic');
+
+      const probRes = await listArchiveItems({
+        mediaLibraryRoot: mediaLib,
+        localLibraryJsonPath: localLibJson,
+        filters: { quality: 'problematic' },
+      });
+      assert.equal(probRes.items.length, 2, 'Sorunlu/Düşük Kalite filter must return both corrupt images');
+
+      for (const fname of ['bozuk_sifir_gorsel.jpg', 'bozuk_header_gorsel.png']) {
+        const hit = probRes.items.find((i) => i.filename === fname);
+        assert.ok(hit, `${fname} must be listed in problematic filter`);
+        assert.equal(hit.width, 0);
+        assert.equal(hit.height, 0);
+        assert.equal(hit.hasProblem, true);
+        assert.ok(hit.qualityFlags.includes('corrupt'), `${fname} must have corrupt qualityFlag`);
+        assert.ok(hit.qualityNote.includes('Bozuk Görsel'), `${fname} must include Bozuk Görsel qualityNote`);
+      }
+
+      const validHit = allRes.items.find((i) => i.filename === 'saglam_antik_tapinak.png');
+      assert.ok(validHit);
+      assert.equal(validHit.width, 1920);
+      assert.equal(validHit.height, 1080);
+      assert.equal(validHit.hasProblem, false);
+      assert.ok(!validHit.qualityFlags.includes('corrupt'));
+
+      // StockMediaPickerDrawer.tsx UI layout, broken-image fallback, and incremental pagination guards
+      const drawerSrc = fs.readFileSync(
+        path.join(BELGESELCI_ROOT, 'src', 'components', 'StockMediaPickerDrawer.tsx'),
+        'utf-8'
+      );
+
+      // Modal uses stable height + flex-col overflow-hidden
+      assert.ok(
+        drawerSrc.includes('h-[90vh] max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden'),
+        'Standalone modal must use h-[90vh] max-h-[90vh] flex-col overflow-hidden'
+      );
+      // Separate scroll wrapper around grid (NEVER overflow-y-auto directly on grid!)
+      assert.ok(
+        drawerSrc.includes('flex-1 min-h-0 overflow-y-auto pr-1'),
+        'Scroll container must use flex-1 min-h-0 overflow-y-auto pr-1'
+      );
+      assert.ok(
+        drawerSrc.includes('auto-rows-max content-start'),
+        'Cards grid must use auto-rows-max content-start'
+      );
+      // Verify NO className combines `grid` and `overflow-y-auto` on the same element
+      const classNameMatches = drawerSrc.match(/className=(?:\{`[^`]*`\}|"[^"]*")/g) || [];
+      for (const cls of classNameMatches) {
+        if (/\bgrid\b/.test(cls)) {
+          assert.ok(
+            !cls.includes('overflow-y-auto'),
+            `overflow-y-auto must NEVER be placed directly on a display:grid element: ${cls}`
+          );
+          assert.ok(
+            !cls.includes('max-h-['),
+            `max-h-[...] must NEVER be placed directly on a display:grid element: ${cls}`
+          );
+        }
+      }
+      // Cards have min-w-0 flex flex-col and shrink-0 aspect-video preview
+      assert.ok(
+        drawerSrc.includes('min-w-0 flex flex-col overflow-hidden'),
+        'Cards must use min-w-0 flex flex-col'
+      );
+      assert.ok(
+        drawerSrc.includes('relative shrink-0 aspect-video w-full overflow-hidden bg-black'),
+        'Card preview containers must use shrink-0 aspect-video'
+      );
+      // Broken image fallback onError + clean placeholder
+      assert.ok(
+        drawerSrc.includes('onError={() => setMediaLoadError(true)}') &&
+          drawerSrc.includes('onError={() => setImgError(true)}'),
+        'Both archive and stock cards must wire onError fallback'
+      );
+      assert.ok(
+        drawerSrc.includes('⚠️ Görüntülenemeyen / Bozuk Dosya'),
+        'Broken image placeholder text must be present'
+      );
+      assert.ok(
+        drawerSrc.includes("corrupt:") && drawerSrc.includes("label: 'Bozuk Görsel'"),
+        'QUALITY_FLAG_META must map corrupt to Bozuk Görsel'
+      );
+      // Incremental pagination (60 initial + +60 / Tümünü Göster)
+      assert.ok(
+        drawerSrc.includes('ARCHIVE_INITIAL_PAGE_SIZE = 60') &&
+          drawerSrc.includes('ARCHIVE_PAGE_STEP = 60') &&
+          drawerSrc.includes('Daha Fazla Göster') &&
+          drawerSrc.includes('Tümünü Göster'),
+        'Incremental pagination (60 + Daha Fazla Göster + Tümünü Göster) must be wired'
+      );
+
+      passed += 1;
+      console.log(
+        'PASS [5/5]: Corrupt image (0x0) Bozuk Görsel detection + zoom/grid scroll isolation + onError fallback + 60-item pagination verified'
+      );
+    }
+
+    console.log(`\nALL ${passed}/5 v5.2.7 TS TESTS PASSED.`);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

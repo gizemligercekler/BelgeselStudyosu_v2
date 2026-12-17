@@ -55,6 +55,9 @@ import {
 export type MediaArchiveTab = 'pick' | 'manage';
 type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate' | 'bad_name';
 
+const ARCHIVE_INITIAL_PAGE_SIZE = 60;
+const ARCHIVE_PAGE_STEP = 60;
+
 const ARCHIVE_CLOSED_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'mimari_tapinak', label: 'Mimari & Tapınak (mimari_tapinak)' },
   { id: 'rituel_sunak', label: 'Ritüel & Sunak (rituel_sunak)' },
@@ -111,6 +114,10 @@ const QUALITY_FLAG_META: Record<
   ArchiveQualityFlag,
   { label: string; className: string }
 > = {
+  corrupt: {
+    label: 'Bozuk Görsel',
+    className: 'border-rose-500/60 bg-rose-600/25 text-rose-100',
+  },
   ok: {
     label: 'Temiz',
     className: 'border-emerald-500/35 bg-emerald-500/15 text-emerald-200',
@@ -151,10 +158,15 @@ const CandidateCard: React.FC<{
   onPick: (mode: 'replace' | 'append_clip') => void;
 }> = ({ candidate, mediaKind, isDownloading, canAppendClip, onPick }) => {
   const [hovering, setHovering] = useState(false);
+  const [imgError, setImgError] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const isLocal = candidate.source === 'local';
   const renderVideoElement =
     mediaKind === 'video' && Boolean(candidate.previewUrl) && (isLocal || hovering);
+
+  useEffect(() => {
+    setImgError(false);
+  }, [candidate.thumbnailUrl, candidate.id]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -170,15 +182,16 @@ const CandidateCard: React.FC<{
 
   return (
     <div
+      data-testid="stock-candidate-card"
       onMouseEnter={() => setHovering(true)}
       onMouseLeave={() => setHovering(false)}
-      className={`group flex flex-col overflow-hidden rounded-md border transition-colors ${
+      className={`group min-w-0 flex flex-col overflow-hidden rounded-md border transition-colors ${
         isLocal
           ? 'border-[#D99B26]/55 bg-[#151822] hover:border-[#F59E0B]'
           : 'border-white/[0.08] bg-[#0B0F17] hover:border-[#D99B26]/50'
       }`}
     >
-      <div className="relative aspect-video w-full overflow-hidden bg-black">
+      <div className="relative shrink-0 aspect-video w-full overflow-hidden bg-black">
         {renderVideoElement ? (
           <video
             ref={videoRef}
@@ -192,13 +205,24 @@ const CandidateCard: React.FC<{
             onPlay={handleForceMuteVideoEvent}
             className="h-full w-full object-cover"
           />
-        ) : candidate.thumbnailUrl ? (
+        ) : candidate.thumbnailUrl && !imgError ? (
           <img
             src={candidate.thumbnailUrl}
             alt={candidate.title}
             loading="lazy"
+            onError={() => setImgError(true)}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
           />
+        ) : imgError ? (
+          <div
+            data-testid="broken-media-placeholder"
+            className="flex h-full w-full flex-col items-center justify-center gap-1 overflow-hidden bg-[#131924] px-3 text-center text-[#94A3B8]"
+          >
+            <AlertCircle className="h-5 w-5 shrink-0 text-rose-400/90" />
+            <span className="max-w-full truncate text-[11px] font-medium text-rose-200">
+              ⚠️ Görüntülenemeyen / Bozuk Dosya
+            </span>
+          </div>
         ) : (
           <div className="flex h-full w-full items-center justify-center text-[#475569]">
             {mediaKind === 'video' ? (
@@ -314,6 +338,11 @@ const ArchiveManagerCard: React.FC<{
   const [renameDiskFile, setRenameDiskFile] = useState(Boolean(item.hasBadName));
   const [isSuggestingName, setIsSuggestingName] = useState(false);
   const [suggestedFilenamePreview, setSuggestedFilenamePreview] = useState('');
+  const [mediaLoadError, setMediaLoadError] = useState(false);
+
+  useEffect(() => {
+    setMediaLoadError(false);
+  }, [item.previewUrl, item.id]);
 
   useEffect(() => {
     setTitleInput(item.titleTr || item.filename || '');
@@ -366,7 +395,8 @@ const ArchiveManagerCard: React.FC<{
 
   return (
     <div
-      className={`flex flex-col overflow-hidden rounded-md border transition-colors ${
+      data-testid="archive-item-card"
+      className={`min-w-0 flex flex-col overflow-hidden rounded-md border transition-colors ${
         selected
           ? 'border-[#D99B26]/70 bg-[#171C28]'
           : item.hasProblem
@@ -377,14 +407,25 @@ const ArchiveManagerCard: React.FC<{
       }`}
     >
       {/* Media Preview */}
-      <div className="relative aspect-video w-full overflow-hidden bg-black">
-        {item.mediaKind === 'video' ? (
+      <div className="relative shrink-0 aspect-video w-full overflow-hidden bg-black">
+        {mediaLoadError ? (
+          <div
+            data-testid="broken-media-placeholder"
+            className="flex h-full w-full flex-col items-center justify-center gap-1 overflow-hidden bg-[#131924] px-3 text-center text-[#94A3B8]"
+          >
+            <AlertCircle className="h-5 w-5 shrink-0 text-rose-400/90" />
+            <span className="max-w-full truncate text-[11px] font-medium text-rose-200">
+              ⚠️ Görüntülenemeyen / Bozuk Dosya
+            </span>
+          </div>
+        ) : item.mediaKind === 'video' ? (
           <video
             src={item.previewUrl}
             muted={true}
             loop
             playsInline
             preload="metadata"
+            onError={() => setMediaLoadError(true)}
             onLoadedMetadata={handleForceMuteVideoEvent}
             onPlay={handleForceMuteVideoEvent}
             onMouseEnter={(e) => {
@@ -401,6 +442,7 @@ const ArchiveManagerCard: React.FC<{
             src={item.previewUrl}
             alt={item.titleTr || item.filename}
             loading="lazy"
+            onError={() => setMediaLoadError(true)}
             className="h-full w-full object-cover"
           />
         )}
@@ -676,6 +718,8 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [archiveCategoryFilter, setArchiveCategoryFilter] = useState('');
   const [archiveEraFilter, setArchiveEraFilter] = useState('');
   const [archiveSearch, setArchiveSearch] = useState('');
+  const [archiveVisibleCount, setArchiveVisibleCount] = useState<number>(ARCHIVE_INITIAL_PAGE_SIZE);
+  const archiveScrollRef = useRef<HTMLDivElement | null>(null);
   const [selectedArchiveIds, setSelectedArchiveIds] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [isDeletingArchive, setIsDeletingArchive] = useState(false);
@@ -745,6 +789,13 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
       );
     } finally {
       setArchiveLoading(false);
+    }
+  }, [archiveFilterChip, archiveCategoryFilter, archiveEraFilter, archiveSearch]);
+
+  useEffect(() => {
+    setArchiveVisibleCount(ARCHIVE_INITIAL_PAGE_SIZE);
+    if (archiveScrollRef.current) {
+      archiveScrollRef.current.scrollTop = 0;
     }
   }, [archiveFilterChip, archiveCategoryFilter, archiveEraFilter, archiveSearch]);
 
@@ -1204,18 +1255,23 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     return 0;
   }, [archiveStats]);
   const badNamesTotalCount = archiveStats?.badNames ?? 0;
+  const visibleArchiveItems = useMemo(
+    () => archiveItems.slice(0, archiveVisibleCount),
+    [archiveItems, archiveVisibleCount]
+  );
+  const remainingArchiveCount = Math.max(0, archiveItems.length - visibleArchiveItems.length);
 
   const content = (
     <div
       onClick={(e) => e.stopPropagation()}
       className={
         standaloneModal
-          ? 'flex max-h-[88vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#D99B26]/35 bg-[#0F1520] p-4 shadow-2xl shadow-black/70'
-          : 'mt-3 rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5'
+          ? 'flex h-[90vh] max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#D99B26]/35 bg-[#0F1520] p-4 shadow-2xl shadow-black/70'
+          : 'mt-3 flex flex-col rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5'
       }
     >
       {/* Header + Unified 2-Tab Switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           {canPickForScene ? (
             <div className="flex items-center rounded-md border border-white/[0.08] bg-[#0B0F17] p-0.5">
@@ -1279,8 +1335,8 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
       {/* TAB 1: PICK FOR SCENE */}
       {activeTab === 'pick' && canPickForScene && scene && (
-        <>
-          <div className="mt-3 space-y-2">
+        <div className="mt-3 flex min-h-0 flex-1 flex-col">
+          <div className="shrink-0 space-y-2">
             <input
               ref={uploadInputRef}
               type="file"
@@ -1379,37 +1435,37 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           </div>
 
           {lastSuccessMsg && (
-            <div className="mt-2.5 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
+            <div className="mt-2.5 shrink-0 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
               <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <span>{lastSuccessMsg}</span>
             </div>
           )}
 
           {duplicateWarning && (
-            <div className="mt-2.5 flex items-start gap-2 rounded border border-amber-400/50 bg-rose-950/35 px-3 py-2 text-xs font-medium text-amber-100">
+            <div className="mt-2.5 shrink-0 flex items-start gap-2 rounded border border-amber-400/50 bg-rose-950/35 px-3 py-2 text-xs font-medium text-amber-100">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
               <span>{duplicateWarning}</span>
             </div>
           )}
 
           {error && (
-            <div className="mt-2.5 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
+            <div className="mt-2.5 shrink-0 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
               <span>{error}</span>
             </div>
           )}
 
           {warnings.length > 0 && (
-            <div className="mt-2.5 space-y-1 rounded border border-amber-500/25 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
+            <div className="mt-2.5 shrink-0 space-y-1 rounded border border-amber-500/25 bg-amber-950/20 px-3 py-2 text-[11px] text-amber-200">
               {warnings.map((w, idx) => (
                 <p key={idx}>{w}</p>
               ))}
             </div>
           )}
 
-          <div className="mt-3">
+          <div className="mt-3 flex min-h-0 flex-1 flex-col">
             {!isSearching && hasSearched && (
-              <div className="mb-2 text-[11px] text-[#94A3B8]">
+              <div className="mb-2 shrink-0 text-[11px] text-[#94A3B8]">
                 <span className="font-medium text-[#E2E8F0]">{candidates.length} aday bulundu</span>
                 {filteredUsedCount > 0 && (
                   <span className="text-amber-300/90">
@@ -1430,8 +1486,15 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                 Bu sorgu için yatay HD aday bulunamadı. Farklı İngilizce anahtar kelimelerle tekrar deneyin.
               </div>
             ) : (
-              <>
-                <div className="grid max-h-[420px] grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+              <div
+                data-testid="stock-grid-scroll-container"
+                className={
+                  standaloneModal
+                    ? 'flex-1 min-h-0 overflow-y-auto pr-1'
+                    : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1'
+                }
+              >
+                <div className="grid grid-cols-1 gap-3 auto-rows-max content-start sm:grid-cols-2 lg:grid-cols-3">
                   {candidates.map((cand) => (
                     <CandidateCard
                       key={cand.id}
@@ -1445,7 +1508,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                 </div>
 
                 {hasMore && (
-                  <div className="mt-3 flex justify-center">
+                  <div className="mt-3 flex justify-center pb-1">
                     <button
                       type="button"
                       disabled={isLoadingMore}
@@ -1457,17 +1520,17 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                     </button>
                   </div>
                 )}
-              </>
+              </div>
             )}
           </div>
-        </>
+        </div>
       )}
 
       {/* TAB 2: ARCHIVE MANAGEMENT & ANALYSIS CENTER */}
       {activeTab === 'manage' && (
         <div className="mt-3 flex min-h-0 flex-1 flex-col gap-2.5">
           {/* 1-Line Reassurance Guarantee */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-950/20 px-3 py-1.5 text-[11px] text-emerald-200">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-emerald-950/20 px-3 py-1.5 text-[11px] text-emerald-200">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <span>
@@ -1493,7 +1556,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           </div>
 
           {/* v5.2.7: Single-Screen 3 Bulk Actions Bar (Deduplicate / Categorize Pending / Bulk Clean Names) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-2 text-[11px]">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-2 text-[11px]">
             <div className="flex flex-wrap items-center gap-2">
               {/* 1. Categorize Pending Intake (Images + Videos) */}
               <button
@@ -1597,7 +1660,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           </div>
 
           {/* Filter Strip: Type / Quality / Category / Era / Search */}
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="shrink-0 flex flex-wrap items-center gap-2">
             <div className="flex flex-wrap items-center gap-1">
               {(
                 [
@@ -1684,7 +1747,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
           {/* Bulk Selection Bar (appears cleanly only when items selected or problematic exist) */}
           {(selectedCount > 0 || problematicInViewCount > 0) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-1.5 text-[11px]">
+            <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-1.5 text-[11px]">
               <div className="flex items-center gap-2 text-[#94A3B8]">
                 {selectedCount > 0 ? (
                   <span className="font-medium text-[#FDE68A]">{selectedCount} öğe seçili</span>
@@ -1751,14 +1814,14 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           )}
 
           {archiveNotice && (
-            <div className="flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
+            <div className="shrink-0 flex items-center gap-2 rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-1.5 text-xs text-emerald-200">
               <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
               <span>{archiveNotice}</span>
             </div>
           )}
 
           {archiveError && (
-            <div className="flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
+            <div className="shrink-0 flex items-start gap-2 rounded border border-rose-500/30 bg-rose-950/25 px-3 py-1.5 text-xs text-rose-200">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
               <span>{archiveError}</span>
             </div>
@@ -1766,33 +1829,78 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
           {/* Archive Cards Grid */}
           {archiveLoading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-xs text-[#94A3B8]">
+            <div className="flex min-h-0 flex-1 items-center justify-center gap-2 py-10 text-xs text-[#94A3B8]">
               <Loader2 className="h-4 w-4 animate-spin text-[#D99B26]" />
               <span>Medya arşivi analiz ediliyor...</span>
             </div>
           ) : archiveItems.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[#64748B]">
+            <div className="flex min-h-0 flex-1 items-center justify-center py-10 text-center text-xs text-[#64748B]">
               Bu filtreye uyan arşiv medyası bulunamadı.
             </div>
           ) : (
             <div
-              className={`grid grid-cols-1 gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3 ${
-                standaloneModal ? 'max-h-[58vh] xl:grid-cols-4' : 'max-h-[420px]'
-              }`}
+              ref={archiveScrollRef}
+              data-testid="archive-grid-scroll-container"
+              className={
+                standaloneModal
+                  ? 'flex-1 min-h-0 overflow-y-auto pr-1'
+                  : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1'
+              }
             >
-              {archiveItems.map((item) => (
-                <ArchiveManagerCard
-                  key={item.id}
-                  item={item}
-                  selected={selectedArchiveIds.has(item.id)}
-                  isDeleting={isDeletingArchive}
-                  isSavingEdit={savingItemId === item.id}
-                  onToggleSelect={() => handleToggleArchiveSelect(item.id)}
-                  onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
-                  onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
-                  onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
-                />
-              ))}
+              <div
+                data-testid="archive-cards-grid"
+                className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 ${
+                  standaloneModal ? 'xl:grid-cols-4 ' : ''
+                }gap-3 auto-rows-max content-start`}
+              >
+                {visibleArchiveItems.map((item) => (
+                  <ArchiveManagerCard
+                    key={item.id}
+                    item={item}
+                    selected={selectedArchiveIds.has(item.id)}
+                    isDeleting={isDeletingArchive}
+                    isSavingEdit={savingItemId === item.id}
+                    onToggleSelect={() => handleToggleArchiveSelect(item.id)}
+                    onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
+                    onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
+                    onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
+                  />
+                ))}
+              </div>
+
+              {remainingArchiveCount > 0 && (
+                <div
+                  data-testid="archive-pagination-controls"
+                  className="mt-4 flex flex-wrap items-center justify-center gap-2 border-t border-white/[0.07] py-3"
+                >
+                  <span className="text-[11px] text-[#94A3B8]">
+                    Gösterilen:{' '}
+                    <strong className="font-mono text-[#E2E8F0]">{visibleArchiveItems.length}</strong>{' '}
+                    / <span className="font-mono">{archiveItems.length}</span> öğe
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setArchiveVisibleCount((prev) =>
+                        Math.min(archiveItems.length, prev + ARCHIVE_PAGE_STEP)
+                      )
+                    }
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-[#D99B26]/50 bg-[#D99B26]/15 px-3.5 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/80 hover:bg-[#D99B26]/25"
+                  >
+                    <span>
+                      Daha Fazla Göster (+{Math.min(ARCHIVE_PAGE_STEP, remainingArchiveCount)} ·
+                      Kalan {remainingArchiveCount})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setArchiveVisibleCount(archiveItems.length)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/[0.14] bg-white/[0.05] px-3 py-1.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-white/25 hover:bg-white/[0.1] hover:text-[#F1F5F9]"
+                  >
+                    <span>Tümünü Göster ({archiveItems.length})</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1807,7 +1915,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         aria-modal="true"
         aria-label="Medya Arşivi Yönetim Merkezi"
         onClick={onClose}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-2 sm:p-4 backdrop-blur-sm"
       >
         {content}
       </div>
