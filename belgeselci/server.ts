@@ -219,6 +219,7 @@ import {
   type StockAppropriatenessSceneContext,
 } from './server/stockAppropriatenessShield.ts';
 import {
+  deduplicateArchiveItems,
   deleteArchiveItems,
   exportApprovedProjectMediaToArchive,
   listArchiveItems,
@@ -21130,8 +21131,15 @@ KURALLAR:
 
   app.post('/api/media/auto-classify-intake', async (req: Request, res: Response) => {
     try {
+      const abortController = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
       const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
-      const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(req);
+      const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(
+        req,
+        abortController.signal
+      );
       const result = await classifyAndOrganizeIntake({
         mediaLibraryRoot: libraryRoot,
         extraIntakeDirs,
@@ -21139,6 +21147,7 @@ KURALLAR:
         llmInvoker,
         visionInvoker,
         parseJsonArray: parseJsonArrayFromLlmResponse,
+        signal: abortController.signal,
       });
 
       studioLogger.log({
@@ -21478,6 +21487,7 @@ KURALLAR:
         '.mov': 'video/quicktime',
         '.webm': 'video/webm',
         '.m4v': 'video/x-m4v',
+        '.mkv': 'video/x-matroska',
         '.png': 'image/png',
         '.jpg': 'image/jpeg',
         '.jpeg': 'image/jpeg',
@@ -21633,7 +21643,14 @@ KURALLAR:
         folderSiblings.set(dir, arr);
       }
 
-      const invokers = useLlm ? await buildStrictMediaIntakeInvokers(req) : undefined;
+      const abortController = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      const invokers = useLlm
+        ? await buildStrictMediaIntakeInvokers(req, abortController.signal)
+        : undefined;
       const cleaned = await cleanArchiveItemNamesWithLlm({
         items: targetItems.map((it) => ({
           id: it.id,
@@ -21650,6 +21667,7 @@ KURALLAR:
         })),
         llmInvoker: invokers?.llmInvoker,
         parseJsonArray: parseJsonArrayFromLlmResponse,
+        signal: abortController.signal,
       });
 
       if (onlySuggest) {
@@ -21702,6 +21720,23 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Arşiv isim temizleme başarısız oldu.';
       console.error('[POST /api/archive/items/clean-names] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.7 — One-click 0-quota SHA-256 deduplication keeping 1 master copy per group strictly inside media-library/
+  app.post('/api/archive/items/deduplicate', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { dryRun?: unknown };
+      const result = await deduplicateArchiveItems({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        dryRun: body.dryRun === true,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Arşiv duble temizliği başarısız oldu.';
+      console.error('[POST /api/archive/items/deduplicate] error:', msg);
       res.status(500).json({ error: msg });
     }
   });

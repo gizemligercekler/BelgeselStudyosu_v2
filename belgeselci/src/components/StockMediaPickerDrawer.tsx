@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpCircle,
+  Bot,
   Check,
   Download,
   ExternalLink,
@@ -15,6 +16,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   Upload,
   X,
@@ -24,17 +26,21 @@ import {
   ArchiveListStats,
   ArchiveManagedItem,
   ArchiveQualityFlag,
+  EditorSettings,
   StockMediaCandidate,
   StockMediaKind,
   StudioFlowSettings,
   TimelineScene,
 } from '../types/editor';
 import {
+  autoClassifyMediaIntake,
   cleanArchiveNamesApi,
+  deduplicateArchiveItemsApi,
   deleteArchiveItemsApi,
   downloadStockMedia,
   exportApprovedProjectMediaToArchiveApi,
   fetchArchiveItemsApi,
+  fetchPendingMediaIntake,
   renameArchiveItemApi,
   searchStockMedia,
   StockDownloadResponse,
@@ -79,6 +85,7 @@ interface StockMediaPickerDrawerProps {
   mediaKind?: StockMediaKind;
   projectSlug: string;
   studioFlow?: StudioFlowSettings;
+  editorSettings?: EditorSettings;
   initialQueryOverride?: string;
   projectUsedMediaKeys?: string[];
   initialTab?: MediaArchiveTab;
@@ -89,6 +96,7 @@ interface StockMediaPickerDrawerProps {
     candidate: StockMediaCandidate,
     mode: 'replace' | 'append_clip'
   ) => void | Promise<void>;
+  onArchiveUpdated?: () => void;
   onClose: () => void;
 }
 
@@ -618,12 +626,14 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   mediaKind = 'image',
   projectSlug,
   studioFlow,
+  editorSettings,
   initialQueryOverride,
   projectUsedMediaKeys,
   initialTab,
   standaloneModal = false,
   onEnsureProjectSlug,
   onSelectDownloaded,
+  onArchiveUpdated,
   onClose,
 }) => {
   const canPickForScene = Boolean(scene && onSelectDownloaded && !standaloneModal);
@@ -672,6 +682,24 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [isExportingProject, setIsExportingProject] = useState(false);
 
+  // v5.2.7: One-screen bulk operations (0-quota dedupe, image+video intake classify, batched clean-names)
+  const [pendingIntakeCount, setPendingIntakeCount] = useState<number>(0);
+  const [confirmDeduplicateAll, setConfirmDeduplicateAll] = useState(false);
+  const [isDeduplicatingAll, setIsDeduplicatingAll] = useState(false);
+  const [isClassifyingIntake, setIsClassifyingIntake] = useState(false);
+  const [bulkCleanProgress, setBulkCleanProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const bulkCleanAbortRef = useRef<AbortController | null>(null);
+  const intakeAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      bulkCleanAbortRef.current?.abort();
+      intakeAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadArchiveItems = useCallback(async () => {
     setArchiveLoading(true);
     setArchiveError(null);
@@ -686,17 +714,23 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         archiveFilterChip === 'bad_name'
           ? archiveFilterChip
           : 'all';
-      const res = await fetchArchiveItemsApi({
-        kind,
-        quality,
-        category: archiveCategoryFilter || undefined,
-        era: archiveEraFilter || undefined,
-        search: archiveSearch.trim() || undefined,
-      });
+      const [res, intakeRes] = await Promise.all([
+        fetchArchiveItemsApi({
+          kind,
+          quality,
+          category: archiveCategoryFilter || undefined,
+          era: archiveEraFilter || undefined,
+          search: archiveSearch.trim() || undefined,
+        }),
+        fetchPendingMediaIntake().catch(() => null),
+      ]);
       setArchiveItems(res.items || []);
       setArchiveStats(res.stats || null);
       setArchiveCategories(res.categories || []);
       setArchiveEras(res.eras || []);
+      if (intakeRes && typeof intakeRes.pendingCount === 'number') {
+        setPendingIntakeCount(intakeRes.pendingCount);
+      }
       setSelectedArchiveIds((prev) => {
         const valid = new Set((res.items || []).map((it) => it.id));
         const next = new Set<string>();
@@ -739,16 +773,168 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   ): Promise<ArchiveCleanNameSuggestion | null> => {
     setArchiveError(null);
     try {
-      const res = await cleanArchiveNamesApi({
-        ids: [itemId],
-        onlySuggest: true,
-        renameDiskFile: true,
-      });
+      const res = await cleanArchiveNamesApi(
+        {
+          ids: [itemId],
+          onlySuggest: true,
+          renameDiskFile: true,
+          allowFlashFallback: false,
+        },
+        editorSettings
+      );
       return res.suggestions?.[0] || null;
     } catch (err) {
       setArchiveError(err instanceof Error ? err.message : 'Temiz Türkçe ad önerilemedi.');
       return null;
     }
+  };
+
+  const handleDeduplicateAll = async () => {
+    if (isDeduplicatingAll) return;
+    setIsDeduplicatingAll(true);
+    setArchiveError(null);
+    setArchiveNotice(null);
+    try {
+      const res = await deduplicateArchiveItemsApi({ dryRun: false });
+      setConfirmDeduplicateAll(false);
+      setArchiveNotice(`✓ ${res.summaryTr}`);
+      await loadArchiveItems();
+      onArchiveUpdated?.();
+    } catch (err) {
+      setArchiveError(
+        err instanceof Error ? err.message : 'Duble temizliği sırasında hata oluştu.'
+      );
+    } finally {
+      setIsDeduplicatingAll(false);
+    }
+  };
+
+  const handleClassifyPendingIntake = async () => {
+    if (isClassifyingIntake) return;
+    setIsClassifyingIntake(true);
+    setArchiveError(null);
+    setArchiveNotice(null);
+    const controller = new AbortController();
+    intakeAbortRef.current = controller;
+    try {
+      const res = await autoClassifyMediaIntake(editorSettings, controller.signal);
+      if (res.deferredLlmOffline) {
+        setArchiveError(
+          res.warningMessage ||
+            'Hydrogen ve Colab şu an çevrimdışı (izinsiz Flash kullanılmadı). Dosyalar güvenle beklemede bırakıldı.'
+        );
+      } else {
+        const parts: string[] = [];
+        if (res.moved > 0) parts.push(`${res.moved} medya kategorize edildi`);
+        if (res.deduplicated > 0) parts.push(`${res.deduplicated} duble atlandı`);
+        if (res.manualReviewNeeded > 0) {
+          parts.push(`${res.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`);
+        }
+        if (res.pendingCount > 0) parts.push(`${res.pendingCount} dosya beklemede`);
+        setArchiveNotice(
+          parts.length > 0
+            ? `✓ Tasnif tamamlandı: ${parts.join(' · ')}.`
+            : '✓ Tasnif bekleyen yeni medya bulunamadı.'
+        );
+      }
+      setPendingIntakeCount(res.pendingCount ?? 0);
+      await loadArchiveItems();
+      onArchiveUpdated?.();
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        setArchiveError(
+          err instanceof Error ? err.message : 'Tasnif bekleyen dosyalar kategorize edilemedi.'
+        );
+      }
+    } finally {
+      intakeAbortRef.current = null;
+      setIsClassifyingIntake(false);
+    }
+  };
+
+  const handleBulkCleanBadNames = async () => {
+    if (bulkCleanProgress !== null) return;
+    setArchiveError(null);
+    setArchiveNotice(null);
+
+    let targetIds: string[] = [];
+    try {
+      const badList = await fetchArchiveItemsApi({ quality: 'bad_name' });
+      targetIds = (badList.items || []).map((it) => it.id);
+    } catch (err) {
+      setArchiveError(
+        err instanceof Error ? err.message : 'Bozuk isimli dosyalar listelenemedi.'
+      );
+      return;
+    }
+
+    if (targetIds.length === 0) {
+      setArchiveNotice('✓ Temizlenecek bozuk isimli dosya bulunamadı.');
+      return;
+    }
+
+    const controller = new AbortController();
+    bulkCleanAbortRef.current = controller;
+    setBulkCleanProgress({ done: 0, total: targetIds.length });
+
+    const BATCH_SIZE = 10;
+    let cleanedTotal = 0;
+    let errorTotal = 0;
+
+    try {
+      for (let offset = 0; offset < targetIds.length; offset += BATCH_SIZE) {
+        if (controller.signal.aborted) break;
+        const batchIds = targetIds.slice(offset, offset + BATCH_SIZE);
+        const res = await cleanArchiveNamesApi(
+          {
+            ids: batchIds,
+            onlySuggest: false,
+            renameDiskFile: true,
+            useLlm: true,
+            allowFlashFallback: false,
+          },
+          editorSettings,
+          controller.signal
+        );
+        cleanedTotal += res.cleanedCount || 0;
+        errorTotal += res.errors?.length || 0;
+        const nextDone = Math.min(targetIds.length, offset + batchIds.length);
+        setBulkCleanProgress({ done: nextDone, total: targetIds.length });
+      }
+
+      if (controller.signal.aborted) {
+        setArchiveNotice(
+          `⏹️ Toplu isim temizliği durduruldu (${cleanedTotal}/${targetIds.length} öğe güncellendi).`
+        );
+      } else {
+        setArchiveNotice(
+          `✓ ${cleanedTotal} bozuk arşiv ismi temiz Türkçe ad ve dosya adına dönüştürüldü${
+            errorTotal > 0 ? ` (${errorTotal} hata)` : ''
+          }.`
+        );
+      }
+      await loadArchiveItems();
+      onArchiveUpdated?.();
+    } catch (err) {
+      if (controller.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        setArchiveNotice(
+          `⏹️ Toplu isim temizliği durduruldu (${cleanedTotal}/${targetIds.length} öğe güncellendi).`
+        );
+        await loadArchiveItems();
+        onArchiveUpdated?.();
+      } else {
+        setArchiveError(
+          err instanceof Error ? err.message : 'Toplu isim temizliği sırasında hata oluştu.'
+        );
+      }
+    } finally {
+      bulkCleanAbortRef.current = null;
+      setBulkCleanProgress(null);
+    }
+  };
+
+  const handleStopBulkClean = () => {
+    bulkCleanAbortRef.current?.abort();
   };
 
   const handleSaveArchiveEdit = async (
@@ -1008,6 +1194,16 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     () => archiveItems.filter((it) => it.hasProblem).length,
     [archiveItems]
   );
+  const extraDuplicateCount = useMemo(() => {
+    if (typeof archiveStats?.extraDuplicates === 'number') {
+      return archiveStats.extraDuplicates;
+    }
+    if ((archiveStats?.duplicates ?? 0) > 1) {
+      return archiveStats!.duplicates - 1;
+    }
+    return 0;
+  }, [archiveStats]);
+  const badNamesTotalCount = archiveStats?.badNames ?? 0;
 
   const content = (
     <div
@@ -1294,6 +1490,110 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                 <span>⬆️ Bu Projenin Kaliteli Medyalarını Arşive Aktar</span>
               </button>
             )}
+          </div>
+
+          {/* v5.2.7: Single-Screen 3 Bulk Actions Bar (Deduplicate / Categorize Pending / Bulk Clean Names) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              {/* 1. Categorize Pending Intake (Images + Videos) */}
+              <button
+                type="button"
+                disabled={
+                  pendingIntakeCount === 0 ||
+                  isClassifyingIntake ||
+                  bulkCleanProgress !== null ||
+                  isDeduplicatingAll
+                }
+                onClick={() => void handleClassifyPendingIntake()}
+                title="yeni_kategoriler/ veya arşiv kökündeki bekleyen görsel ve videoları 10 kapalı kategoriye ve ikonografi kurallarına göre otomatik tasnif et"
+                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors disabled:opacity-45 ${
+                  pendingIntakeCount > 0
+                    ? 'border-sky-400/50 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25'
+                    : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+                }`}
+              >
+                {isClassifyingIntake ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+                ) : (
+                  <Bot className="h-3.5 w-3.5 text-sky-300" />
+                )}
+                <span>
+                  {isClassifyingIntake
+                    ? 'Tasnif ediliyor...'
+                    : `🤖 Tasnif Bekleyenleri Kategorize Et (${pendingIntakeCount})`}
+                </span>
+              </button>
+
+              {/* 2. Bulk Clean Broken Names + 0-Quota Mojibake Repair */}
+              {bulkCleanProgress !== null ? (
+                <div className="flex items-center gap-1.5 rounded-md border border-orange-400/45 bg-orange-500/15 px-2.5 py-1 text-orange-100">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-orange-300" />
+                  <span className="font-mono tabular-nums">
+                    {bulkCleanProgress.done}/{bulkCleanProgress.total} işlendi...
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStopBulkClean}
+                    className="ml-1 inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/35"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>Durdur</span>
+                  </button>
+                </div>
+              ) : (
+                badNamesTotalCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={isClassifyingIntake || isDeduplicatingAll}
+                    onClick={() => void handleBulkCleanBadNames()}
+                    title="Bozuk/mojibake/karışık arşiv isimlerini 10'arlı paketler halinde temiz Türkçeye ve disk dosya adına dönüştür"
+                    className="flex items-center gap-1.5 rounded-md border border-orange-400/45 bg-orange-500/15 px-2.5 py-1 font-medium text-orange-100 transition-colors hover:bg-orange-500/25 disabled:opacity-45"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-orange-300" />
+                    <span>✨ Bozuk İsimleri Toplu Temizle ({badNamesTotalCount})</span>
+                  </button>
+                )
+              )}
+
+              {/* 3. Smart 0-Quota Deduplicate All */}
+              {extraDuplicateCount > 0 &&
+                (confirmDeduplicateAll ? (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-950/35 px-2.5 py-1">
+                    <span className="text-[11px] text-violet-100">
+                      Her gruptan 1 ana kopya korunur; {extraDuplicateCount} fazla kopya yalnızca
+                      arşivden silinsin mi?
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isDeduplicatingAll}
+                      onClick={() => setConfirmDeduplicateAll(false)}
+                      className="rounded border border-white/[0.14] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:bg-white/[0.08]"
+                    >
+                      Vazgeç
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeduplicatingAll}
+                      onClick={() => void handleDeduplicateAll()}
+                      className="flex items-center gap-1 rounded bg-violet-600 px-2.5 py-0.5 text-[10px] font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+                    >
+                      {isDeduplicatingAll && <Loader2 className="h-3 w-3 animate-spin" />}
+                      <span>Evet, Dubleleri Sil</span>
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isDeduplicatingAll || isClassifyingIntake || bulkCleanProgress !== null}
+                    onClick={() => setConfirmDeduplicateAll(true)}
+                    title="0 Kota: Her birebir SHA-256 duble grubunda kategorili ve temiz başlıklı 1 ana kopyayı koruyup fazla kopyaları güvenle sil"
+                    className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-2.5 py-1 font-medium text-violet-100 transition-colors hover:bg-violet-500/25 disabled:opacity-45"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-violet-300" />
+                    <span>🧹 Dubleleri Temizle ({extraDuplicateCount})</span>
+                  </button>
+                ))}
+            </div>
           </div>
 
           {/* Filter Strip: Type / Quality / Category / Era / Search */}

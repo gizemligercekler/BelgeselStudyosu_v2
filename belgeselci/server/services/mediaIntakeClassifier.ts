@@ -1,15 +1,18 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import {
   atomicWriteJsonFile,
   PendingIntakeMetaEntry,
   PendingIntakeMetaFile,
 } from '../aiImageBackup.ts';
+import { resolveFfmpegBinary, resolveFfprobeBinary } from '../qualityAuditor.ts';
 
 export const INTAKE_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-export const INTAKE_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm']);
+export const INTAKE_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv']);
 export const INTAKE_MEDIA_EXTS = new Set([...INTAKE_IMAGE_EXTS, ...INTAKE_VIDEO_EXTS]);
 
 const EXCLUDED_INTAKE_DIR_NAMES = new Set([
@@ -233,12 +236,18 @@ export interface ClassifyAndOrganizeIntakeResult {
   details: IntakeItemResultDetail[];
 }
 
+export type IntakeVideoFrameExtractor = (
+  videoPath: string,
+  signal?: AbortSignal
+) => Promise<{ mimeType: string; dataBase64: string } | null>;
+
 export interface ClassifyAndOrganizeIntakeParams {
   mediaLibraryRoot: string;
   extraIntakeDirs?: string[];
   localLibraryJsonPath?: string;
   llmInvoker?: IntakeLlmInvoker;
   visionInvoker?: IntakeVisionInvoker;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
   parseJsonArray?: <T = Record<string, unknown>>(rawText: string) => T[];
   batchSize?: number;
   minConfidence?: number;
@@ -697,6 +706,108 @@ const VALID_TR_SAFE_WORDS = new Set([
 ]);
 
 const MOJIBAKE_RE = /(?:Ã[\x80-\xBF]|Ä[\x80-\xBF]|Å[\x80-\xBF]|â€|\uFFFD|[ÃÄÅÐÞ])/;
+const WIN1252_CHAR_TO_BYTE: Record<number, number> = {
+  0x20ac: 0x80,
+  0x201a: 0x82,
+  0x0192: 0x83,
+  0x201e: 0x84,
+  0x2026: 0x85,
+  0x2020: 0x86,
+  0x2021: 0x87,
+  0x02c6: 0x88,
+  0x2030: 0x89,
+  0x0160: 0x8a,
+  0x2039: 0x8b,
+  0x0152: 0x8c,
+  0x017d: 0x8e,
+  0x2018: 0x91,
+  0x2019: 0x92,
+  0x201c: 0x93,
+  0x201d: 0x94,
+  0x2022: 0x95,
+  0x2013: 0x96,
+  0x2014: 0x97,
+  0x02dc: 0x98,
+  0x2122: 0x99,
+  0x0161: 0x9a,
+  0x203a: 0x9b,
+  0x0153: 0x9c,
+  0x017e: 0x9e,
+  0x0178: 0x9f,
+};
+const MOJIBAKE_SEQUENCE_RE = /(?:[ÃÄÅ][^\sÃÄÅa-zA-Z0-9]{1,2}|â€[\x80-\xBF\u2013-\u2122]?)/g;
+const EXPLICIT_TR_MOJIBAKE_MAP: ReadonlyArray<readonly [string, string]> = [
+  ['Ã‡', 'Ç'],
+  ['Ã§', 'ç'],
+  ['Äž', 'Ğ'],
+  ['ÄŸ', 'ğ'],
+  ['Ä°', 'İ'],
+  ['Ä±', 'ı'],
+  ['Ã–', 'Ö'],
+  ['Ã¶', 'ö'],
+  ['Åž', 'Ş'],
+  ['ÅŸ', 'ş'],
+  ['Ãœ', 'Ü'],
+  ['Ã¼', 'ü'],
+  ['â€“', '–'],
+  ['â€”', '—'],
+  ['â€™', '’'],
+  ['â€˜', '‘'],
+  ['â€œ', '“'],
+  ['â€\x9d', '”'],
+  ['â€\u009d', '”'],
+];
+
+/**
+ * 0-LLM detector for UTF-8/Latin-1/Windows-1252 mojibake sequences
+ * (e.g., `MÃ¼ze`, `DÃ¶nemi`, `Ã§aÄŸ`, `ÅŸehir`).
+ */
+export function hasMojibake(raw: string): boolean {
+  return MOJIBAKE_RE.test(String(raw || ''));
+}
+
+/**
+ * 0-LLM deterministic UTF-8/Latin-1/Windows-1252 Turkish mojibake repairer.
+ * Clean Turkish strings (`Müze`, `Göbeklitepe`) pass through unchanged.
+ */
+export function repairTurkishMojibake(raw: string): string {
+  const input = String(raw || '');
+  if (!input || !MOJIBAKE_RE.test(input)) return input;
+
+  let repaired = input;
+  for (const [bad, good] of EXPLICIT_TR_MOJIBAKE_MAP) {
+    if (repaired.includes(bad)) {
+      repaired = repaired.split(bad).join(good);
+    }
+  }
+
+  // Decode any remaining contiguous Windows-1252/Latin-1 UTF-8 sequences
+  const decodeUtf8BytesRun = (chunk: string): string => {
+    const bytes: number[] = [];
+    for (let i = 0; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i);
+      if (code <= 0xff) {
+        bytes.push(code);
+      } else if (WIN1252_CHAR_TO_BYTE[code] !== undefined) {
+        bytes.push(WIN1252_CHAR_TO_BYTE[code]);
+      } else {
+        return chunk;
+      }
+    }
+    try {
+      const decoded = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes));
+      return decoded;
+    } catch {
+      return chunk;
+    }
+  };
+
+  if (MOJIBAKE_RE.test(repaired)) {
+    repaired = repaired.replace(MOJIBAKE_SEQUENCE_RE, (seq) => decodeUtf8BytesRun(seq));
+  }
+  return repaired;
+}
+
 const REPEATED_LETTERS_RE = /([a-zçğıöşü])\1{2,}/iu;
 // Broken Qwen suffix pile-ups (e.g. "tapinagisi", "sunagisi", "karmelindeki_sunaklari", double possessive "-sisi/-gisi/-kisi")
 const QWEN_DOUBLE_POSSESSIVE_RE =
@@ -720,16 +831,19 @@ export function detectBrokenArchiveName(input: {
   relPath?: string;
 }): BrokenArchiveNameResult {
   const reasons = new Set<string>();
-  const filename = String(input.filename || '').trim();
-  const ext = path.extname(filename);
-  const stem = ext ? filename.slice(0, -ext.length) : filename;
-  const titleTr = String(input.titleTr || '').trim();
-  const titleWithoutExt = titleTr.replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v)$/i, '').trim();
+  const rawFilename = String(input.filename || '').trim();
+  const rawTitleTr = String(input.titleTr || '').trim();
 
-  // 1) Mojibake / UTF-8 encoding corruption
-  if (MOJIBAKE_RE.test(filename) || MOJIBAKE_RE.test(titleTr)) {
+  // 1) Mojibake / UTF-8 encoding corruption checked BEFORE deterministic repair
+  if (hasMojibake(rawFilename) || hasMojibake(rawTitleTr)) {
     reasons.add('Bozuk karakter kodlaması (UTF-8 sızıntısı)');
   }
+
+  const filename = repairTurkishMojibake(rawFilename);
+  const ext = path.extname(filename);
+  const stem = ext ? filename.slice(0, -ext.length) : filename;
+  const titleTr = repairTurkishMojibake(rawTitleTr);
+  const titleWithoutExt = titleTr.replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v|mkv)$/i, '').trim();
 
   // 2) Meaningless raw / camera / temp / hash / overly long names
   if (filename && isMeaninglessFilename(filename)) {
@@ -838,8 +952,9 @@ function toTurkishTitleWord(word: string): string {
  * Produces a plain, clean 2-4 word Turkish title without extensions, hashes, or mojibake.
  */
 export function sanitizeCleanTurkishTitle(raw: string): string {
-  const noExt = String(raw || '')
-    .replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v)$/i, '')
+  const repaired = repairTurkishMojibake(String(raw || ''));
+  const noExt = repaired
+    .replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v|mkv)$/i, '')
     .replace(MOJIBAKE_RE, ' ')
     .replace(/[_/|\\]+/g, ' ')
     .replace(/[^\p{L}\p{N}\s'-]+/gu, ' ')
@@ -1065,8 +1180,11 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
   existingFilenames?: Iterable<string>;
 }): CleanArchiveNameSuggestion {
   const ext = path.extname(item.filename || '') || '.jpg';
-  const stem = path.basename(item.filename || '', ext);
-  const sourceText = [item.titleTr, stem, ...(item.tagsTr || []), ...(item.tagsEn || [])]
+  const repairedFilename = repairTurkishMojibake(item.filename || '');
+  const repairedTitle = repairTurkishMojibake(item.titleTr || '');
+  const stem = path.basename(repairedFilename, ext);
+  const repairedTagsTr = (item.tagsTr || []).map((t) => repairTurkishMojibake(String(t || '')));
+  const sourceText = [repairedTitle, stem, ...repairedTagsTr, ...(item.tagsEn || [])]
     .filter(Boolean)
     .join(' ');
 
@@ -1090,7 +1208,7 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
   }
 
   const rawTokens = sourceText
-    .replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v)$/gi, ' ')
+    .replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v|mkv)$/gi, ' ')
     .split(/[_\-\s.,:;!?()/\\]+/)
     .map((t) => t.trim())
     .filter(Boolean);
@@ -1493,6 +1611,45 @@ export async function scanPendingIntake(
 
   for (const root of intakeRoots) {
     await walkIntakeDir(root.dirPath, root.dirPath, root.defaultSource);
+  }
+
+  // v5.2.7: Also detect uncategorized media files dropped directly inside mediaLibraryRoot (depth 0 only, never subdirs)
+  if (fs.existsSync(resolvedRoot)) {
+    const rootMetaPath = path.join(resolvedRoot, PENDING_META_FILENAME);
+    if (fs.existsSync(rootMetaPath)) {
+      registerMetaFile(rootMetaPath);
+    }
+    try {
+      const rootEntries = await fsp.readdir(resolvedRoot, { withFileTypes: true });
+      for (const entry of rootEntries) {
+        const name = entry.name;
+        if (isIgnoredIntakeEntryName(name)) continue;
+        const lowerName = name.toLowerCase();
+        if (lowerName === PENDING_META_FILENAME || lowerName === 'local_library.json') continue;
+        const absPath = path.join(resolvedRoot, name);
+        let st: fs.Stats;
+        try {
+          st = await fsp.lstat(absPath);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) continue;
+        const ext = path.extname(name).toLowerCase();
+        if (!INTAKE_MEDIA_EXTS.has(ext)) continue;
+        const fileKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+        if (seenFileKeys.has(fileKey)) continue;
+        seenFileKeys.add(fileKey);
+        discoveredFiles.push({
+          absPath,
+          sizeBytes: st.size,
+          source: 'manual',
+          relFromIntake: name,
+          intakeRootDir: resolvedRoot,
+        });
+      }
+    } catch {
+      // Ignore unreadable root dir
+    }
   }
 
   discoveredFiles.sort((a, b) => a.absPath.localeCompare(b.absPath));
@@ -1994,6 +2151,106 @@ function getImageMimeTypeForExt(ext: string): string {
   }
 }
 
+function runExecFileSafe(
+  bin: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      bin,
+      args,
+      {
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        signal,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+      }
+    );
+  });
+}
+
+/**
+ * Extracts a single representative middle frame from a video into `os.tmpdir()`
+ * using `ffmpeg` so opaque video files can be classified via Vision, then deletes
+ * the temp frame cleanly in `finally`. Returns `null` cleanly if `ffmpeg` is missing.
+ */
+export async function extractVideoMiddleFrameToBase64(
+  videoPath: string,
+  signal?: AbortSignal
+): Promise<{ mimeType: string; dataBase64: string } | null> {
+  const ffmpegBin = resolveFfmpegBinary();
+  const ffprobeBin = resolveFfprobeBinary();
+  const tmpFramePath = path.join(
+    os.tmpdir(),
+    `belgesel-intake-frame-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`
+  );
+
+  try {
+    let seekSec = 0;
+    try {
+      const probeRes = await runExecFileSafe(
+        ffprobeBin,
+        [
+          '-v',
+          'error',
+          '-show_entries',
+          'format=duration',
+          '-of',
+          'default=noprint_wrappers=1:nokey=1',
+          videoPath,
+        ],
+        10_000,
+        signal
+      );
+      const dur = Number.parseFloat(probeRes.stdout.trim());
+      if (Number.isFinite(dur) && dur > 0.4) {
+        seekSec = Math.max(0.1, Number((dur * 0.5).toFixed(2)));
+      }
+    } catch {
+      seekSec = 0.5;
+    }
+
+    const args = [
+      '-nostdin',
+      '-y',
+      ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-q:v',
+      '3',
+      '-vf',
+      "scale='min(1280,iw)':-2",
+      tmpFramePath,
+    ];
+    await runExecFileSafe(ffmpegBin, args, 20_000, signal);
+
+    if (!fs.existsSync(tmpFramePath)) return null;
+    const frameBytes = await fsp.readFile(tmpFramePath);
+    if (frameBytes.length === 0 || frameBytes.length > MAX_VISION_IMAGE_BYTES) {
+      return null;
+    }
+    return {
+      mimeType: 'image/jpeg',
+      dataBase64: frameBytes.toString('base64'),
+    };
+  } catch {
+    return null;
+  } finally {
+    await fsp.unlink(tmpFramePath).catch(() => undefined);
+  }
+}
+
 function resolveCategoryMatch(
   rawCategory: string | undefined,
   existingCategories: string[]
@@ -2247,7 +2504,9 @@ export async function classifyAndOrganizeIntake(
     }
   };
 
-  // Recursive Vision batch classifier for metadata-less images with meaningless filenames
+  const videoPreviewFrames = new Map<string, { mimeType: string; dataBase64: string }>();
+
+  // Recursive Vision batch classifier for metadata-less images & video mid-frames with meaningless filenames
   const classifyVisionChunk = async (
     chunk: PendingIntakeFile[],
     batchLabel: string
@@ -2255,6 +2514,19 @@ export async function classifyAndOrganizeIntake(
     const images: IntakeVisionImageInput[] = [];
     const readableChunk: PendingIntakeFile[] = [];
     for (const file of chunk) {
+      if (file.mediaKind === 'video') {
+        const extracted = videoPreviewFrames.get(file.id);
+        if (!extracted) continue;
+        const idx = readableChunk.length;
+        readableChunk.push(file);
+        images.push({
+          index: idx,
+          filename: file.filename,
+          mimeType: extracted.mimeType,
+          dataBase64: extracted.dataBase64,
+        });
+        continue;
+      }
       if (file.sizeBytes > MAX_VISION_IMAGE_BYTES) continue;
       try {
         const bytes = await fsp.readFile(file.filePath);
@@ -2278,8 +2550,8 @@ export async function classifyAndOrganizeIntake(
 
     const prompt = [
       `Mevcut kategoriler: ${JSON.stringify(scan.existingCategories)}`,
-      `Aşağıdaki ${readableChunk.length} adet metadata'sız görseli bizzat incele ve her index (0..${readableChunk.length - 1}) için tam 1 JSON nesnesi içeren JSON dizisi döndür.`,
-      `Dosya listesi: ${JSON.stringify(readableChunk.map((f, idx) => ({ index: idx, filename: f.filename, source: f.source })))}`,
+      `Aşağıdaki ${readableChunk.length} adet metadata'sız medyayı (görsel veya video orta karesi) bizzat incele ve her index (0..${readableChunk.length - 1}) için tam 1 JSON nesnesi içeren JSON dizisi döndür.`,
+      `Dosya listesi: ${JSON.stringify(readableChunk.map((f, idx) => ({ index: idx, filename: f.filename, mediaKind: f.mediaKind, source: f.source })))}`,
     ].join('\n');
 
     try {
@@ -2423,7 +2695,26 @@ export async function classifyAndOrganizeIntake(
       return;
     }
 
-    const targetCategory = resolveCategoryMatch(dec.category, scan.existingCategories);
+    // Iconography rule guard (v5.2.6 / v5.2.7): ensure Hazreti Muhammed & Billur Köşk cues resolve to canonical taxonomy
+    const iconHintText = [
+      dec.titleTr,
+      dec.title_tr,
+      dec.descriptionTr,
+      dec.description_tr,
+      dec.reason,
+      ...(Array.isArray(dec.tagsTr) ? dec.tagsTr : []),
+      ...(Array.isArray(dec.tags) ? dec.tags : []),
+      file.filename,
+      file.meta?.imagePrompt,
+      file.meta?.narration,
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const matchedIconography = matchIconographyRuleFromText(iconHintText);
+
+    const targetCategory = matchedIconography
+      ? resolveCategoryMatch(matchedIconography.category, scan.existingCategories)
+      : resolveCategoryMatch(dec.category, scan.existingCategories);
     const targetCategoryDir = resolveSafePathWithin(resolvedRoot, targetCategory);
     if (!targetCategoryDir) {
       await sendToManualReview(
@@ -2433,12 +2724,13 @@ export async function classifyAndOrganizeIntake(
       return;
     }
 
-    const rawSlug =
-      dec.slugName ||
-      dec.slug_name ||
-      dec.cleanName ||
-      dec.clean_name ||
-      path.basename(file.filename, file.ext);
+    const rawSlug = matchedIconography
+      ? matchedIconography.suggestedSlug
+      : dec.slugName ||
+        dec.slug_name ||
+        dec.cleanName ||
+        dec.clean_name ||
+        path.basename(file.filename, file.ext);
     const cleanSlug =
       sanitizeAsciiSlug(rawSlug, MAX_SLUG_LENGTH) ||
       sanitizeAsciiSlug(path.basename(file.filename, file.ext), MAX_SLUG_LENGTH) ||
@@ -2498,14 +2790,26 @@ export async function classifyAndOrganizeIntake(
       }
       await cleanupEmptySubdirIfUnderIntake(path.dirname(file.filePath), resolvedRoot);
 
-      const tagsTr = Array.isArray(dec.tagsTr)
-        ? dec.tagsTr.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+      const rawDecTagsTr = Array.isArray(dec.tagsTr)
+        ? dec.tagsTr.map((t) => repairTurkishMojibake(String(t || '').trim())).filter(Boolean).slice(0, 12)
         : Array.isArray(dec.tags)
-          ? dec.tags.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+          ? dec.tags.map((t) => repairTurkishMojibake(String(t || '').trim())).filter(Boolean).slice(0, 12)
           : [];
-      const tagsEn = Array.isArray(dec.tagsEn)
-        ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
-        : tagsTr;
+      const tagsTr = matchedIconography
+        ? Array.from(new Set([...matchedIconography.tagsTr, ...rawDecTagsTr])).slice(0, 12)
+        : rawDecTagsTr;
+      const tagsEn = matchedIconography
+        ? Array.from(new Set([...matchedIconography.tagsEn, ...(Array.isArray(dec.tagsEn) ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean) : [])])).slice(0, 12)
+        : Array.isArray(dec.tagsEn)
+          ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
+          : tagsTr;
+
+      const resolvedTitleTr = matchedIconography
+        ? matchedIconography.canonicalTitleTr
+        : repairTurkishMojibake(String(dec.titleTr || dec.title_tr || '').trim()) || humanizeSlugTr(cleanSlug);
+      const resolvedEra = matchedIconography
+        ? matchedIconography.era
+        : String(dec.era || '').trim();
 
       moved += 1;
       newlyIndexedItems.push({
@@ -2515,14 +2819,14 @@ export async function classifyAndOrganizeIntake(
         originalPath: file.filePath,
         sizeBytes: file.sizeBytes,
         cleanName: cleanSlug,
-        titleTr: String(dec.titleTr || dec.title_tr || '').trim() || humanizeSlugTr(cleanSlug),
+        titleTr: resolvedTitleTr,
         category: targetCategory,
-        era: String(dec.era || '').trim(),
+        era: resolvedEra,
         originGuess: file.source === 'ai_archive' ? 'ai' : 'real',
         tagsTr,
         tagsEn,
         descriptionTr:
-          String(dec.descriptionTr || dec.description_tr || '').trim() ||
+          repairTurkishMojibake(String(dec.descriptionTr || dec.description_tr || '').trim()) ||
           file.meta?.imagePrompt?.slice(0, 220) ||
           file.meta?.narration?.slice(0, 220) ||
           '',
@@ -2559,18 +2863,23 @@ export async function classifyAndOrganizeIntake(
     }
   };
 
-  // Partition: metadata-less opaque images go to Vision (if visionInvoker available),
-  // everything else goes to text classification.
+  // Partition: metadata-less opaque images & opaque videos (via temp ffmpeg middle frame when available)
+  // go to Vision; everything else (including videos when ffmpeg is unavailable) falls back safely to text classification.
+  const frameExtractor = params.extractVideoFrame || extractVideoMiddleFrameToBase64;
   const visionQueue: PendingIntakeFile[] = [];
   const textQueue: PendingIntakeFile[] = [];
   for (const file of toClassify) {
-    const needsVision =
-      Boolean(params.visionInvoker) &&
-      file.mediaKind === 'image' &&
-      !file.meta &&
-      isMeaninglessFilename(file.filename);
-    if (needsVision) {
+    const isOpaqueNoMeta = !file.meta && isMeaninglessFilename(file.filename);
+    if (params.visionInvoker && file.mediaKind === 'image' && isOpaqueNoMeta) {
       visionQueue.push(file);
+    } else if (params.visionInvoker && file.mediaKind === 'video' && isOpaqueNoMeta) {
+      const frame = await frameExtractor(file.filePath, params.signal).catch(() => null);
+      if (frame && frame.dataBase64) {
+        videoPreviewFrames.set(file.id, frame);
+        visionQueue.push(file);
+      } else {
+        textQueue.push(file);
+      }
     } else {
       textQueue.push(file);
     }
@@ -2846,7 +3155,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
       continue;
     }
 
-    const rawTitle = String(dec.titleTr || dec.title_tr || '').trim();
+    const rawTitle = repairTurkishMojibake(String(dec.titleTr || dec.title_tr || '').trim());
     const cleanedTitle = rawTitle ? sanitizeCleanTurkishTitle(rawTitle) : '';
     const ext = path.extname(item.filename || '') || '.jpg';
     const candidateSlug = cleanedTitle
@@ -2861,7 +3170,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
     const finalTitle = !titleCheck.isBroken && cleanedTitle ? cleanedTitle : det.titleTr;
     const finalCategory = normalizeApprovedArchiveCategory(
       dec.category || item.category,
-      `${finalTitle} ${item.titleTr || ''} ${item.filename}`
+      `${finalTitle} ${repairTurkishMojibake(item.titleTr || '')} ${item.filename}`
     );
     const finalEra = normalizeApprovedArchiveEra(
       dec.era || item.era || `${finalTitle} ${item.filename}`
@@ -2876,7 +3185,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
     const cleanTags = Array.from(
       new Set(
         rawTags
-          .map((t) => String(t || '').trim())
+          .map((t) => repairTurkishMojibake(String(t || '').trim()))
           .filter((t) => t.length >= 2 && !detectBrokenArchiveName({ titleTr: t }).isBroken)
       )
     ).slice(0, 6);
@@ -2890,7 +3199,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
       tagsTr: cleanTags.length > 0 ? cleanTags : det.tagsTr,
       reason:
         !titleCheck.isBroken && typeof dec.reason === 'string' && dec.reason.trim()
-          ? dec.reason.trim().slice(0, 140)
+          ? repairTurkishMojibake(dec.reason.trim()).slice(0, 140)
           : det.reason,
     });
   }

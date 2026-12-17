@@ -14,14 +14,20 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { writeJsonFileAtomic } from './timelineIo.ts';
 import {
+  APPROVED_ARCHIVE_CATEGORIES_TR,
   buildCleanTurkishArchiveSlug,
   computeFileSha256,
   detectBrokenArchiveName,
+  hasMojibake,
+  isMeaninglessFilename,
+  repairTurkishMojibake,
   safeMoveFile,
   sanitizeAsciiSlug,
   sanitizeCategoryFolderName,
   sanitizeCleanTurkishTitle,
 } from './services/mediaIntakeClassifier.ts';
+
+export { hasMojibake, repairTurkishMojibake };
 
 function probeImageDimensionsSync(filePath: string): { width: number; height: number } | null {
   try {
@@ -175,6 +181,8 @@ export interface ArchiveListStats {
   lowRes: number;
   non169: number;
   duplicates: number;
+  extraDuplicates: number;
+  duplicateGroups: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -243,10 +251,44 @@ export interface ArchiveExportApprovedResult {
   summaryTr: string;
 }
 
+export interface ArchiveDeduplicateResult {
+  ok: boolean;
+  duplicateGroups: number;
+  keptCount: number;
+  deletedCount: number;
+  freedBytes: number;
+  keptRelPaths: string[];
+  deletedRelPaths: string[];
+  deletedIds: string[];
+  rejected: Array<{ target: string; reason: string }>;
+  summaryTr: string;
+}
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
-const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.m4v']);
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.m4v', '.mkv']);
 const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', '_trash', '__pycache__', '.cache']);
 const UNTAGGED_CATEGORIES = new Set(['', 'genel', 'uncategorized', '_bekleyen', 'bekleyen', 'other', 'diger']);
+const OFFICIAL_CLOSED_CATEGORY_IDS = new Set(APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id.toLowerCase()));
+const PENDING_INTAKE_OR_UNTAGGED_FOLDERS = new Set([
+  '',
+  'yeni_kategoriler',
+  '_yz_arsiv',
+  'genel',
+  'uncategorized',
+  '_bekleyen',
+  'bekleyen',
+  'other',
+  'diger',
+]);
+const QUARANTINE_FOLDERS = new Set(['_manuel_inceleme', '_elenenler', '_quarantine_duplicates', '_trash']);
+
+function getRecordPath(rec: unknown): string {
+  if (!rec || typeof rec !== 'object') return '';
+  const obj = rec as Record<string, unknown>;
+  if (typeof obj.filePath === 'string' && obj.filePath.trim()) return obj.filePath.trim();
+  if (typeof obj.path === 'string' && obj.path.trim()) return obj.path.trim();
+  return '';
+}
 
 function toPosix(p: string): string {
   return p.replace(/\\/g, '/');
@@ -492,8 +534,9 @@ export async function listArchiveItems(options: {
 
   const byRelPath = new Map<string, ArchiveLibraryRecord>();
   for (const rec of indexedRecords) {
-    if (!rec || typeof rec.filePath !== 'string') continue;
-    const check = resolveStrictlyInsideMediaLibrary(rootReal, rec.filePath);
+    const recPath = getRecordPath(rec);
+    if (!rec || !recPath) continue;
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, recPath);
     if (check.safe) {
       byRelPath.set(check.relPath.toLowerCase(), rec);
     }
@@ -520,6 +563,15 @@ export async function listArchiveItems(options: {
     }
   }
 
+  let duplicateGroups = 0;
+  let extraDuplicates = 0;
+  for (const count of hashCounts.values()) {
+    if (count > 1) {
+      duplicateGroups += 1;
+      extraDuplicates += count - 1;
+    }
+  }
+
   const managedItems: ArchiveManagedItem[] = [];
   const categoriesSet = new Set<string>();
   const erasSet = new Set<string>();
@@ -541,23 +593,26 @@ export async function listArchiveItems(options: {
 
     const topFolder = df.relPath.includes('/') ? df.relPath.split('/')[0] : 'genel';
     const category = String(rec?.category || topFolder || 'genel').trim();
-    const era = String(rec?.era || '').trim();
-    const titleTr = String(rec?.titleTr || rec?.cleanName || path.basename(df.relPath)).trim();
+    const era = repairTurkishMojibake(String(rec?.era || '').trim());
+    const rawTitleTr = String(rec?.titleTr || rec?.cleanName || path.basename(df.relPath)).trim();
+    const filename = path.basename(df.relPath);
+
+    // Check broken/mojibake status on RAW disk filename and RAW indexed title before display repair
+    const badNameCheck = detectBrokenArchiveName({
+      filename,
+      titleTr: rawTitleTr,
+      relPath: df.relPath,
+    });
+
+    const titleTr = hasMojibake(rawTitleTr) ? repairTurkishMojibake(rawTitleTr) : rawTitleTr;
     const tagsTr = Array.isArray(rec?.tagsTr)
-      ? rec.tagsTr.map((t) => String(t).trim()).filter(Boolean)
+      ? rec.tagsTr.map((t) => repairTurkishMojibake(String(t).trim())).filter(Boolean)
       : [];
     const tagsEn = Array.isArray(rec?.tagsEn)
       ? rec.tagsEn.map((t) => String(t).trim()).filter(Boolean)
       : [];
-    const qualityNote = String(rec?.qualityNote || '').trim();
+    const qualityNote = repairTurkishMojibake(String(rec?.qualityNote || '').trim());
     const id = String(rec?.id || buildDeterministicFsId(df.relPath));
-
-    const filename = path.basename(df.relPath);
-    const badNameCheck = detectBrokenArchiveName({
-      filename,
-      titleTr,
-      relPath: df.relPath,
-    });
 
     const qualityFlags = computeQualityFlags({
       width,
@@ -614,6 +669,8 @@ export async function listArchiveItems(options: {
     lowRes: managedItems.filter((i) => i.qualityFlags.includes('low_res')).length,
     non169: managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length,
     duplicates: managedItems.filter((i) => i.isDuplicate).length,
+    extraDuplicates,
+    duplicateGroups,
     untagged: managedItems.filter((i) => i.qualityFlags.includes('untagged')).length,
     badNames: managedItems.filter((i) => i.hasBadName).length,
     totalSizeBytes: managedItems.reduce((sum, i) => sum + i.sizeBytes, 0),
@@ -692,8 +749,9 @@ export async function resolveArchiveItemFileById(options: {
   const { items } = readLocalLibraryDoc(options.localLibraryJsonPath);
 
   const rec = items.find((it) => it && it.id === cleanId);
-  if (rec && typeof rec.filePath === 'string') {
-    const check = resolveStrictlyInsideMediaLibrary(rootReal, rec.filePath);
+  const recPath = getRecordPath(rec);
+  if (rec && recPath) {
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, recPath);
     if (check.safe && fs.existsSync(check.absPath)) {
       return {
         absPath: check.absPath,
@@ -841,8 +899,9 @@ export async function renameArchiveItem(options: {
   let sourceRelPath = '';
   let mediaKind: 'image' | 'video' = 'image';
 
-  if (idx >= 0 && typeof items[idx].filePath === 'string') {
-    const srcCheck = resolveStrictlyInsideMediaLibrary(rootReal, items[idx].filePath);
+  const recPathAtIdx = idx >= 0 ? getRecordPath(items[idx]) : '';
+  if (idx >= 0 && recPathAtIdx) {
+    const srcCheck = resolveStrictlyInsideMediaLibrary(rootReal, recPathAtIdx);
     if (!srcCheck.safe) {
       throw new Error(`Güvenlik engeli (kaynak media-library dışında): ${srcCheck.reason}`);
     }
@@ -938,6 +997,9 @@ export async function renameArchiveItem(options: {
 
   const target = { ...items[idx] };
   target.filePath = finalAbsPath;
+  if ('path' in target) {
+    target.path = finalAbsPath;
+  }
   target.filename = finalFilename;
   target.titleTr = cleanTitleTr;
   target.cleanName = path.basename(finalFilename, ext);
@@ -1053,8 +1115,9 @@ export async function deleteArchiveItems(options: {
       continue;
     }
     const rec = byId.get(id);
-    if (rec && typeof rec.filePath === 'string') {
-      await tryDeleteSingle(id, rec.filePath, id);
+    const recPath = getRecordPath(rec);
+    if (rec && recPath) {
+      await tryDeleteSingle(id, recPath, id);
       continue;
     }
     const unindexed = fsIdToFile.get(id);
@@ -1073,8 +1136,9 @@ export async function deleteArchiveItems(options: {
     const remaining = items.filter((it) => {
       if (!it) return false;
       if (it.id && removedIdSet.has(it.id)) return false;
-      if (typeof it.filePath === 'string') {
-        const check = resolveStrictlyInsideMediaLibrary(rootReal, it.filePath);
+      const itPath = getRecordPath(it);
+      if (itPath) {
+        const check = resolveStrictlyInsideMediaLibrary(rootReal, itPath);
         if (check.safe && removedRelSet.has(check.relPath.toLowerCase())) return false;
       }
       return true;
@@ -1088,6 +1152,264 @@ export async function deleteArchiveItems(options: {
     deletedIds,
     deletedRelPaths,
     rejected,
+  };
+}
+
+function scoreDuplicateKeepCandidate(params: {
+  relPath: string;
+  rec?: ArchiveLibraryRecord;
+}): number {
+  const relPosix = toPosix(params.relPath);
+  const parts = relPosix.split('/');
+  const topFolder = parts.length > 1 ? parts[0] : '';
+  const topLower = topFolder.toLowerCase();
+  const inQuarantineOrManual =
+    QUARANTINE_FOLDERS.has(topLower) ||
+    relPosix.toLowerCase().includes('/_manuel_inceleme/') ||
+    relPosix.toLowerCase().includes('/_elenenler/') ||
+    relPosix.toLowerCase().includes('/_quarantine_duplicates/');
+
+  let score = 0;
+
+  // Priority 1: File inside an official closed category folder (or categorized subfolder) beats pending/rootless
+  if (OFFICIAL_CLOSED_CATEGORY_IDS.has(topLower)) {
+    score += 20000;
+  } else if (
+    topLower &&
+    !PENDING_INTAKE_OR_UNTAGGED_FOLDERS.has(topLower) &&
+    !inQuarantineOrManual
+  ) {
+    score += 10000;
+  } else if (inQuarantineOrManual) {
+    score -= 10000;
+  }
+
+  // Priority 2: Cleaner titleTr & richer Turkish metadata beats raw/broken/empty metadata
+  const rec = params.rec;
+  const filename = path.basename(relPosix);
+  const rawTitleTr = String(rec?.titleTr || rec?.cleanName || '').trim();
+  const repairedTitleTr = repairTurkishMojibake(rawTitleTr);
+  const badCheck = detectBrokenArchiveName({
+    filename,
+    titleTr: rawTitleTr || filename,
+    relPath: relPosix,
+  });
+
+  if (!badCheck.isBroken) {
+    score += 2000;
+  }
+  if (!isMeaninglessFilename(filename)) {
+    score += 400;
+  }
+  if (repairedTitleTr && repairedTitleTr !== filename && repairedTitleTr.length >= 4 && !hasMojibake(rawTitleTr)) {
+    score += 600;
+  } else if (repairedTitleTr && repairedTitleTr !== filename && repairedTitleTr.length >= 4) {
+    score += 350;
+  }
+  if (/[çğıöşüÇĞİÖŞÜ]/.test(repairedTitleTr)) {
+    score += 250;
+  }
+  if (Array.isArray(rec?.tagsTr) && rec.tagsTr.length > 0) {
+    score += 200 + Math.min(rec.tagsTr.length, 6) * 20;
+  }
+  if (typeof rec?.era === 'string' && rec.era.trim()) {
+    score += 150;
+  }
+  if (
+    (typeof rec?.descriptionTr === 'string' && rec.descriptionTr.trim()) ||
+    (typeof rec?.qualityNote === 'string' && rec.qualityNote.trim())
+  ) {
+    score += 100;
+  }
+  if (rec) {
+    score += 80;
+  }
+
+  // Prefer files without obvious duplicate copy suffixes like `_copy`, `_kopya`, `(1)`
+  if (/(?:_copy|_kopya|\(\d+\)|_dup)(?=\.[^.]+$)/i.test(filename)) {
+    score -= 120;
+  }
+
+  // Prefer shallower clean category paths over nested leftovers
+  if (parts.length === 2) {
+    score += 40;
+  }
+
+  return score;
+}
+
+/**
+ * v5.2.7 — Smart 0-Quota SHA-256 Archive Deduplication (`media-library/` ONLY).
+ * Keeps EXACTLY ONE master copy per identical SHA-256 group:
+ *  1) Official / categorized folder (`Antik_Mimari`, `Dinler_Tarihi`, `mimari_tapinak`, etc.) over `yeni_kategoriler/` or rootless.
+ *  2) Cleaner / richer Turkish `titleTr` and metadata over raw/broken metadata.
+ * Unlinks redundant copies STRICTLY inside `media-library/` and syncs `local_library.json` atomically.
+ */
+export async function deduplicateArchiveItems(options: {
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+  dryRun?: boolean;
+}): Promise<ArchiveDeduplicateResult> {
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { rawDoc, items } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  const byRelPath = new Map<string, ArchiveLibraryRecord>();
+  for (const rec of items) {
+    const recPath = getRecordPath(rec);
+    if (!rec || !recPath) continue;
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, recPath);
+    if (check.safe) {
+      byRelPath.set(check.relPath.toLowerCase(), rec);
+    }
+  }
+
+  const diskFiles = scanMediaFilesRecursive(rootReal);
+  const groupsBySha = new Map<
+    string,
+    Array<{
+      absPath: string;
+      relPath: string;
+      sizeBytes: number;
+      rec?: ArchiveLibraryRecord;
+      score: number;
+    }>
+  >();
+
+  for (const df of diskFiles) {
+    if (df.sizeBytes <= 0) continue;
+    let sha = '';
+    try {
+      sha = (await computeFileSha256(df.absPath)).toLowerCase();
+    } catch {
+      sha = '';
+    }
+    if (!sha) continue;
+    const rec = byRelPath.get(df.relPath.toLowerCase());
+    const score = scoreDuplicateKeepCandidate({ relPath: df.relPath, rec });
+    const list = groupsBySha.get(sha) || [];
+    list.push({
+      absPath: df.absPath,
+      relPath: df.relPath,
+      sizeBytes: df.sizeBytes,
+      rec,
+      score,
+    });
+    groupsBySha.set(sha, list);
+  }
+
+  const keptRelPaths: string[] = [];
+  const deletedRelPaths: string[] = [];
+  const deletedIds: string[] = [];
+  const removedRelSet = new Set<string>();
+  const removedIdSet = new Set<string>();
+  const rejected: Array<{ target: string; reason: string }> = [];
+  let duplicateGroups = 0;
+  let freedBytes = 0;
+
+  for (const group of groupsBySha.values()) {
+    if (group.length <= 1) continue;
+    duplicateGroups += 1;
+
+    group.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.relPath.localeCompare(b.relPath);
+    });
+
+    const master = group[0];
+    keptRelPaths.push(master.relPath);
+
+    const extras = group.slice(1);
+    for (const extra of extras) {
+      const check = resolveStrictlyInsideMediaLibrary(rootReal, extra.absPath);
+      if (!check.safe) {
+        rejected.push({ target: extra.relPath, reason: check.reason });
+        continue;
+      }
+      if (check.relPath.toLowerCase() === master.relPath.toLowerCase()) {
+        continue;
+      }
+      try {
+        const lst = fs.lstatSync(check.absPath);
+        if (!lst.isFile() || lst.isSymbolicLink()) {
+          rejected.push({
+            target: extra.relPath,
+            reason: 'Yalnızca normal arşiv dosyaları silinebilir.',
+          });
+          continue;
+        }
+        if (!options.dryRun) {
+          await fsp.unlink(check.absPath);
+          // Clean up empty subfolders inside yeni_kategoriler/ only
+          const parentLower = path.dirname(check.absPath).toLowerCase();
+          const intakeRootLower = path.join(rootReal, 'yeni_kategoriler').toLowerCase();
+          if (parentLower.startsWith(intakeRootLower + path.sep)) {
+            const rem = await fsp.readdir(path.dirname(check.absPath)).catch(() => ['keep']);
+            if (rem.length === 0) {
+              await fsp.rmdir(path.dirname(check.absPath)).catch(() => undefined);
+            }
+          }
+        }
+        deletedRelPaths.push(check.relPath);
+        removedRelSet.add(check.relPath.toLowerCase());
+        const recId = extra.rec?.id || buildDeterministicFsId(check.relPath);
+        deletedIds.push(recId);
+        if (extra.rec?.id) removedIdSet.add(extra.rec.id);
+        freedBytes += extra.sizeBytes;
+      } catch (err) {
+        rejected.push({
+          target: extra.relPath,
+          reason: err instanceof Error ? err.message : 'Duble dosya silinemedi.',
+        });
+      }
+    }
+  }
+
+  if (!options.dryRun && (removedRelSet.size > 0 || removedIdSet.size > 0)) {
+    const remaining = items
+      .filter((it) => {
+        if (!it) return false;
+        if (it.id && removedIdSet.has(it.id)) return false;
+        const itPath = getRecordPath(it);
+        if (itPath) {
+          const check = resolveStrictlyInsideMediaLibrary(rootReal, itPath);
+          if (check.safe && removedRelSet.has(check.relPath.toLowerCase())) return false;
+        }
+        return true;
+      })
+      .map((it) => {
+        const next = { ...it };
+        if (typeof next.titleTr === 'string' && hasMojibake(next.titleTr)) {
+          next.titleTr = repairTurkishMojibake(next.titleTr);
+        }
+        if (Array.isArray(next.tagsTr)) {
+          next.tagsTr = next.tagsTr.map((t) => repairTurkishMojibake(String(t)));
+        }
+        return next;
+      });
+    await writeLocalLibraryDoc(options.localLibraryJsonPath, rawDoc, remaining);
+  }
+
+  const deletedCount = deletedRelPaths.length;
+  const keptCount = keptRelPaths.length;
+  const freedMb = (freedBytes / (1024 * 1024)).toFixed(1);
+  const summaryTr =
+    duplicateGroups === 0
+      ? 'Arşivde silinecek birebir SHA-256 duble kopya bulunamadı.'
+      : options.dryRun
+        ? `${duplicateGroups} duble grupta ${keptCount} ana kopya korunacak, ${deletedCount} fazla kopya (${freedMb} MB) temizlenmeye hazır.`
+        : `${duplicateGroups} duble gruptan ${deletedCount} fazla kopya güvenle silindi (${keptCount} ana kopya korundu · ${freedMb} MB açıldı).`;
+
+  return {
+    ok: rejected.length === 0,
+    duplicateGroups,
+    keptCount,
+    deletedCount,
+    freedBytes,
+    keptRelPaths,
+    deletedRelPaths,
+    deletedIds,
+    rejected,
+    summaryTr,
   };
 }
 

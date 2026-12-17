@@ -1,6 +1,7 @@
 import {
   AmbienceStatusResponse,
   ArchiveCleanNamesResponse,
+  ArchiveDeduplicateResult,
   ArchiveDeleteResult,
   ArchiveExportApprovedResult,
   ArchiveListResponse,
@@ -2891,7 +2892,8 @@ export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeRespo
 }
 
 export async function autoClassifyMediaIntake(
-  settings?: EditorSettings
+  settings?: EditorSettings,
+  signal?: AbortSignal
 ): Promise<AutoClassifyMediaIntakeResponse> {
   const headers: Record<string, string> = settings
     ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
@@ -2907,7 +2909,8 @@ export async function autoClassifyMediaIntake(
       headers,
       body: JSON.stringify({ allowFlashFallback: false }),
     },
-    'Otonom medya tasnifi'
+    'Otonom medya tasnifi',
+    signal
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -5507,17 +5510,52 @@ export async function cleanArchiveNamesApi(
     onlySuggest?: boolean;
     renameDiskFile?: boolean;
     useLlm?: boolean;
+    allowFlashFallback?: false;
   },
-  signal?: AbortSignal
+  settingsOrSignal?: EditorSettings | AbortSignal,
+  maybeSignal?: AbortSignal
 ): Promise<ArchiveCleanNamesResponse> {
+  const isSignalArg =
+    settingsOrSignal &&
+    typeof settingsOrSignal === 'object' &&
+    'aborted' in settingsOrSignal;
+  const settings = isSignalArg ? undefined : (settingsOrSignal as EditorSettings | undefined);
+  const signal = isSignalArg ? (settingsOrSignal as AbortSignal) : maybeSignal;
+
+  const headers: Record<string, string> = settings
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
+    : { 'Content-Type': 'application/json' };
+  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  delete headers['x-allow-flash-fallback'];
+
   const result = await runSingleFetch<ArchiveCleanNamesResponse>(
     '/api/archive/items/clean-names',
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      headers,
+      body: JSON.stringify({ ...payload, allowFlashFallback: false }),
     },
     'Arşiv Temiz Türkçe İsimlendirme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function deduplicateArchiveItemsApi(
+  options?: { dryRun?: boolean },
+  signal?: AbortSignal
+): Promise<ArchiveDeduplicateResult> {
+  const result = await runSingleFetch<ArchiveDeduplicateResult>(
+    '/api/archive/items/deduplicate',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: options?.dryRun === true }),
+    },
+    'Arşiv Akıllı Duble Temizliği',
     signal
   );
   if (!result.ok) {

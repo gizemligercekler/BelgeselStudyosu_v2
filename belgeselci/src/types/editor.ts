@@ -1583,6 +1583,8 @@ export interface ArchiveListStats {
   lowRes: number;
   non169: number;
   duplicates: number;
+  extraDuplicates?: number;
+  duplicateGroups?: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -1646,6 +1648,19 @@ export interface ArchiveDeleteResult {
   deletedIds: string[];
   deletedRelPaths: string[];
   rejected: Array<{ target: string; reason: string }>;
+}
+
+export interface ArchiveDeduplicateResult {
+  ok: boolean;
+  duplicateGroups: number;
+  keptCount: number;
+  deletedCount: number;
+  freedBytes: number;
+  keptRelPaths: string[];
+  deletedRelPaths: string[];
+  deletedIds: string[];
+  rejected: Array<{ target: string; reason: string }>;
+  summaryTr: string;
 }
 
 export interface ArchiveExportApprovedResult {

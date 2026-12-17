@@ -5226,12 +5226,16 @@ export default function App() {
         onClose={() => setManualModalOpen(false)}
       />
 
-      {/* v4.9.7: Single-Screen Media Archive Management Center (accessible from TopBar) */}
+      {/* v4.9.7 / v5.2.7: Single-Screen Media Archive Management Center (accessible from TopBar) */}
       {archiveManagerOpen && (
         <StockMediaPickerDrawer
           standaloneModal
           initialTab="manage"
           projectSlug={projectSlug}
+          editorSettings={settings}
+          onArchiveUpdated={() => {
+            void refreshPendingMediaIntake({ force: true });
+          }}
           onClose={() => setArchiveManagerOpen(false)}
         />
       )}
