@@ -398,75 +398,13 @@
    * Matches Turkish title/narration/subject keywords to authentic living actors.
    */
   function pickSmartDefaultActors(data) {
-    const text = collectSceneContextText(data);
-
-    const CLOSEUP_OR_INTERIOR_RE =
-      /(?:(?:^|[^a-zçğıöşü])(?:y[üu]z[üu]?|kafatas[ıi]|ta[sş](?:lar|ta|ı)?|kabartma|duvar|ev(?:i|de|in|ler)?|oda(?:s[ıi]|da|lar)?|i[cç](?:\s?mek[aâ]n|inde|eri)?|mezar|sarn[ıi][cç]|tekne|bulgu|alet|heyk(?:el)?|s[üu]tun|portre|yak[ıi]n\s?plan|detay|kemik|seramik|yaz[ıi]t|tablet|relief|skull|face|wall|house|room|interior|tomb|cistern|boat|artifact|tool|close[\s-]?up)(?=$|[^a-zçğıöşü]))/i;
-    const WIDE_CARAVAN_LANDSCAPE_RE =
-      /(?:(?:^|[^a-zçğıöşü])(?:kervan|g[öo][cç](?:ü|ler|ebe)?|ç[öo]l(?:de|ü|ler)?|bozk[ıi]r|geni[sş]\s+(?:manzara|ova|vadi)|aç[ıi]k\s+(?:manzara|alan|arazi)|manzara|yolculuk|yol(?:da|lar|cu)?|caravan|migration|desert|steppe|wide\s+landscape|open\s+road)(?=$|[^a-zçğıöşü]))/i;
-    const isCloseupOrInterior = CLOSEUP_OR_INTERIOR_RE.test(text);
-    const forbidBirds = isCloseupOrInterior || FORBID_SKY_BIRDS_RE.test(text);
-
-    if (/(?:ceylan|geyik|avc[ıi]|yaban|hayvan|gazelle|deer)/i.test(text) && !isCloseupOrInterior) {
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.72 },
-        { type: "deer", count: 5, y: 0.81, scale: 0.94, speed: 0.98, direction: 1, opacity: 0.76, color: "#22170E", rimColor: "rgba(236, 188, 108, 0.42)" }
-      ];
+    // v5.2.3 Plan-First Effect Shield: NEVER auto-inject god_rays/mist/fire/vultures/animals/clouds
+    // from scene narration keywords. Only explicit `data.actors` (planned or manually added) or
+    // explicit opt-in `data.allowAutoDefaultActors === true` may run.
+    if (!data || data.allowAutoDefaultActors !== true) {
+      return [];
     }
-    if (/(?:bu[gğ]day|tah[ıi]l|tar[ıi]m|hasat|tohum|[cç]ift[cç]i|ekmek|wheat|grain|harvest)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.74 },
-        { type: "wheat", stalkCount: 34, grainCount: 46, scale: 1.0, speed: 0.95, wind: 1.0 }
-      ];
-    }
-    if (
-      /(?:akbaba|kartal|[sş]ahin|kanat|g[öo]ky[üu]z[üu]|vulture|eagle|raptor)/i.test(text) &&
-      !forbidBirds &&
-      WIDE_OPEN_SKY_RE.test(text)
-    ) {
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.72 },
-        { type: "vultures", count: 3, y: 0.19, scale: 0.65, speed: 0.78, opacity: 0.62 }
-      ];
-    }
-    if (/(?:ate[sş]|[sş][öo]len|me[sş]ale|ocak|k[öo]z|rit[üu]el|yang[ıi]n|fire|torch|campfire)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "mist", intensity: 0.54, y: 0.80 },
-        { type: "fire", style: isCloseupOrInterior ? "embers_only" : "torch", x: 0.84, y: 0.84, scale: 1.0, wind: -0.3, emberCount: 46 }
-      ];
-    }
-    // Strictly forbid tiny walking human silhouettes (`caravan`) on close-up/interior/artifact scenes!
-    if (WIDE_CARAVAN_LANDSCAPE_RE.test(text) && !isCloseupOrInterior) {
-      return [
-        { type: "atmosphere", mode: "god_rays", intensity: 0.76 },
-        { type: "caravan", count: 6, y: 0.84, scale: 0.90, speed: 0.92, direction: 1 }
-      ];
-    }
-    if (shipAllowedForText(text) && !isCloseupOrInterior) {
-      const seaActors = [
-        { type: "atmosphere", mode: "clouds", intensity: 0.72, speed: 0.85 },
-        { type: "sailing_ship", style: /(?:antik|roma|fenike|yunan|m\.ö|ancient)/i.test(text) ? "ancient_galley" : "tall_ship", y: 0.76, scale: 0.92, speed: 0.85, direction: 1 }
-      ];
-      if (!forbidBirds) {
-        seaActors.push({ type: "bird_flock", count: 4, y: 0.19, scale: 0.62, speed: 0.9, opacity: 0.60, soaring: true });
-      }
-      return seaActors;
-    }
-    if (/(?:u[cç]ak|havac[ıi]|u[cç]u[sş]|rota|hava\s+kuvvet|pilot|aircraft|flight|aviation|jet)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "clouds", intensity: 0.8, speed: 1.0 },
-        { type: "aircraft_route", style: /(?:jet|modern|so[gğ]uk\s+sava[sş]|20\.\s*yy)/i.test(text) ? "jet" : "propeller", y: 0.34, scale: 1.05, speed: 1.0 }
-      ];
-    }
-    if (/(?:gece|y[ıi]ld[ıi]z|kozmos|ay\s|astronomi|star|night|cosmos)/i.test(text)) {
-      return [
-        { type: "atmosphere", mode: "starfall", intensity: 0.9 }
-      ];
-    }
-    // Gentle cinematic documentary default (no unrelated animals/monuments)
-    return [
-      { type: "atmosphere", mode: "god_rays", intensity: 0.74 }
-    ];
+    return [];
   }
 
   function drawProceduralLandscape(tone) {
@@ -664,11 +602,23 @@
       imgEl.removeAttribute("src");
     }
 
-    // Actors list (use supplied array or smart contextual defaults), strictly filtered by v4.0-A sky-bird guard
+    // v5.2.3 Plan-First Effect Shield: only render actors explicitly provided in scene plan or by user
     if (Array.isArray(data.actors) && data.actors.length > 0) {
       activeActors = filterAndRefineActorsForContext(data.actors, activeSceneContext);
     } else {
-      activeActors = filterAndRefineActorsForContext(pickSmartDefaultActors(data), activeSceneContext);
+      activeActors = [];
+    }
+    // Only enable CinemaV6 volumetric atmosphere canvas when explicitly planned/requested
+    const hasExplicitAtmoMood =
+      typeof data.atmosphereMood === "string" &&
+      data.atmosphereMood.trim() !== "" &&
+      data.atmosphereMood.trim().toLowerCase() !== "none";
+    const hasExplicitPlannedVfx =
+      Array.isArray(data.plannedVisualFx) && data.plannedVisualFx.length > 0;
+    const allowV6Atmosphere =
+      data.enableAtmosphere === true || hasExplicitAtmoMood || hasExplicitPlannedVfx;
+    if (!allowV6Atmosphere) {
+      activeAtmosphereMood = "none";
     }
 
     // Minimal top-right era/location pill
@@ -762,10 +712,15 @@
     sweepEl.style.transform = `translate3d(${sweepX.toFixed(2)}px, ${sweepY.toFixed(2)}px, 0) scale(${(1 + 0.07 * ep).toFixed(4)})`;
     sweepEl.style.opacity = sweepOp.toFixed(3);
 
-    // 3. CinemaV6 Deterministic Volumetric Light & Atmosphere Layer (purely seeded)
+    // 3. CinemaV6 Deterministic Volumetric Light & Atmosphere Layer (strictly plan-first / opt-in)
     const atmoCanvas = document.getElementById("v6AtmosphereCanvas");
     if (atmoCanvas && v6 && typeof v6.renderAtmosphere === "function") {
-      v6.renderAtmosphere(atmoCanvas, time, activeAtmosphereMood, { intensity: 0.78 });
+      if (activeAtmosphereMood && activeAtmosphereMood !== "none") {
+        v6.renderAtmosphere(atmoCanvas, time, activeAtmosphereMood, { intensity: 0.78 });
+      } else {
+        const atmoCtx = atmoCanvas.getContext("2d");
+        if (atmoCtx) atmoCtx.clearRect(0, 0, atmoCanvas.width || 1920, atmoCanvas.height || 1080);
+      }
     }
 
     // 4. Full-screen CinemaActors deterministic Canvas 2D choreography

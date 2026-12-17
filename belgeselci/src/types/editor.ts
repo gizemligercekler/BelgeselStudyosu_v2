@@ -628,6 +628,8 @@ export interface SceneUsedCandidateMeta {
   downloadUrl?: string;
 }
 
+export type EffectsConfidence = 'high' | 'medium' | 'low';
+
 export interface GeneratedScenePlanItem extends TimingPlanEntry {
   era: string;
   imagePrompt: string;
@@ -635,6 +637,7 @@ export interface GeneratedScenePlanItem extends TimingPlanEntry {
   cameraMotion?: CameraMotionType;
   stockQueries?: string[];
   motionSpec?: SceneMotionSpec;
+  effectsConfidence?: EffectsConfidence;
   plannedVisualFx?: AtmosphereFxProfile[];
   plannedSfx?: string[];
   startSegIdx?: number;
@@ -782,6 +785,8 @@ export interface TimelineScene {
   atmosphereFxOverride?: AtmosphereFxOverride;
   /** v5.1.4: Aynı sahnede eşzamanlı üst üste bindirilebilen çoklu görsel efekt katmanları (maks. 3) */
   atmosphereFxLayers?: AtmosphereFxProfile[];
+  /** v5.2.3: Sahne efektlerinin %100 kesinlik güven seviyesi ('high' dışındakiler otomatik temizlenir) */
+  effectsConfidence?: EffectsConfidence;
   /** v5.2.0: Sahne planlayıcısı/küratörün açıkça planladığı görsel efektler */
   plannedVisualFx?: AtmosphereFxProfile[];
   /** v5.2.0: Sahne planlayıcısı/küratörün açıkça planladığı gerçek ses efektleri */
@@ -970,10 +975,50 @@ export interface PersistedSession {
   transcriptSegments: TranscriptSegment[];
   scenes: TimelineScene[];
   sfxTrack?: SfxEvent[];
+  /** v5.2.3: Kullanıcının dakika ve ekran koordinatına göre konumlandırdığı YouTube etkileşim kartları */
+  youtubeCtaPlacements?: YoutubeCtaPlacement[];
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
   culturalMotif?: CulturalMotifId;
   settings: EditorSettings;
+}
+
+// ---------------------------------------------------------------------------
+// v5.2.3: Diversified & Positionable YouTube Engagement Animations
+// ---------------------------------------------------------------------------
+export type YoutubeCtaVariantId =
+  | 'subscribe_bell'
+  | 'like_support'
+  | 'comment_question'
+  | 'triple_engage'
+  | 'archive_series'
+  | 'minimal_badge';
+
+export type YoutubeCtaAnchor =
+  | 'top_left'
+  | 'top_center'
+  | 'top_right'
+  | 'middle_left'
+  | 'center'
+  | 'middle_right'
+  | 'bottom_left'
+  | 'bottom_center'
+  | 'bottom_right'
+  | 'custom';
+
+export interface YoutubeCtaPlacement {
+  id: string;
+  variantId: YoutubeCtaVariantId;
+  label?: string;
+  startSec: number;
+  durationSec: number;
+  anchor: YoutubeCtaAnchor;
+  customXPercent?: number;
+  customYPercent?: number;
+  customTitle?: string;
+  customSubtitle?: string;
+  scale?: number;
+  playClickSfx?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,11 +1321,17 @@ export interface QualityAuditReport {
 
 export interface QualityAuditProgress {
   running: boolean;
+  mode?: 'local' | 'ai' | null;
   checked: number;
   total: number;
+  scannedCount?: number;
+  totalScenes?: number;
+  percent?: number;
+  elapsedSec?: number;
   currentScene: number | null;
   currentSceneTitle?: string;
   stage?: string;
+  stageLabelTr?: string;
   startedAt: number | null;
   etaSec: number | null;
   error: string | null;

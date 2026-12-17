@@ -252,6 +252,12 @@ import {
   createSerializedTimelineSaver,
   type SceneSaveFeedbackState,
 } from '../utils/sceneMediaReplace';
+import type { YoutubeCtaPlacement } from '../types/editor';
+import {
+  getActiveYoutubeCtaPlacementsAtTime,
+  resolveYoutubeCtaPreviewPosition,
+} from '../utils/youtubeCtaCatalog';
+import { YoutubeCtaOverlayCard } from './YoutubeCtaManagerModal';
 
 
 // v5.1.0: Unified Live Studio Player — selectable preview layers (Apple-style tactile check chips)
@@ -359,6 +365,11 @@ interface Step2TimelineProps {
   onUndoLastTimelineShift: () => void;
   onReattachImages: (files: File[]) => void;
   onProceedToExport: () => void;
+  youtubeCtaPlacements?: YoutubeCtaPlacement[];
+  onOpenYoutubeCtaModal?: () => void;
+  seekPlayerRequest?: { sec: number; nonce: number } | null;
+  onCurrentPlaybackSecChange?: (sec: number) => void;
+  channelName?: string;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -644,6 +655,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   onUndoLastTimelineShift,
   onReattachImages,
   onProceedToExport,
+  youtubeCtaPlacements = [],
+  onOpenYoutubeCtaModal,
+  seekPlayerRequest = null,
+  onCurrentPlaybackSecChange,
+  channelName,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1411,6 +1427,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (!focusSceneRequest) return;
     jumpToTimelineScene(focusSceneRequest);
   }, [focusSceneRequest, jumpToTimelineScene]);
+
+  useEffect(() => {
+    if (!seekPlayerRequest) return;
+    seekTo(seekPlayerRequest.sec, false);
+    scrollToPreviewPlayer();
+  }, [seekPlayerRequest, seekTo, scrollToPreviewPlayer]);
+
+  useEffect(() => {
+    onCurrentPlaybackSecChange?.(playheadSec);
+  }, [playheadSec, onCurrentPlaybackSecChange]);
+
+  const activeYoutubeCtaPlacements = useMemo(
+    () => getActiveYoutubeCtaPlacementsAtTime(youtubeCtaPlacements, playheadSec),
+    [youtubeCtaPlacements, playheadSec]
+  );
 
   const handleQualityIssueJump = (issue: QualityIssue) => {
     logAction('Timeline', `3 seviyeli uyarıdan sahneye gidildi: ${issue.title}`, {
@@ -2279,7 +2310,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       effectiveMotionThemeId,
       effectiveVisualMoodPreset,
       activeCulturalMotifMeta.id,
-      safeSubtitleSyncOffsetSec
+      safeSubtitleSyncOffsetSec,
+      'auto',
+      youtubeCtaPlacements
     );
   };
 
@@ -4598,7 +4631,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   };
 
   return (
-    <div className="mx-auto max-w-[1280px] space-y-6 px-4 py-6 sm:px-6">
+    <div className="mx-auto w-full max-w-[1680px] space-y-6 px-4 py-6 xl:px-6">
       {/* Always-mounted hidden audio & image inputs */}
       <input
         ref={replaceAudioInputRef}
@@ -5942,7 +5975,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           className={
             isFullscreen
               ? 'mx-auto flex h-full w-full max-w-[1680px] flex-col justify-between gap-3'
-              : 'mx-auto max-w-[920px] p-4 pb-3 sm:p-5 sm:pb-4'
+              : 'mx-auto max-w-[1080px] p-4 pb-3 sm:p-5 sm:pb-4'
           }
         >
           {/* 16:9 Stage Container */}
@@ -6151,6 +6184,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   mode={atmosphereFxMode}
                 />
               )}
+
+              {/* v5.2.3: Live 1:1 Positionable YouTube Engagement Animations Preview */}
+              {activeYoutubeCtaPlacements.map((placement) => {
+                const posStyle = resolveYoutubeCtaPreviewPosition(placement);
+                return (
+                  <div
+                    key={placement.id}
+                    data-testid={`live-youtube-cta-${placement.variantId}`}
+                    style={posStyle}
+                    className="pointer-events-none absolute z-20 transition-all duration-300"
+                  >
+                    <YoutubeCtaOverlayCard placement={placement} channelName={channelName} />
+                  </div>
+                );
+              })}
 
               {/* v5.2.1 / v5.2.2: Top-Left Scene HUD (z-20 inside isolate stage -> strictly below sticky TopBar z-40) */}
               {activeScene && (
@@ -6816,6 +6864,24 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   </button>
                 );
               })}
+
+              {/* v5.2.3: Diversified & Positionable YouTube Engagement Animations Trigger */}
+              {onOpenYoutubeCtaModal && (
+                <button
+                  type="button"
+                  data-testid="step2-youtube-cta-btn"
+                  onClick={onOpenYoutubeCtaModal}
+                  title="YouTube Etkileşim Animasyonlarını (6 şablon, dakika ve 9 bölge / özel koordinat) yönet"
+                  className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.97] ${
+                    youtubeCtaPlacements.length > 0
+                      ? 'border-amber-400/55 bg-amber-500/14 text-[#FDE68A] hover:bg-amber-500/22'
+                      : 'border-white/[0.12] bg-[#0B0F17] text-[#CBD5E1] hover:border-[#D99B26]/45 hover:text-[#FDE68A]'
+                  }`}
+                >
+                  <span aria-hidden="true">📺</span>
+                  <span>YouTube Etkileşimleri ({youtubeCtaPlacements.length})</span>
+                </button>
+              )}
             </div>
 
             {activeScene && (
@@ -7015,9 +7081,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       <Play className="h-3.5 w-3.5 fill-current" />
                     </button>
 
-                    {/* Media Thumbnail (v5.0.5: Enlarged 16:9 guide preview) */}
+                    {/* Media Thumbnail (v5.2.4: Desktop enlarged 16:9 scene preview) */}
                     {thumbImgUrl ? (
-                      <div className="relative h-20 w-36 shrink-0 overflow-hidden rounded-lg border border-white/[0.14] bg-black shadow-sm transition-all duration-200 group-hover:border-[#D99B26]/55 sm:h-[90px] sm:w-40">
+                      <div className="relative h-[108px] w-48 shrink-0 overflow-hidden rounded-lg border border-white/[0.14] bg-black shadow-sm transition-all duration-200 group-hover:border-[#D99B26]/55 lg:h-[126px] lg:w-56">
                         <img
                           src={thumbImgUrl}
                           alt={scene.cleanTitle}
@@ -7025,7 +7091,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         />
                       </div>
                     ) : videoTarget ? (
-                      <div className="relative h-20 w-36 shrink-0 overflow-hidden rounded-lg border border-emerald-500/45 bg-black shadow-sm transition-all duration-200 group-hover:border-emerald-400/75 sm:h-[90px] sm:w-40">
+                      <div className="relative h-[108px] w-48 shrink-0 overflow-hidden rounded-lg border border-emerald-500/45 bg-black shadow-sm transition-all duration-200 group-hover:border-emerald-400/75 lg:h-[126px] lg:w-56">
                         <video
                           src={videoTarget.url}
                           muted={true}
@@ -7039,7 +7105,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         </span>
                       </div>
                     ) : (
-                      <div className="flex h-20 w-36 shrink-0 flex-col items-center justify-center rounded-lg border border-white/[0.12] bg-[#0B0F17] font-mono text-xs text-[#64748B] transition-colors group-hover:border-white/[0.22] sm:h-[90px] sm:w-40">
+                      <div className="flex h-[108px] w-48 shrink-0 flex-col items-center justify-center rounded-lg border border-white/[0.12] bg-[#0B0F17] font-mono text-xs text-[#64748B] transition-colors group-hover:border-white/[0.22] lg:h-[126px] lg:w-56">
                         <span className="font-semibold text-[#94A3B8]">#{scene.orderNumber}</span>
                         <span className="mt-0.5 text-[10px] opacity-75">Bekliyor</span>
                       </div>

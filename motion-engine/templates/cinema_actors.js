@@ -2395,51 +2395,78 @@
       return;
     }
 
-    // Default: 'god_rays' / 'dust_rays' — Sweeping volumetric sunbeams + golden dust motes
+    // v5.2.4: 'god_rays' / 'dust_rays' — 3-Layer Cinema Sun Optics (ZERO hard sharp triangle cones):
+    //  1) Soft upper golden-amber radial sun bloom
+    //  2) Feather-edged volumetric sunbeams (rotated soft radial ellipses, Gaussian-like falloff)
+    //  3) Slow-drifting golden bokeh dust motes concentrated inside the beam corridor
     const rayRgb = parseColorRgb(opts.color, [252, 212, 126]);
+    const bloomRgb = [255, 224, 156];
     ctx.globalCompositeOperation = 'screen';
-    const rayCount = clamp(Math.round(Number(opts.rayCount ?? 5)), 2, 9);
+
+    // Layer 1: Upper sky radial golden-amber sun bloom
+    const sunX = w * (0.20 + 0.02 * Math.sin(time * 0.25 * speed));
+    const sunY = -h * 0.06;
+    const bloomBreath = 0.84 + 0.16 * Math.sin(time * 0.55 * speed);
+    const bloomR = Math.max(w, h) * 0.58;
+    const sunBloom = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, bloomR);
+    sunBloom.addColorStop(0, rgbaStr(bloomRgb, 0.28 * intensity * bloomBreath));
+    sunBloom.addColorStop(0.32, rgbaStr(rayRgb, 0.16 * intensity * bloomBreath));
+    sunBloom.addColorStop(0.70, rgbaStr(rayRgb, 0.05 * intensity * bloomBreath));
+    sunBloom.addColorStop(1, rgbaStr(rayRgb, 0));
+    ctx.fillStyle = sunBloom;
+    ctx.fillRect(0, 0, w, h);
+
+    // Layer 2: Feather-edged volumetric sunbeams radiating softly from upper sun origin
+    const rayCount = clamp(Math.round(Number(opts.rayCount ?? 6)), 3, 9);
     for (let i = 0; i < rayCount; i++) {
-      const sway = Math.sin(time * 0.45 * speed + i * 1.25) * 46;
-      const topX = w * (0.16 + (i / Math.max(1, rayCount - 1)) * 0.68) + sway * 0.45;
-      const botX = topX - w * 0.14 + sway * 1.2;
-      const rayW = (95 + (i % 2) * 58) * (w / 1920);
-      const peakA = (0.068 + 0.025 * Math.sin(time * 0.85 * speed + i * 1.7)) * intensity;
-      const grad = ctx.createLinearGradient(topX, 0, botX, h);
-      grad.addColorStop(0, rgbaStr(rayRgb, peakA * 1.45));
-      grad.addColorStop(0.55, rgbaStr(rayRgb, peakA * 0.9));
-      grad.addColorStop(1, rgbaStr(rayRgb, 0));
-      ctx.fillStyle = grad;
+      const frac = i / Math.max(1, rayCount - 1);
+      const baseAngle = 0.42 + frac * 0.88; // radians from +X downward-right
+      const swayAng = Math.sin(time * 0.38 * speed + i * 1.35) * 0.032;
+      const angle = baseAngle + swayAng;
+      const beamLen = h * (0.98 + (i % 3) * 0.16);
+      const beamSpread = (115 + (i % 3) * 42) * (w / 1920);
+      const pulse = 0.72 + 0.28 * Math.sin(time * 0.75 * speed + i * 1.9);
+      const peakA = (0.095 + (i % 2) * 0.025) * intensity * pulse;
+
+      ctx.save();
+      ctx.translate(sunX + (frac - 0.3) * w * 0.14, sunY);
+      ctx.rotate(angle);
+      ctx.scale(1, beamSpread / Math.max(1, beamLen * 0.55));
+      const rg = ctx.createRadialGradient(beamLen * 0.36, 0, 0, beamLen * 0.42, 0, beamLen * 0.62);
+      rg.addColorStop(0, rgbaStr(bloomRgb, peakA * 1.25));
+      rg.addColorStop(0.45, rgbaStr(rayRgb, peakA * 0.68));
+      rg.addColorStop(0.78, rgbaStr(rayRgb, peakA * 0.18));
+      rg.addColorStop(1, rgbaStr(rayRgb, 0));
+      ctx.fillStyle = rg;
       ctx.beginPath();
-      ctx.moveTo(topX - rayW * 0.36, 0);
-      ctx.lineTo(topX + rayW * 0.36, 0);
-      ctx.lineTo(botX + rayW, h);
-      ctx.lineTo(botX - rayW, h);
-      ctx.closePath();
+      ctx.arc(beamLen * 0.42, 0, beamLen * 0.62, 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
     }
 
-    // Drifting sunlit golden dust motes
+    // Layer 3: Slow-drifting golden bokeh dust motes inside the beam corridor
     const rng = createRng(seed + 109);
-    const moteCount = clamp(Math.round(Number(opts.moteCount ?? 64)), 12, 140);
+    const moteCount = clamp(Math.round(Number(opts.moteCount ?? 72)), 16, 140);
     for (let i = 0; i < moteCount; i++) {
       const x0 = rng() * w;
-      const y0 = rng() * h;
-      const vx = (rng() - 0.5) * 28 * speed;
-      const vy = -(10 + rng() * 30) * speed;
+      const y0 = rng() * h * 0.92;
+      const vx = (rng() - 0.35) * 20 * speed;
+      const vy = -(6 + rng() * 18) * speed;
       const phase = rng() * Math.PI * 2;
-      const amp = 14 + rng() * 28;
-      const r = 1.0 + rng() * 2.8;
-      const x = posMod(x0 + vx * time + Math.sin(time * 0.75 + phase) * amp, w);
+      const amp = 12 + rng() * 24;
+      const isBokeh = i % 4 === 0;
+      const r = isBokeh ? 3.2 + rng() * 4.4 : 1.1 + rng() * 2.4;
+      const x = posMod(x0 + vx * time + Math.sin(time * 0.62 + phase) * amp, w);
       const y = posMod(y0 + vy * time, h);
-      const tw = 0.45 + 0.55 * Math.sin(time * 1.7 + phase);
-      const a = (0.22 + rng() * 0.48) * tw * 0.75 * intensity;
-      const mg = ctx.createRadialGradient(x, y, 0, x, y, r * 3.4);
-      mg.addColorStop(0, rgbaStr(rayRgb, a));
+      const tw = 0.44 + 0.56 * Math.sin(time * 1.45 + phase);
+      const a = (isBokeh ? 0.18 + rng() * 0.24 : 0.28 + rng() * 0.46) * tw * intensity;
+      const mg = ctx.createRadialGradient(x, y, 0, x, y, r * 3.0);
+      mg.addColorStop(0, rgbaStr(bloomRgb, a));
+      mg.addColorStop(0.55, rgbaStr(rayRgb, a * 0.45));
       mg.addColorStop(1, rgbaStr(rayRgb, 0));
       ctx.fillStyle = mg;
       ctx.beginPath();
-      ctx.arc(x, y, r * 3.4, 0, Math.PI * 2);
+      ctx.arc(x, y, r * 3.0, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();

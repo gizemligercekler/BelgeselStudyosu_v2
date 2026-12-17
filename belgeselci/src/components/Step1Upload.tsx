@@ -186,7 +186,7 @@ export const Step1Upload: React.FC<Step1UploadProps> = ({
           : 0;
 
   return (
-    <div className="mx-auto max-w-[960px] space-y-6 px-4 py-8 sm:px-6">
+    <div className="mx-auto w-full max-w-[1680px] space-y-6 px-4 py-8 xl:px-6">
       {/* Calm Header */}
       <div className="flex flex-col justify-between gap-4 border-b border-white/[0.07] pb-6 sm:flex-row sm:items-end">
         <div className="space-y-1.5">

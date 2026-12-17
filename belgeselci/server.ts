@@ -8742,7 +8742,7 @@ export function buildLivingPhotoBudgetFallbackResult(params: {
         ...(hasArchiveImg
           ? { imagePath: archiveImagePath!.trim(), needsAiBackdrop: false }
           : { needsAiBackdrop: true }),
-        actors: [{ type: 'atmosphere', mode: 'god_rays', intensity: 0.75 }],
+        actors: [],
       },
     },
     ...(hasArchiveImg ? { motionBackdropImagePath: archiveImagePath!.trim() } : {}),
@@ -10161,19 +10161,12 @@ function buildSmartFallbackMotionSpec(
   const cleanEra = sanitizeMotionTitle(sceneEra, 48);
   const combined = `${cleanTitle} ${cleanEra} ${sceneTranscript}`;
 
-  // Visual-first fallback policy: default to photo-backed living_photo / parallax_stage
-  // instead of boring text-heavy PowerPoint slides (cinematic_scene / highlighter_doc).
+  // v5.2.3: Visual-first fallback policy — ZERO auto-injected atmosphere/god_rays/actors!
   if (isAbstractOrAtmosphericSceneServer(combined)) {
     return {
       template: 'parallax_stage',
       data: {
-        atmosphere: /ate[sş]|me[sş]ale|k[öo]z|volkan/i.test(combined)
-          ? 'embers'
-          : /gece|y[ıi]ld[ıi]z|kozmos|g[öo]ky[üu]z/i.test(combined)
-            ? 'stars'
-            : /sis|bulut|vadi|nehir|deniz/i.test(combined)
-              ? 'mist'
-              : 'dust_rays',
+        atmosphere: 'none',
         era: cleanEra,
         title: cleanTitle,
         subtitle: '',
@@ -10191,6 +10184,7 @@ function buildSmartFallbackMotionSpec(
       subtitle: '',
       badgePosition: cleanTitle ? 'top_left' : 'hidden',
       lightingTone: /gece|y[ıi]ld[ıi]z|buz|k[ıi][sş]/i.test(combined) ? 'cool' : 'golden',
+      // v5.2.3: ZERO auto-injected god_rays/actors outside explicit plannedVisualFx
       actors: [],
       needsAiBackdrop: true,
     },
@@ -10356,7 +10350,7 @@ export function enforceMotionTemplateQuotas<T extends MotionQuotaSceneLike>(
         template: 'parallax_stage',
         data: {
           ...sharedImg,
-          atmosphere: 'dust_rays',
+          atmosphere: 'none',
           era: cleanEraBadge,
           title: '',
           subtitle: '',
@@ -16886,6 +16880,12 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                     },
                   },
                 },
+                effectsConfidence: {
+                  type: Type.STRING,
+                  enum: ['high', 'medium', 'low'],
+                  description:
+                    'Confidence that plannedVisualFx/plannedSfx are 100% physically present in the scene. Only "high" keeps effects; "medium"/"low" clears them to [].',
+                },
                 plannedVisualFx: {
                   type: Type.ARRAY,
                   items: {
@@ -16893,13 +16893,13 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                     enum: ['lightning', 'rain', 'smoke', 'embers', 'mist_wind', 'god_rays'],
                   },
                   description:
-                    'Optional physical visual FX visible in this scene ([] for calm scenes). Max 3.',
+                    'Optional physical visual FX ONLY if 100% certain ([] for calm, metaphorical, or neutral museum/ruin/portrait/interior scenes). Max 3.',
                 },
                 plannedSfx: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
                   description:
-                    'Optional physical sound effects from the library (e.g. ambience/rain.mp3, thunder_lightning/thunder_crack_rumble.mp3, ambience/fire.mp3, ambience/sea.mp3, ambience/river.mp3, ambience/wind.mp3, vulture_hawk/vulture.mp3). [] for calm scenes; NEVER add temple.mp3 or phantom sounds.',
+                    'Optional physical sound effects ONLY if 100% certain (ambience/rain.mp3, thunder_lightning/thunder_crack_rumble.mp3, ambience/fire.mp3, ambience/sea.mp3, ambience/river.mp3, ambience/wind.mp3, vulture_hawk/vulture.mp3, or celestial_voice/celestial_sky_echo.mp3 strictly for divine sky voice/revelation). [] for calm/metaphorical/neutral scenes; NEVER add temple.mp3.',
                 },
               },
               required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'mediaType', 'imagePrompt'],
@@ -16932,6 +16932,12 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                   description:
                     'Single-paragraph 55-85 word English positive-only historical documentary photograph prompt that MUST explicitly include the historical century or year inside the prompt text itself (e.g. "7th-century CE", "in 610 CE", "6th-century BCE", "in 1959") so clothing and architecture match the exact era, ending with "full-frame edge-to-edge photograph", zero cinema/film/resolution terms, zero negative "no ..." phrases.',
                 },
+                effectsConfidence: {
+                  type: Type.STRING,
+                  enum: ['high', 'medium', 'low'],
+                  description:
+                    'Confidence that plannedVisualFx/plannedSfx are 100% physically present in the scene. Only "high" keeps effects; "medium"/"low" clears them to [].',
+                },
                 plannedVisualFx: {
                   type: Type.ARRAY,
                   items: {
@@ -16939,13 +16945,13 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                     enum: ['lightning', 'rain', 'smoke', 'embers', 'mist_wind', 'god_rays'],
                   },
                   description:
-                    'Optional physical visual FX visible in this scene ([] for calm scenes). Max 3.',
+                    'Optional physical visual FX ONLY if 100% certain ([] for calm, metaphorical, or neutral scenes). Max 3.',
                 },
                 plannedSfx: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
                   description:
-                    'Optional physical sound effects strictly justified by the scene visual/action. [] for calm scenes; NEVER add temple.mp3 or abstract mood sounds.',
+                    'Optional physical sound effects ONLY if 100% certain (celestial_voice/celestial_sky_echo.mp3 strictly for divine voice from the sky). [] for calm/metaphorical/neutral scenes; NEVER add temple.mp3.',
                 },
               },
               required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'imagePrompt'],
@@ -17055,11 +17061,11 @@ Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
 - ÖRNEK DOĞRU PROMPT:
   "Wide-angle historical documentary photograph from behind of a forty-year-old Arab man in a rough woven wool cloak and headwrap descending steep jagged rocky slopes outside Mecca on a summer night in 610 CE, silhouette against barren desert ridges and distant mudbrick dwellings below, illuminated solely by pale silver moonlight, muted earthy nocturnal palette, authentic 7th-century CE Hijazi textiles and weathered stone textures, full-frame edge-to-edge photograph"
 
-6. BİRLEŞİK GÖRSEL + VFX + SFX PLANLAMA (v5.2.0 SIFIR-SÜRPRİZ KURALI):
-- Görselle birlikte sahnenin "plannedVisualFx" ve "plannedSfx" dizilerini şimdiden karar altına al (sakin sahnelerde her ikisi de boş dizi \`[]\` olur).
+6. BİRLEŞİK GÖRSEL + VFX + SFX PLANLAMA & "%100 EMİNSEN ATA" KESİNLİK KALKANI (v5.2.3):
+- YALNIZCA sahnede efektin fiziksel olarak gerçekten var olduğundan %100 eminsen "effectsConfidence": "high" ile "plannedVisualFx" ve "plannedSfx" ata; şüpheli, mecazi ("fırtınalı dönem", "ateşli sözler", "karanlık çağ", "bulutlu tarih") veya nötr harabe/müze/portre/iç mekân sahnelerinde her ikisini de KESİNLİKLE boş dizi \`[]\` bırak! ("medium"/"low" güven değerleri otomatik olarak temizlenir.)
 - "plannedVisualFx": Yalnızca sahnede gerçekten görünen fiziksel atmosfer katmanlarını yaz ("lightning", "rain", "smoke", "embers", "mist_wind", "god_rays"; maks 3).
-- "plannedSfx": Yalnızca sahnede gerçekten görünen/işitilen somut fiziksel sesleri yaz (ör. "ambience/rain.mp3", "thunder_lightning/thunder_crack_rumble.mp3", "ambience/fire.mp3", "ambience/sea.mp3", "ambience/river.mp3", "ambience/wind.mp3", "vulture_hawk/vulture.mp3").
-- YASAK: Tema/ambiyans adına ("tapınak", "inanç", "sand", "desert", "altar") ASLA "temple.mp3", hayalet rüzgâr, ateş veya su efekti ekleme!
+- "plannedSfx": Yalnızca sahnede gerçekten görünen/işitilen somut fiziksel sesleri yaz (ör. "ambience/rain.mp3", "thunder_lightning/thunder_crack_rumble.mp3", "ambience/fire.mp3", "ambience/sea.mp3", "ambience/river.mp3", "ambience/wind.mp3", "vulture_hawk/vulture.mp3", ya da YALNIZCA ilahi vahiy / gökten gelen uhrevi ses anı için "celestial_voice/celestial_sky_echo.mp3").
+- YASAK: Sıradan gökyüzü/bulut sahnelerine ASLA "celestial_voice/celestial_sky_echo.mp3" atama! Tema/ambiyans adına ("tapınak", "inanç", "sand", "desert", "altar") ASLA "temple.mp3", hayalet rüzgâr, ateş veya su efekti ekleme!
 
 ZAMANLAMA VE SEGMENT-İNDEKS ÇAPALAMA KURALLARI (SIFIR-KAYMA KİLİDİ — KESİN):
 - Saniye tahmin etme! Her sahneyi mutlaka transkriptteki [SEG #N] numaralarıyla (startSegIdx, endSegIdx) çapala.
@@ -17105,6 +17111,7 @@ ${isHybridMode
         cameraMotion?: string;
         stockQueries?: string[];
         motionSpec?: RawMotionSpec;
+        effectsConfidence?: 'high' | 'medium' | 'low';
         plannedVisualFx?: string[];
         plannedSfx?: string[];
       };
@@ -17131,6 +17138,7 @@ ${isHybridMode
         cameraMotion?: CameraMotionServer;
         stockQueries?: string[];
         motionSpec?: NormalizedMotionSpec;
+        effectsConfidence?: 'high' | 'medium' | 'low';
         plannedVisualFx: string[];
         plannedSfx: string[];
         isFallbackSplit?: boolean;
@@ -17836,13 +17844,28 @@ ${isHybridMode
             .join(' ');
           const cleanEra = String(item.era || '').trim();
 
-          const itemPlannedVisualFx = normalizePlannedVisualFxList(item.plannedVisualFx);
-          const itemPlannedSfx = Array.isArray(item.plannedSfx)
-            ? item.plannedSfx
-                .map((s) => (typeof s === 'string' ? s.trim().replace(/\\/g, '/').replace(/^\/+/, '') : ''))
-                .filter(Boolean)
-                .slice(0, 4)
+          const rawEffConf =
+            typeof item.effectsConfidence === 'string'
+              ? item.effectsConfidence.trim().toLowerCase()
+              : '';
+          const itemEffectsConfidence: 'high' | 'medium' | 'low' | undefined =
+            rawEffConf === 'high' || rawEffConf === 'medium' || rawEffConf === 'low'
+              ? rawEffConf
+              : undefined;
+          const isConfAllowed =
+            itemEffectsConfidence !== 'low' && itemEffectsConfidence !== 'medium';
+          const itemPlannedVisualFx = isConfAllowed
+            ? normalizePlannedVisualFxList(item.plannedVisualFx, itemEffectsConfidence)
             : [];
+          const itemPlannedSfx =
+            isConfAllowed && Array.isArray(item.plannedSfx)
+              ? item.plannedSfx
+                  .map((s) =>
+                    typeof s === 'string' ? s.trim().replace(/\\/g, '/').replace(/^\/+/, '') : ''
+                  )
+                  .filter(Boolean)
+                  .slice(0, 4)
+              : [];
 
           if (!isHybridMode) {
             return {
@@ -17855,6 +17878,7 @@ ${isHybridMode
               durationSec,
               transcriptSnippet,
               imagePrompt: sanitizeDocumentaryPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra),
+              ...(itemEffectsConfidence ? { effectsConfidence: itemEffectsConfidence } : {}),
               plannedVisualFx: itemPlannedVisualFx,
               plannedSfx: itemPlannedSfx,
             };
@@ -17917,6 +17941,7 @@ ${isHybridMode
             ...(isStaticMediaType(mediaType) ? { cameraMotion } : {}),
             ...(stockQueries ? { stockQueries } : {}),
             ...(motionSpec ? { motionSpec } : {}),
+            ...(itemEffectsConfidence ? { effectsConfidence: itemEffectsConfidence } : {}),
             plannedVisualFx: mediaType === 'motion_graphic' ? [] : itemPlannedVisualFx,
             plannedSfx: itemPlannedSfx,
             _aiMotionSpecProvided: hasAiMotionSpec,
@@ -30500,9 +30525,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
 
       if (localOnly) {
-        req.setTimeout(15 * 60 * 1000);
-        res.setTimeout(15 * 60 * 1000);
-        const report = await runQualityAudit({
+        const started = startQualityAuditBackgroundJob({
           projectDir,
           projectSlug: rawSlug,
           scope,
@@ -30513,14 +30536,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           brandMusicDir: isLegacyGobeklitepeSlug(rawSlug) ? BRAND_MUSIC_DIR : undefined,
           parserHooks,
         });
+
+        res.locals.__studioLogged = true;
+        studioLogger.uiAction('QA Denetim', `Lokal Ön-Tarama (0 Kota) başlatıldı (${scope})`, {
+          projectSlug: rawSlug,
+          scope,
+        });
+
         res.json({
           ok: true,
-          started: true,
-          completed: true,
           projectSlug: rawSlug,
-          report,
-          eraAnchor: report.eraAnchor,
-          progress: getQualityAuditProgress(rawSlug),
+          ...started,
         });
         return;
       }
@@ -30530,7 +30556,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       if (!llmInvoker || !visionInvoker) {
         res.status(503).json({
           error:
-            'Aktif Hydrogen veya Colab LLM bağlantısı bulunamadı. 0 kotalı Hızlı Lokal Ön-Tarama kullanabilir veya Ayarlar üzerinden LLM yapılandırabilirsiniz.',
+            'Aktif Hydrogen veya Colab LLM bağlantısı bulunamadı. 0 kotalı Lokal Ön-Tarama kullanabilir veya Ayarlar üzerinden LLM yapılandırabilirsiniz.',
           code: 'LLM_BACKEND_UNAVAILABLE',
         });
         return;

@@ -48,6 +48,16 @@ import render_motion  # noqa: E402
 
 CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
+CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.3"
+CUSTOM_CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_custom.html"
+CUSTOM_CTA_VARIANTS: tuple[str, ...] = (
+    "subscribe_bell",
+    "like_support",
+    "comment_question",
+    "triple_engage",
+    "archive_series",
+    "minimal_badge",
+)
 DEFAULT_BRAND_DIR = REPO_ROOT / "brand-assets"
 DEFAULT_CTA_CACHE_DIR = DEFAULT_BRAND_DIR / "cta-cache"
 DEFAULT_STUDIO_DEFAULTS_PATH = REPO_ROOT / "belgeselci" / "studio-defaults.json"
@@ -513,6 +523,239 @@ def ensure_cta_overlays(
                 )
                 info["cacheKey"] = cache_key
                 results[v] = info
+        finally:
+            browser.close()
+
+    return results
+
+
+def compute_custom_cta_cache_key(
+    *,
+    plan: dict[str, Any],
+    channel_name: str,
+    codec: str = DEFAULT_CTA_CODEC,
+    template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
+) -> str:
+    """Computes a deterministic 16-char SHA-256 cache key for a custom v5.2.3 CTA placement."""
+    tpl_hash = _sha256_file(template_path)
+    raw_spec = json.dumps(
+        {
+            "version": CUSTOM_CTA_TEMPLATE_VERSION,
+            "templateSha256": tpl_hash,
+            "variant": str(plan.get("variant") or "subscribe_bell").strip().lower(),
+            "durationSec": round(float(plan.get("durationSec", 6.0)), 2),
+            "overlayX": int(plan.get("overlayX", 1332)),
+            "overlayY": int(plan.get("overlayY", 912)),
+            "scale": round(float(plan.get("scale", 1.0)), 2),
+            "customTitle": str(plan.get("customTitle") or "").strip(),
+            "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
+            "channelName": str(channel_name or DEFAULT_CHANNEL_NAME).strip(),
+            "codec": str(codec or DEFAULT_CTA_CODEC).strip().lower(),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw_spec.encode("utf-8")).hexdigest()[:16]
+
+
+def render_custom_cta_overlay_rgba(
+    browser: Any,
+    *,
+    plan: dict[str, Any],
+    out_path: Path,
+    channel_name: str = DEFAULT_CHANNEL_NAME,
+    fps: int = render_motion.FPS,
+    codec: str = DEFAULT_CTA_CODEC,
+    template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
+    ffmpeg_bin: str | None = None,
+) -> dict[str, Any]:
+    """Renders a single v5.2.3 custom positioned flat-2D CTA card into a 1920x1080 RGBA `.mov`."""
+    norm_variant = str(plan.get("variant") or "subscribe_bell").strip().lower()
+    if norm_variant not in CUSTOM_CTA_VARIANTS:
+        norm_variant = "subscribe_bell"
+    eff_dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
+    eff_fps = max(1, int(fps))
+    total_frames = max(1, int(round(eff_dur * eff_fps)))
+    eff_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not eff_ffmpeg:
+        raise RuntimeError("FFmpeg not found in PATH; cannot encode custom RGBA CTA overlay.")
+    if not template_path.is_file():
+        raise FileNotFoundError(f"Custom CTA template not found: {template_path}")
+
+    payload: dict[str, Any] = {
+        "variant": norm_variant,
+        "durationSec": eff_dur,
+        "overlayX": int(plan.get("overlayX", 1332)),
+        "overlayY": int(plan.get("overlayY", 912)),
+        "scale": max(0.75, min(1.25, float(plan.get("scale", 1.0)))),
+        "customTitle": str(plan.get("customTitle") or "").strip(),
+        "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
+        "channelName": str(channel_name or DEFAULT_CHANNEL_NAME).strip() or DEFAULT_CHANNEL_NAME,
+    }
+
+    out_path = Path(out_path).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"cta_custom_{norm_variant}_"))
+    tmp_out = tmp_dir / f"{out_path.stem}.mov"
+    ffmpeg_cmd = _build_alpha_ffmpeg_cmd(eff_ffmpeg, eff_fps, tmp_out, codec=codec)
+
+    t0 = time.perf_counter()
+    context = browser.new_context(
+        viewport={"width": render_motion.WIDTH, "height": render_motion.HEIGHT},
+        device_scale_factor=1,
+    )
+    page = context.new_page()
+    page_errors: list[str] = []
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.add_init_script(f"window.__MOTION_DATA__ = {json.dumps(payload, ensure_ascii=False)};")
+
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        raw_html = template_path.read_text(encoding="utf-8-sig")
+        page.set_content(raw_html, wait_until="load", timeout=30_000)
+        page.evaluate("(d) => { if (typeof window.initMotion === 'function') window.initMotion(d); }", payload)
+        render_motion.wait_for_fonts_and_images(page)
+        if page_errors:
+            raise RuntimeError(f"Custom CTA overlay JS error on init: {page_errors[0]}")
+
+        proc = subprocess.Popen(
+            ffmpeg_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        for frame_idx in range(total_frames):
+            t_sec = frame_idx / float(eff_fps)
+            page.evaluate("([t, d]) => window.setTime(t, d)", [t_sec, eff_dur])
+            if page_errors:
+                raise RuntimeError(f"Custom CTA overlay JS error at frame {frame_idx}: {page_errors[0]}")
+            png_bytes = page.screenshot(type="png", omit_background=True, animations="disabled")
+            proc.stdin.write(png_bytes)
+
+        proc.stdin.close()
+        stderr_bytes = proc.stderr.read() if proc.stderr else b""
+        if proc.stderr:
+            proc.stderr.close()
+        ret_code = proc.wait()
+        if ret_code != 0:
+            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg custom RGBA CTA encode failed ({ret_code}): {err_msg}")
+        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"FFmpeg produced empty custom RGBA MOV: {tmp_out}")
+
+        final_out = render_motion.safe_atomic_replace(
+            tmp_out,
+            out_path,
+            max_retries=6,
+            base_delay_sec=0.25,
+            max_delay_sec=0.50,
+            allow_versioned_fallback=False,
+        )
+        elapsed = time.perf_counter() - t0
+        return {
+            "variant": norm_variant,
+            "path": str(final_out),
+            "frames": total_frames,
+            "durationSec": round(eff_dur, 3),
+            "elapsedSec": round(elapsed, 2),
+            "cached": False,
+        }
+    except Exception:
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        raise
+    finally:
+        try:
+            context.close()
+        except Exception:
+            pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def ensure_custom_cta_overlays(
+    *,
+    custom_plans: list[dict[str, Any]],
+    cache_dir: Path | None = None,
+    brand_dir: Path | None = None,
+    studio_defaults_path: Path | None = None,
+    channel_name: str | None = None,
+    fps: int = render_motion.FPS,
+    codec: str = DEFAULT_CTA_CODEC,
+    force: bool = False,
+    ffmpeg_bin: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """
+    Ensures cached RGBA `.mov` files exist for all v5.2.3 custom positioned CTA plans.
+    Returns mapping `{instanceId: {variant, path, durationSec, cached, cacheKey}}`.
+    """
+    if not custom_plans:
+        return {}
+
+    settings = resolve_brand_cta_settings(
+        brand_dir=brand_dir,
+        studio_defaults_path=studio_defaults_path,
+        channel_name_override=channel_name,
+    )
+    eff_cache_dir = Path(cache_dir).resolve() if cache_dir else DEFAULT_CTA_CACHE_DIR
+    eff_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    results: dict[str, dict[str, Any]] = {}
+    missing: list[tuple[str, dict[str, Any], Path, str]] = []
+
+    for idx, plan in enumerate(custom_plans):
+        inst_id = str(plan.get("instanceId") or f"custom_cta_{idx}")
+        norm_var = str(plan.get("variant") or "subscribe_bell").strip().lower()
+        cache_key = compute_custom_cta_cache_key(
+            plan=plan,
+            channel_name=settings["channelName"],
+            codec=codec,
+        )
+        safe_var = render_motion.sanitize_filename_token(norm_var)
+        target = eff_cache_dir / f"cta_custom_{safe_var}_{cache_key}.mov"
+        if (not force) and target.is_file() and target.stat().st_size >= MIN_VALID_ALPHA_MOV_BYTES:
+            dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
+            results[inst_id] = {
+                "variant": norm_var,
+                "path": str(target),
+                "durationSec": round(dur, 3),
+                "frames": int(round(dur * max(1, int(fps)))),
+                "elapsedSec": 0.0,
+                "cached": True,
+                "cacheKey": cache_key,
+            }
+        else:
+            missing.append((inst_id, plan, target, cache_key))
+
+    if not missing:
+        return results
+
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as p:
+        browser = render_motion.launch_browser(p)
+        try:
+            for inst_id, plan, target, cache_key in missing:
+                info = render_custom_cta_overlay_rgba(
+                    browser,
+                    plan=plan,
+                    out_path=target,
+                    channel_name=settings["channelName"],
+                    fps=fps,
+                    codec=codec,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                info["cacheKey"] = cache_key
+                results[inst_id] = info
         finally:
             browser.close()
 

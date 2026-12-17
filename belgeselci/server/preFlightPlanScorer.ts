@@ -62,6 +62,7 @@ export interface PreFlightSceneInput {
   atmosphereFx?: string;
   atmosphereFxOverride?: string;
   atmosphereFxLayers?: string[];
+  effectsConfidence?: 'high' | 'medium' | 'low';
   plannedVisualFx?: string[];
   plannedSfx?: string[];
   sfx?: string;
@@ -722,7 +723,8 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
           : normalizePlannedVisualFxList(
               Array.isArray(sc.plannedVisualFx)
                 ? sc.plannedVisualFx
-                : sc.atmosphereFxLayers
+                : sc.atmosphereFxLayers,
+              sc.effectsConfidence
             );
         sc.plannedVisualFx = layers;
         sc.atmosphereFxLayers = layers;

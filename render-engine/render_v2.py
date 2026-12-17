@@ -4108,6 +4108,88 @@ def _find_clean_cta_slot(
     return (round(best_cand, 3), abs(best_cand - clamped_target) > 0.05)
 
 
+YOUTUBE_CTA_V523_VARIANTS: tuple[str, ...] = (
+    "subscribe_bell",
+    "like_support",
+    "comment_question",
+    "triple_engage",
+    "archive_series",
+    "minimal_badge",
+)
+
+YOUTUBE_CTA_ANCHORS: tuple[str, ...] = (
+    "top_left",
+    "top_center",
+    "top_right",
+    "middle_left",
+    "center",
+    "middle_right",
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+    "custom",
+)
+
+
+def resolve_youtube_cta_overlay_coords(
+    anchor: str,
+    custom_x_pct: float | None = None,
+    custom_y_pct: float | None = None,
+    frame_w: int = 1920,
+    frame_h: int = 1080,
+    box_w: int = 540,
+    box_h: int = 120,
+    margin: int = 48,
+) -> tuple[int, int]:
+    """
+    Resolves exact broadcast-safe (x, y) top-left pixel coordinates on 1920x1080
+    for the 9 standard safe regions plus `'custom'` (clamped 8..92%), guaranteeing
+    every card stays strictly inside `>= 48px` safe margins.
+    """
+    eff_w = max(320, int(frame_w))
+    eff_h = max(180, int(frame_h))
+    eff_box_w = max(80, min(eff_w - 96, int(box_w)))
+    eff_box_h = max(40, min(eff_h - 96, int(box_h)))
+    safe_margin = max(48, int(margin))
+
+    min_x = safe_margin
+    max_x = max(min_x, eff_w - eff_box_w - safe_margin)
+    min_y = safe_margin
+    max_y = max(min_y, eff_h - eff_box_h - safe_margin)
+    center_x = (eff_w - eff_box_w) // 2
+    center_y = (eff_h - eff_box_h) // 2
+
+    norm_anchor = str(anchor or "bottom_right").strip().lower()
+    if norm_anchor == "custom":
+        try:
+            x_pct = float(custom_x_pct) if custom_x_pct is not None else 80.0
+        except (TypeError, ValueError):
+            x_pct = 80.0
+        try:
+            y_pct = float(custom_y_pct) if custom_y_pct is not None else 84.0
+        except (TypeError, ValueError):
+            y_pct = 84.0
+        x_pct = max(8.0, min(92.0, x_pct))
+        y_pct = max(8.0, min(92.0, y_pct))
+        raw_x = int(round((eff_w * (x_pct / 100.0)) - (eff_box_w / 2.0)))
+        raw_y = int(round((eff_h * (y_pct / 100.0)) - (eff_box_h / 2.0)))
+        return (max(min_x, min(max_x, raw_x)), max(min_y, min(max_y, raw_y)))
+
+    grid_map: dict[str, tuple[int, int]] = {
+        "top_left": (min_x, min_y),
+        "top_center": (center_x, min_y),
+        "top_right": (max_x, min_y),
+        "middle_left": (min_x, center_y),
+        "center": (center_x, center_y),
+        "middle_right": (max_x, center_y),
+        "bottom_left": (min_x, max_y),
+        "bottom_center": (center_x, max_y),
+        "bottom_right": (max_x, max_y),
+    }
+    x_val, y_val = grid_map.get(norm_anchor, (max_x, max_y))
+    return (max(min_x, min(max_x, x_val)), max(min_y, min(max_y, y_val)))
+
+
 def plan_youtube_cta_overlays(
     narration_dur_sec: float,
     intro_sec: float = 0.0,
@@ -4118,6 +4200,7 @@ def plan_youtube_cta_overlays(
     intro_placement: str = "start",
     hook_end_sec: float = 0.0,
     timeline_mapper: TimelineOffsetMapper | None = None,
+    cta_placements: list[dict] | None = None,
 ) -> list[dict]:
     """
     v4.6.3 Duration-scaled YouTube RGBA engagement overlay scheduler (reuses the 3 cached
@@ -4145,13 +4228,83 @@ def plan_youtube_cta_overlays(
         safe_intro = max(0.0, float(intro_sec))
     except (TypeError, ValueError):
         return []
-    if not math.isfinite(nar_dur) or nar_dur < 45.0:
-        return []
 
     def _map_global(t_nar: float) -> float:
         if timeline_mapper is not None:
             return timeline_mapper.map_narration(t_nar)
         return map_narration_time_to_global(t_nar, safe_intro, intro_placement, hook_end_sec)
+
+    # v5.2.3: When explicit user placements exist in timeline.json (`youtubeCtaPlacements`),
+    # schedule those exact diversified cards at exact narration timestamps and safe coordinates.
+    if isinstance(cta_placements, list) and len(cta_placements) > 0:
+        custom_plans: list[dict] = []
+        for idx, raw_p in enumerate(cta_placements):
+            if not isinstance(raw_p, dict):
+                continue
+            raw_variant = str(raw_p.get("variantId") or raw_p.get("variant") or "subscribe_bell").strip().lower()
+            variant = raw_variant if raw_variant in YOUTUBE_CTA_V523_VARIANTS else "subscribe_bell"
+            try:
+                start_sec = max(0.0, float(raw_p.get("startSec", 0.0)))
+            except (TypeError, ValueError):
+                start_sec = 0.0
+            try:
+                dur_sec = max(3.0, min(15.0, float(raw_p.get("durationSec", 6.0))))
+            except (TypeError, ValueError):
+                dur_sec = 6.0
+            if math.isfinite(nar_dur) and nar_dur > 0.0:
+                if start_sec >= nar_dur - 0.2:
+                    continue
+                dur_sec = min(dur_sec, max(0.5, nar_dur - start_sec))
+
+            raw_anchor = str(raw_p.get("anchor") or "bottom_right").strip().lower()
+            anchor = raw_anchor if raw_anchor in YOUTUBE_CTA_ANCHORS else "bottom_right"
+            custom_x_pct = raw_p.get("customXPercent")
+            custom_y_pct = raw_p.get("customYPercent")
+            try:
+                scale = max(0.75, min(1.25, float(raw_p.get("scale", 1.0))))
+            except (TypeError, ValueError):
+                scale = 1.0
+            ov_x, ov_y = resolve_youtube_cta_overlay_coords(
+                anchor=anchor,
+                custom_x_pct=float(custom_x_pct) if custom_x_pct is not None else None,
+                custom_y_pct=float(custom_y_pct) if custom_y_pct is not None else None,
+                frame_w=1920,
+                frame_h=1080,
+                box_w=int(round(540 * scale)),
+                box_h=int(round(120 * scale)),
+                margin=48,
+            )
+            g_start = _map_global(start_sec)
+            entry_id = str(raw_p.get("id") or f"custom_{variant}_{idx}").strip() or f"custom_{variant}_{idx}"
+            custom_plans.append({
+                "variant": variant,
+                "durationSec": round(dur_sec, 3),
+                "narrationStartSec": round(start_sec, 3),
+                "narrationEndSec": round(start_sec + dur_sec, 3),
+                "globalStartSec": round(g_start, 3),
+                "globalEndSec": round(g_start + dur_sec, 3),
+                "shiftedFromChapter": False,
+                "position": anchor,
+                "anchor": anchor,
+                "overlayX": ov_x,
+                "overlayY": ov_y,
+                "scale": round(scale, 2),
+                "playClickSfx": raw_p.get("playClickSfx") is not False,
+                "customTitle": str(raw_p.get("customTitle") or "").strip(),
+                "customSubtitle": str(raw_p.get("customSubtitle") or "").strip(),
+                "isCustomPlacement": True,
+                "placementId": entry_id,
+                **({"customXPercent": max(8.0, min(92.0, float(custom_x_pct)))} if anchor == "custom" and custom_x_pct is not None else {}),
+                **({"customYPercent": max(8.0, min(92.0, float(custom_y_pct)))} if anchor == "custom" and custom_y_pct is not None else {}),
+            })
+        custom_plans.sort(key=lambda item: float(item["narrationStartSec"]))
+        for slot_idx, item in enumerate(custom_plans):
+            item["slotIndex"] = slot_idx
+            item["instanceId"] = f"{item['variant']}_{slot_idx}_{item['placementId']}"
+        return custom_plans
+
+    if not math.isfinite(nar_dur) or nar_dur < 45.0:
+        return []
 
     dur_map = dict(CTA_VARIANT_DURATIONS)
     if isinstance(durations, dict):
@@ -4401,6 +4554,32 @@ def plan_youtube_cta_sfx_events(
             ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.9, 0.03, 0.25),
             ("bell",   5.20, CTA_SFX_BELL_DB,   1.2, 0.02, 0.35),
         ],
+        # v5.2.3 diversified 6-variant custom CTA cards
+        "subscribe_bell": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.15, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("bell",   2.20, CTA_SFX_BELL_DB,   1.0, 0.02, 0.30),
+        ],
+        "like_support": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.10, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "comment_question": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.05, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "triple_engage": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.15, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("bell",   2.40, CTA_SFX_BELL_DB,   1.0, 0.02, 0.30),
+        ],
+        "archive_series": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.20, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "minimal_badge": [
+            ("click",  0.80, CTA_SFX_CLICK_DB,  0.45, 0.02, 0.12),
+        ],
     }
 
     win = max(0.0, float(collision_window_sec))
@@ -4408,6 +4587,8 @@ def plan_youtube_cta_sfx_events(
     cta_sfx_events: list[dict] = []
 
     for plan_idx, plan in enumerate(cta_plans):
+        if plan.get("playClickSfx") is False:
+            continue
         variant = str(plan.get("variant") or "")
         base_t = max(0.0, float(plan.get("narrationStartSec", 0.0)))
         cues = variant_keyframes.get(variant, [])
@@ -9370,6 +9551,15 @@ def compute_prep_video_fingerprint(sm: dict, fps: int, zoom_speed: float) -> str
                     "speed": round(float(cl.get("speed") or 1.0), 4),
                 }
             )
+    prep_fx_sig = [
+        {
+            "profile": str(ly.get("profile") or ""),
+            "file": _file_stat_sig(ly.get("path")),
+            "opacity": round(float(ly.get("opacity") or 0.0), 4),
+        }
+        for ly in (sm.get("atmosphere_fx_layers") or [])
+        if isinstance(ly, dict)
+    ]
     payload = {
         "scene_num": int(sm.get("scene_num") or 0),
         "media_type": str(sm.get("media_type") or ""),
@@ -9380,6 +9570,8 @@ def compute_prep_video_fingerprint(sm: dict, fps: int, zoom_speed: float) -> str
         "fps": int(fps),
         "zoom_speed": round(float(zoom_speed), 6),
         "black_edge_trimmer": "v5.0.6",
+        "fx_cache_version": atmosphere_fx.FX_CACHE_VERSION,
+        "atmosphere_fx_layers": prep_fx_sig,
         "clips": clips_sig,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
@@ -9436,6 +9628,25 @@ def compute_segment_job_fingerprint(
         ),
         "a_atmo": _file_stat_sig(job.get("a_atmo_fx_path")),
         "a_atmo_op": round(float(job.get("a_atmo_fx_opacity") or 0.0), 4),
+        "a_atmo_layers": [
+            {
+                "profile": str(ly.get("profile") or ""),
+                "file": _file_stat_sig(ly.get("path")),
+                "opacity": round(float(ly.get("opacity") or 0.0), 4),
+            }
+            for ly in (job.get("a_atmo_fx_layers") or [])
+            if isinstance(ly, dict)
+        ],
+        "b_atmo_layers": [
+            {
+                "profile": str(ly.get("profile") or ""),
+                "file": _file_stat_sig(ly.get("path")),
+                "opacity": round(float(ly.get("opacity") or 0.0), 4),
+            }
+            for ly in (job.get("b_atmo_fx_layers") or [])
+            if isinstance(ly, dict)
+        ],
+        "fx_cache_version": atmosphere_fx.FX_CACHE_VERSION,
         "b_is_video": bool(job.get("b_is_video", False)),
         "b_start_f": int(job.get("b_start_f") or 0),
         "b_total_frames": int(job.get("b_total_frames") or 0),
@@ -10968,26 +11179,50 @@ def _prepare_cached_cta_overlay_files(
         print(f"[CTA-UYARI] render_cta_overlays modulu yuklenemedi ({exc}) — CTA overlay atlandi.", flush=True)
         return []
 
-    needed_variants = list(dict.fromkeys(str(p["variant"]) for p in cta_plans if p.get("variant")))
-    try:
-        rendered_map = render_cta_overlays.ensure_cta_overlays(
-            variants=needed_variants,
-            cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
-            brand_dir=repo_root_dir / "brand-assets",
-            studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
-            channel_name=channel_name_override,
-            farewell_text=farewell_text_override,
-            fps=fps,
-            ffmpeg_bin=ffmpeg_bin,
-        )
-    except Exception as exc:
-        print(f"[CTA-UYARI] YouTube CTA RGBA overlay hazirlanamadi ({exc}) — temiz video ile devam ediliyor.", flush=True)
-        return []
+    legacy_plans = [p for p in cta_plans if not p.get("isCustomPlacement")]
+    custom_plans = [p for p in cta_plans if p.get("isCustomPlacement")]
+
+    rendered_legacy_map: dict[str, dict] = {}
+    rendered_custom_map: dict[str, dict] = {}
+
+    if legacy_plans:
+        needed_variants = list(dict.fromkeys(str(p["variant"]) for p in legacy_plans if p.get("variant")))
+        try:
+            rendered_legacy_map = render_cta_overlays.ensure_cta_overlays(
+                variants=needed_variants,
+                cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
+                brand_dir=repo_root_dir / "brand-assets",
+                studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
+                channel_name=channel_name_override,
+                farewell_text=farewell_text_override,
+                fps=fps,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        except Exception as exc:
+            print(f"[CTA-UYARI] YouTube CTA RGBA overlay hazirlanamadi ({exc}) — temiz video ile devam ediliyor.", flush=True)
+
+    if custom_plans and hasattr(render_cta_overlays, "ensure_custom_cta_overlays"):
+        try:
+            rendered_custom_map = render_cta_overlays.ensure_custom_cta_overlays(
+                custom_plans=custom_plans,
+                cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
+                brand_dir=repo_root_dir / "brand-assets",
+                studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
+                channel_name=channel_name_override,
+                fps=fps,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        except Exception as exc:
+            print(f"[CTA-UYARI] Ozel YouTube CTA RGBA overlay hazirlanamadi ({exc}) — temiz video ile devam ediliyor.", flush=True)
 
     enriched: list[dict] = []
     for p in cta_plans:
-        v = str(p.get("variant") or "")
-        info = rendered_map.get(v)
+        if p.get("isCustomPlacement"):
+            inst_id = str(p.get("instanceId") or "")
+            info = rendered_custom_map.get(inst_id)
+        else:
+            v = str(p.get("variant") or "")
+            info = rendered_legacy_map.get(v)
         if not info or not info.get("path"):
             continue
         ov_path = Path(str(info["path"]))
@@ -12035,6 +12270,11 @@ def _run_render_main(args: argparse.Namespace) -> None:
             "video_fit_mode": str(sc.get("videoFitMode") or "").strip().lower(),
             "camera_motion": resolve_camera_motion(sc),
             "label": filename or (resolved_clips[0]["path"].name if resolved_clips else f"sahne_{idx_sc + 1}"),
+            "atmosphereFxLayers": list(sc.get("atmosphereFxLayers")) if isinstance(sc.get("atmosphereFxLayers"), list) else None,
+            "atmosphereFxOverride": sc.get("atmosphereFxOverride"),
+            "atmosphereFx": sc.get("atmosphereFx"),
+            "plannedVisualFx": list(sc.get("plannedVisualFx")) if isinstance(sc.get("plannedVisualFx"), list) else None,
+            "effectsConfidence": sc.get("effectsConfidence"),
         })
 
     if missing:
@@ -12196,6 +12436,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
             ps,
             intensity=atmosphere_fx_mode,
             strict_planned_only=strict_planned_effects,
+            allow_explicit_on_motion=True,
         )
         scene_fx_layers: list[dict] = []
         for fx_prof in fx_profiles:
@@ -12319,6 +12560,7 @@ def _run_render_main(args: argparse.Namespace) -> None:
         intro_placement=effective_intro_placement,
         hook_end_sec=hook_end_orig_sec,
         timeline_mapper=timeline_mapper,
+        cta_placements=data.get("youtubeCtaPlacements") if isinstance(data.get("youtubeCtaPlacements"), list) else None,
     )
     resolved_cta_overlays: list[dict] = []
     cta_sfx_events: list[dict] = []

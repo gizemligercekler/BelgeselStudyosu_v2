@@ -47,7 +47,20 @@ import {
   UploadedImage,
   VisualMoodPreset,
   WizardStep,
+  YoutubeCtaPlacement,
 } from './types/editor';
+import {
+  canRedo,
+  canUndo,
+  createTimelineHistoryState,
+  pushHistorySnapshot,
+  redoHistory,
+  resetTimelineHistory,
+  shouldIgnoreUndoRedoShortcut,
+  TimelineHistoryState,
+  undoHistory,
+} from './utils/timelineHistory';
+import { normalizeYoutubeCtaPlacements } from './utils/youtubeCtaCatalog';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
   normalizeVisualMoodPresetOrUndefined,
@@ -154,6 +167,7 @@ import {
 import { ScriptArchitectModal } from './components/ScriptArchitectModal';
 import { QualityAuditModal } from './components/QualityAuditModal';
 import { YoutubePackagerModal } from './components/YoutubePackagerModal';
+import { YoutubeCtaManagerModal } from './components/YoutubeCtaManagerModal';
 import { FinalAiBundleModal } from './components/FinalAiBundleModal';
 import { ManualModal } from './components/ManualModal';
 import { computeWorkflowSteps, QualityIssue, WorkflowStepEvaluation } from './utils/workflowGuide';
@@ -473,6 +487,11 @@ function hydrateTimelineScenesFromDisk(
           : {}),
         ...(typeof raw.lightingMood === 'string' && raw.lightingMood.trim()
           ? { lightingMood: raw.lightingMood.trim() as TimelineScene['lightingMood'] }
+          : {}),
+        ...(raw.effectsConfidence === 'high' ||
+        raw.effectsConfidence === 'medium' ||
+        raw.effectsConfidence === 'low'
+          ? { effectsConfidence: raw.effectsConfidence }
           : {}),
         ...(raw.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
         ...(raw.sfxLocked === true ? { sfxLocked: true } : {}),
@@ -820,7 +839,12 @@ export default function App() {
   const [scriptArchitectOpen, setScriptArchitectOpen] = useState(false);
   const [directorQaModalOpen, setDirectorQaModalOpen] = useState(false);
   const [youtubePackagerOpen, setYoutubePackagerOpen] = useState(false);
+  const [youtubeCtaModalOpen, setYoutubeCtaModalOpen] = useState(false);
   const [finalAiBundleOpen, setFinalAiBundleOpen] = useState(false);
+  const [seekPlayerRequest, setSeekPlayerRequest] = useState<{ sec: number; nonce: number } | null>(
+    null
+  );
+  const [currentPlaybackSec, setCurrentPlaybackSec] = useState(0);
   const [qaAuditRefreshNonce, setQaAuditRefreshNonce] = useState(0);
   const [activeProjectBrandConfig, setActiveProjectBrandConfig] =
     useState<BrandPackagingConfig | null>(null);
@@ -1029,6 +1053,22 @@ export default function App() {
     const rawScenes = Array.isArray(saved?.scenes) ? saved.scenes : [];
     return rawScenes.length > 0 ? recalculateAllScenes(rawScenes, initialZoomSpeed) : [];
   });
+  const [youtubeCtaPlacements, setYoutubeCtaPlacements] = useState<YoutubeCtaPlacement[]>(() =>
+    normalizeYoutubeCtaPlacements(saved?.youtubeCtaPlacements)
+  );
+  const [timelineHistory, setTimelineHistory] = useState<TimelineHistoryState>(() =>
+    createTimelineHistoryState({
+      scenes: Array.isArray(saved?.scenes) ? recalculateAllScenes(saved.scenes, initialZoomSpeed) : [],
+      chapterTitles: Array.isArray(saved?.chapterTitles) ? saved.chapterTitles : [],
+      selectiveSubtitles: Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : [],
+      youtubeCtaPlacements: normalizeYoutubeCtaPlacements(saved?.youtubeCtaPlacements),
+    })
+  );
+  const timelineHistoryRef = useRef<TimelineHistoryState>(timelineHistory);
+  timelineHistoryRef.current = timelineHistory;
+  const isApplyingHistoryRef = useRef<boolean>(false);
+  const [historyToast, setHistoryToast] = useState<string | null>(null);
+  const historyToastTimerRef = useRef<number | null>(null);
 
   // Processing state (Step 1)
   const [isProcessing, setIsProcessing] = useState(false);
@@ -1412,6 +1452,7 @@ export default function App() {
         transcriptSegments,
         scenes,
         sfxTrack,
+        youtubeCtaPlacements,
         motionThemeId,
         visualMoodPreset,
         culturalMotif,
@@ -1445,11 +1486,179 @@ export default function App() {
     transcriptSegments,
     scenes,
     sfxTrack,
+    youtubeCtaPlacements,
     motionThemeId,
     visualMoodPreset,
     culturalMotif,
     settings,
   ]);
+
+  // v5.2.3: Record deduplicated immutable snapshots (max 50 steps) on every timeline edit
+  useEffect(() => {
+    if (isApplyingHistoryRef.current) {
+      isApplyingHistoryRef.current = false;
+      return;
+    }
+    setTimelineHistory((prev) =>
+      pushHistorySnapshot(prev, {
+        scenes,
+        chapterTitles,
+        selectiveSubtitles,
+        youtubeCtaPlacements,
+      })
+    );
+  }, [scenes, chapterTitles, selectiveSubtitles, youtubeCtaPlacements]);
+
+  const showHistoryToast = useCallback((message: string) => {
+    setHistoryToast(message);
+    if (historyToastTimerRef.current !== null) {
+      window.clearTimeout(historyToastTimerRef.current);
+    }
+    historyToastTimerRef.current = window.setTimeout(() => {
+      setHistoryToast(null);
+      historyToastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (historyToastTimerRef.current !== null) {
+        window.clearTimeout(historyToastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const persistSnapshotToDisk = useCallback(
+    (
+      nextScenes: TimelineScene[],
+      nextChapters: ChapterTitleEntry[],
+      nextPlacements: YoutubeCtaPlacement[]
+    ) => {
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      const payload = buildTimelineJson(
+        audioFileName || 'anlatim.mp3',
+        totalAudioDuration,
+        zoomSpeedPerSec,
+        nextScenes,
+        burnSubtitles,
+        subtitleStyle,
+        burnChapterTitles && nextChapters.length > 0,
+        nextChapters,
+        chapterTitleStyle,
+        sfxTrack,
+        studioFlow,
+        kineticSubtitleMode,
+        kineticSubtitleMode !== 'off',
+        undefined,
+        undefined,
+        studioDefaults.youtubeCtaEnabled !== false,
+        studioDefaults.atmosphereFxMode ?? 'subtle',
+        studioDefaults.ambienceAudioEnabled !== false,
+        studioDefaults.enableMicroSfx !== false,
+        motionThemeId,
+        visualMoodPreset,
+        culturalMotif,
+        subtitleSyncOffsetSec,
+        'auto',
+        nextPlacements
+      );
+      void saveProjectTimeline(activeSlug, { timeline: payload }).catch(() => undefined);
+    },
+    [
+      projectSlug,
+      audioFileName,
+      totalAudioDuration,
+      zoomSpeedPerSec,
+      burnSubtitles,
+      subtitleStyle,
+      burnChapterTitles,
+      chapterTitleStyle,
+      sfxTrack,
+      studioFlow,
+      kineticSubtitleMode,
+      studioDefaults.youtubeCtaEnabled,
+      studioDefaults.atmosphereFxMode,
+      studioDefaults.ambienceAudioEnabled,
+      studioDefaults.enableMicroSfx,
+      motionThemeId,
+      visualMoodPreset,
+      culturalMotif,
+      subtitleSyncOffsetSec,
+    ]
+  );
+
+  const handleChangeYoutubeCtaPlacements = useCallback(
+    (nextRaw: YoutubeCtaPlacement[]) => {
+      const normalized = normalizeYoutubeCtaPlacements(nextRaw);
+      setYoutubeCtaPlacements(normalized);
+      persistSnapshotToDisk(scenes, chapterTitles, normalized);
+    },
+    [scenes, chapterTitles, persistSnapshotToDisk]
+  );
+
+  const handleGlobalUndo = useCallback(() => {
+    const res = undoHistory(timelineHistoryRef.current);
+    if (!res.changed || !res.snapshot) return;
+    isApplyingHistoryRef.current = true;
+    timelineHistoryRef.current = res.state;
+    setTimelineHistory(res.state);
+    setScenes(res.snapshot.scenes);
+    setChapterTitles(res.snapshot.chapterTitles);
+    setSelectiveSubtitles(res.snapshot.selectiveSubtitles);
+    setYoutubeCtaPlacements(res.snapshot.youtubeCtaPlacements);
+    persistSnapshotToDisk(
+      res.snapshot.scenes,
+      res.snapshot.chapterTitles,
+      res.snapshot.youtubeCtaPlacements
+    );
+    showHistoryToast(
+      `↩️ Geri alındı (${res.state.past.length} geri · ${res.state.future.length} ileri)`
+    );
+  }, [persistSnapshotToDisk, showHistoryToast]);
+
+  const handleGlobalRedo = useCallback(() => {
+    const res = redoHistory(timelineHistoryRef.current);
+    if (!res.changed || !res.snapshot) return;
+    isApplyingHistoryRef.current = true;
+    timelineHistoryRef.current = res.state;
+    setTimelineHistory(res.state);
+    setScenes(res.snapshot.scenes);
+    setChapterTitles(res.snapshot.chapterTitles);
+    setSelectiveSubtitles(res.snapshot.selectiveSubtitles);
+    setYoutubeCtaPlacements(res.snapshot.youtubeCtaPlacements);
+    persistSnapshotToDisk(
+      res.snapshot.scenes,
+      res.snapshot.chapterTitles,
+      res.snapshot.youtubeCtaPlacements
+    );
+    showHistoryToast(
+      `↪️ İleri alındı (${res.state.past.length} geri · ${res.state.future.length} ileri)`
+    );
+  }, [persistSnapshotToDisk, showHistoryToast]);
+
+  // v5.2.3: Global Ctrl+Z / Cmd+Z (Undo) and Ctrl+Y / Ctrl+Shift+Z / Cmd+Shift+Z (Redo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (shouldIgnoreUndoRedoShortcut(e.target)) return;
+      const key = String(e.key || '').toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
+        if (canUndo(timelineHistoryRef.current)) {
+          e.preventDefault();
+          handleGlobalUndo();
+        }
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
+        if (canRedo(timelineHistoryRef.current)) {
+          e.preventDefault();
+          handleGlobalRedo();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleGlobalUndo, handleGlobalRedo]);
 
   const revokeBlobUrlIfNeeded = (url: string | null) => {
     if (url && url.startsWith('blob:')) {
@@ -1517,6 +1726,16 @@ export default function App() {
           setSelectiveSubtitles((prev) => (prev.length > 0 ? prev : diskSelective));
           setSubtitleSourceMode('selective');
           setBurnSubtitles(true);
+        }
+        const diskTl =
+          res.timeline && typeof res.timeline === 'object' && !Array.isArray(res.timeline)
+            ? (res.timeline as Record<string, unknown>)
+            : null;
+        if (Array.isArray(diskTl?.youtubeCtaPlacements) && diskTl.youtubeCtaPlacements.length > 0) {
+          const hydratedCtas = normalizeYoutubeCtaPlacements(diskTl.youtubeCtaPlacements);
+          if (hydratedCtas.length > 0) {
+            setYoutubeCtaPlacements((prev) => (prev.length > 0 ? prev : hydratedCtas));
+          }
         }
         if (diskHasAudio) {
           const streamUrl = res.audioStreamUrl || buildProjectAudioUrl(slug);
@@ -1884,7 +2103,9 @@ export default function App() {
             motionThemeId,
             visualMoodPreset,
             culturalMotif,
-            subtitleSyncOffsetSec
+            subtitleSyncOffsetSec,
+            'auto',
+            youtubeCtaPlacements
           );
           await saveProjectTimeline(slugToUse, {
             timeline: timelinePayload,
@@ -2581,6 +2802,7 @@ export default function App() {
     transcriptSegments,
     scenes,
     sfxTrack,
+    youtubeCtaPlacements,
     settings,
   });
 
@@ -2795,11 +3017,26 @@ export default function App() {
               ? clampSubtitleSyncOffsetSec(snap.session.subtitleSyncOffsetSec)
               : clampSubtitleSyncOffsetSec(studioDefaults.subtitleSyncOffsetSec);
       setSubtitleSyncOffsetSec(nextSubtitleSyncOffsetSec);
+      const hydratedYoutubeCtas = normalizeYoutubeCtaPlacements(
+        Array.isArray(tl?.youtubeCtaPlacements) && tl.youtubeCtaPlacements.length > 0
+          ? tl.youtubeCtaPlacements
+          : snap.session?.youtubeCtaPlacements
+      );
+      isApplyingHistoryRef.current = true;
+      setTimelineHistory(
+        resetTimelineHistory({
+          scenes: hydratedScenes,
+          chapterTitles: hydratedChapters,
+          selectiveSubtitles: hydratedSelective,
+          youtubeCtaPlacements: hydratedYoutubeCtas,
+        })
+      );
       setChapterTitles(hydratedChapters);
       setChapterTitlesFileName(snap.session?.chapterTitlesFileName || '');
       setAlignmentModelUsed(snap.session?.alignmentModelUsed || '');
       setScenes(hydratedScenes);
       setSfxTrack(hydratedSfx);
+      setYoutubeCtaPlacements(hydratedYoutubeCtas);
       setLastTimeShiftUndo(null);
       setAudioReplaceUndo(null);
       setTranscribeAudioHandoff(null);
@@ -2886,8 +3123,18 @@ export default function App() {
       setChapterTitles([]);
       setChapterTitlesFileName('');
       setAlignmentModelUsed('');
+      isApplyingHistoryRef.current = true;
+      setTimelineHistory(
+        resetTimelineHistory({
+          scenes: [],
+          chapterTitles: [],
+          selectiveSubtitles: [],
+          youtubeCtaPlacements: [],
+        })
+      );
       setScenes([]);
       setSfxTrack([]);
+      setYoutubeCtaPlacements([]);
       setLastTimeShiftUndo(null);
       setAudioReplaceUndo(null);
       setTranscribeAudioHandoff(null);
@@ -3622,7 +3869,9 @@ export default function App() {
             motionThemeId,
             visualMoodPreset,
             culturalMotif,
-            subtitleSyncOffsetSec
+            subtitleSyncOffsetSec,
+            'auto',
+            youtubeCtaPlacements
           );
           return saveProjectTimeline(res.projectSlug, {
             timeline: timelinePayload,
@@ -4153,7 +4402,9 @@ export default function App() {
             motionThemeId,
             visualMoodPreset,
             culturalMotif,
-            subtitleSyncOffsetSec
+            subtitleSyncOffsetSec,
+            'auto',
+            youtubeCtaPlacements
           );
           void saveProjectTimeline(activeSlug, { timeline: updatedPayload }).catch(() => undefined);
         }
@@ -4197,7 +4448,9 @@ export default function App() {
                 motionThemeId,
                 visualMoodPreset,
                 culturalMotif,
-                subtitleSyncOffsetSec
+                subtitleSyncOffsetSec,
+                'auto',
+                youtubeCtaPlacements
               );
               void saveProjectTimeline(activeSlug, { timeline: restoredPayload }).catch(() => undefined);
             }
@@ -4279,7 +4532,23 @@ export default function App() {
           setPlanMediaResetConfirmOpen(true);
         }}
         onResetSession={() => setResetConfirmOpen(true)}
+        canUndo={canUndo(timelineHistory)}
+        canRedo={canRedo(timelineHistory)}
+        undoCount={timelineHistory.past.length}
+        redoCount={timelineHistory.future.length}
+        onUndo={handleGlobalUndo}
+        onRedo={handleGlobalRedo}
       />
+
+      {historyToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-[120] rounded-lg border border-[#D99B26]/45 bg-[#0F1522]/95 px-3.5 py-2 text-xs font-medium text-[#FDE68A] shadow-xl shadow-black/60 backdrop-blur-sm"
+        >
+          {historyToast}
+        </div>
+      )}
 
       {!serverOnline && (
         <div
@@ -4563,6 +4832,11 @@ export default function App() {
             onUndoLastTimelineShift={handleUndoLastTimelineShift}
             onReattachImages={handleAddImages}
             onProceedToExport={() => setActiveStep(3)}
+            youtubeCtaPlacements={youtubeCtaPlacements}
+            onOpenYoutubeCtaModal={() => setYoutubeCtaModalOpen(true)}
+            seekPlayerRequest={seekPlayerRequest}
+            onCurrentPlaybackSecChange={setCurrentPlaybackSec}
+            channelName={undefined}
           />
         )}
 
@@ -4631,6 +4905,8 @@ export default function App() {
             }}
             onSceneUpdated={handleQaSceneUpdated}
             onOpenYoutubePackager={() => setYoutubePackagerOpen(true)}
+            youtubeCtaPlacements={youtubeCtaPlacements}
+            onOpenYoutubeCtaModal={() => setYoutubeCtaModalOpen(true)}
             qaAuditRefreshNonce={qaAuditRefreshNonce}
             onProjectBrandConfigChange={setActiveProjectBrandConfig}
             onRenderJobStateChange={(job) => {
@@ -4736,6 +5012,26 @@ export default function App() {
           });
         }}
         onSceneUpdated={handleQaSceneUpdated}
+      />
+
+      {/* v5.2.3: Diversified & Positionable YouTube Engagement Animations Modal */}
+      <YoutubeCtaManagerModal
+        isOpen={youtubeCtaModalOpen}
+        placements={youtubeCtaPlacements}
+        youtubeCtaEnabled={studioDefaults.youtubeCtaEnabled !== false}
+        currentPlaybackSec={currentPlaybackSec}
+        totalDurationSec={totalAudioDuration}
+        channelName={undefined}
+        onChangePlacements={handleChangeYoutubeCtaPlacements}
+        onChangeYoutubeCtaEnabled={(enabled) =>
+          scheduleSaveStudioDefaults({ youtubeCtaEnabled: enabled })
+        }
+        onPreviewAtTime={(sec) => {
+          setActiveView('editor');
+          if (canAccessStep2) setActiveStep(2);
+          setSeekPlayerRequest({ sec, nonce: Date.now() });
+        }}
+        onClose={() => setYoutubeCtaModalOpen(false)}
       />
 
       {/* v4.3-E / v4.9.1: Unified YouTube Yayın & CTR Paketi Modal (accessible from Step 3 & Ctrl+K) */}

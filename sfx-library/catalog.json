@@ -713,6 +713,20 @@
       "maxDurationSec": 6.0,
       "fadeInSec": 0.6,
       "fadeOutSec": 1.2
+    },
+    {
+      "id": "celestial_voice",
+      "labelTr": "Gökyüzü / Uhrevi Yankı (Hayalet / İlahi Ses)",
+      "descriptionTr": "Yalnızca ilahi vahiy, gökten gelen ses veya ruhani-uhrevi hayaletimsi gökyüzü anları için %100 kesin sahne planıyla ya da elle atanır (önerilen: celestial_voice/celestial_sky_echo.mp3). Sıradan gökyüzü/bulut sahnelerine ASLA otomatik atanmaz.",
+      "keywordsTr": [],
+      "keywordsEn": [],
+      "actorTriggers": [],
+      "recommendedFile": "celestial_voice/celestial_sky_echo.mp3",
+      "strictPlanOnly": true,
+      "defaultDb": -22,
+      "maxDurationSec": 9.5,
+      "fadeInSec": 1.6,
+      "fadeOutSec": 2.2
     }
   ]
 }

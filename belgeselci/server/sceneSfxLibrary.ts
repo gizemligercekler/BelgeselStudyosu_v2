@@ -61,6 +61,12 @@ export const USER_SFX_DEFAULTS_FILENAME = 'user_sfx_defaults.json';
 export const USER_SFX_MIN_DB = -40;
 export const USER_SFX_MAX_DB = 0;
 
+// v5.2.3: Resmi Gökten Gelen Ses / Uhrevi Yankı kategorisi (sıkı plan kalkanı — ASLA oto tahmin yok)
+export const CELESTIAL_VOICE_CATEGORY_ID = 'celestial_voice';
+export const CELESTIAL_VOICE_LABEL_TR = 'Gökyüzü / Uhrevi Yankı (Hayalet / İlahi Ses)';
+export const CELESTIAL_VOICE_RECOMMENDED_FILE = 'celestial_voice/celestial_sky_echo.mp3';
+export const CELESTIAL_VOICE_DEFAULT_DB = -22;
+
 export type UserSfxDefaultsMap = Record<string, number>;
 
 export function clampUserSfxDb(db: number): number {

@@ -273,11 +273,17 @@ export interface QualityAuditReport {
 
 export interface QualityAuditProgress {
   running: boolean;
+  mode?: 'local' | 'ai' | null;
   checked: number;
   total: number;
+  scannedCount?: number;
+  totalScenes?: number;
+  percent?: number;
+  elapsedSec?: number;
   currentScene: number | null;
   currentSceneTitle?: string;
   stage?: string;
+  stageLabelTr?: string;
   startedAt: number | null;
   etaSec: number | null;
   error: string | null;
@@ -985,14 +991,170 @@ function resolveSceneMediaTarget(
 }
 
 // ---------------------------------------------------------------------------
-// FFmpeg / FFprobe Subprocess Helpers (shell: false, timeout-protected)
+// FFmpeg / FFprobe Binary Resolution & Subprocess Helpers (Windows-resilient)
 // ---------------------------------------------------------------------------
+
+export interface BinaryResolveOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  existsFn?: (p: string) => boolean;
+}
+
+function findExecutableInPath(
+  names: string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  existsFn: (p: string) => boolean
+): string | null {
+  const pathVal = String(env.PATH || env.Path || '').trim();
+  if (!pathVal) return null;
+  const sep = platform === 'win32' ? ';' : ':';
+  const joinFn = platform === 'win32' ? path.win32.join : path.join;
+  for (const rawDir of pathVal.split(sep)) {
+    const dir = rawDir.trim().replace(/^"|"$/g, '');
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = joinFn(dir, name);
+      try {
+        if (existsFn(candidate)) return candidate;
+      } catch {
+        // ignore unreadable PATH directory
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * v5.2.4: Resolves the local `ffmpeg` binary path reliably on Windows & POSIX:
+ *   1. `process.env.FFMPEG_PATH`
+ *   2. Common Windows installation folders (Chocolatey, C:\ffmpeg\bin, WinGet Links, Program Files)
+ *   3. `PATH` lookup (`ffmpeg.exe` / `ffmpeg`)
+ *   4. Fallback `'ffmpeg'`
+ */
+export function resolveFfmpegBinary(opts?: BinaryResolveOptions): string {
+  const env = opts?.env ?? process.env;
+  const platform = opts?.platform ?? process.platform;
+  const existsFn = opts?.existsFn ?? ((p: string) => fs.existsSync(p));
+  const isWin = platform === 'win32';
+
+  const envPath = String(env.FFMPEG_PATH || '').trim().replace(/^"|"$/g, '');
+  if (envPath) {
+    if (existsFn(envPath)) return envPath;
+    if (!/[\\/]/.test(envPath)) return envPath;
+  }
+
+  if (isWin) {
+    const localAppData = String(env.LOCALAPPDATA || '').trim();
+    const winCandidates: string[] = [
+      'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
+      'C:\\ffmpeg\\bin\\ffmpeg.exe',
+      ...(localAppData
+        ? [path.win32.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe')]
+        : []),
+      'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
+    ];
+    for (const cand of winCandidates) {
+      try {
+        if (existsFn(cand)) return cand;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const fromPath = findExecutableInPath(
+    isWin ? ['ffmpeg.exe', 'ffmpeg'] : ['ffmpeg'],
+    env,
+    platform,
+    existsFn
+  );
+  if (fromPath) return fromPath;
+
+  return 'ffmpeg';
+}
+
+/**
+ * v5.2.4: Resolves the local `ffprobe` binary path reliably on Windows & POSIX:
+ *   1. `process.env.FFPROBE_PATH`
+ *   2. Sibling `ffprobe(.exe)` next to resolved `ffmpeg` binary
+ *   3. Common Windows installation folders (Chocolatey, C:\ffmpeg\bin, WinGet Links, Program Files)
+ *   4. `PATH` lookup (`ffprobe.exe` / `ffprobe`)
+ *   5. Fallback `'ffprobe'`
+ */
+export function resolveFfprobeBinary(opts?: BinaryResolveOptions): string {
+  const env = opts?.env ?? process.env;
+  const platform = opts?.platform ?? process.platform;
+  const existsFn = opts?.existsFn ?? ((p: string) => fs.existsSync(p));
+  const isWin = platform === 'win32';
+  const joinFn = isWin ? path.win32.join : path.join;
+  const dirnameFn = isWin ? path.win32.dirname : path.dirname;
+
+  const envPath = String(env.FFPROBE_PATH || '').trim().replace(/^"|"$/g, '');
+  if (envPath) {
+    if (existsFn(envPath)) return envPath;
+    if (!/[\\/]/.test(envPath)) return envPath;
+  }
+
+  // 2) Sibling ffprobe next to resolved ffmpeg binary
+  const resolvedFfmpeg = resolveFfmpegBinary({ env, platform, existsFn });
+  if (resolvedFfmpeg && /[\\/]/.test(resolvedFfmpeg)) {
+    const siblingDir = dirnameFn(resolvedFfmpeg);
+    const siblingNames = isWin ? ['ffprobe.exe', 'ffprobe'] : ['ffprobe'];
+    for (const sibName of siblingNames) {
+      const siblingPath = joinFn(siblingDir, sibName);
+      try {
+        if (existsFn(siblingPath)) return siblingPath;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 3) Common Windows install locations
+  if (isWin) {
+    const localAppData = String(env.LOCALAPPDATA || '').trim();
+    const winCandidates: string[] = [
+      'C:\\ProgramData\\chocolatey\\bin\\ffprobe.exe',
+      'C:\\ffmpeg\\bin\\ffprobe.exe',
+      ...(localAppData
+        ? [path.win32.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffprobe.exe')]
+        : []),
+      'C:\\Program Files\\ffmpeg\\bin\\ffprobe.exe',
+    ];
+    for (const cand of winCandidates) {
+      try {
+        if (existsFn(cand)) return cand;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 4) PATH lookup
+  const fromPath = findExecutableInPath(
+    isWin ? ['ffprobe.exe', 'ffprobe'] : ['ffprobe'],
+    env,
+    platform,
+    existsFn
+  );
+  if (fromPath) return fromPath;
+
+  return 'ffprobe';
+}
 
 function spawnCollectBuffer(
   cmd: string,
   args: string[],
   timeoutMs = 15_000
 ): Promise<{ code: number | null; stdout: Buffer; stderr: string }> {
+  const effectiveCmd =
+    cmd === 'ffprobe'
+      ? resolveFfprobeBinary()
+      : cmd === 'ffmpeg'
+        ? resolveFfmpegBinary()
+        : cmd;
+
   return new Promise((resolve) => {
     let settled = false;
     const stdoutChunks: Buffer[] = [];
@@ -1006,7 +1168,7 @@ function spawnCollectBuffer(
 
     let proc: ChildProcess;
     try {
-      proc = spawn(cmd, args, {
+      proc = spawn(effectiveCmd, args, {
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
         windowsHide: true,
@@ -2320,6 +2482,7 @@ export function auditSfxVisualMismatchDeterministic(params: {
         videoClips: scene.videoClips,
         customSfx: scene.customSfx,
         muteAutoSfx: scene.muteAutoSfx,
+        sfxLocked: scene.sfxLocked,
         sfx: scene.sfx,
         motionSpec: scene.motionSpec as never,
       },
@@ -2439,6 +2602,15 @@ export async function runLocalPreChecks(params: {
   scenes: AuditTimelineScene[];
   targetIndices?: number[];
   projectContext?: string;
+  signal?: AbortSignal;
+  onSceneProgress?: (info: {
+    scannedCount: number;
+    totalScenes: number;
+    sceneIndex: number;
+    orderNumber: number;
+    sceneTitle: string;
+    phase: 'start' | 'done';
+  }) => void;
 }): Promise<QualityAuditIssue[]> {
   const issues: QualityAuditIssue[] = [];
   const indices =
@@ -2476,12 +2648,25 @@ export async function runLocalPreChecks(params: {
     issues.push(...stockAppropriatenessIssues);
   }
 
+  let scannedSoFar = 0;
   for (const sceneIndex of indices) {
+    if (params.signal?.aborted) break;
     const scene = params.scenes[sceneIndex];
-    if (!scene) continue;
+    if (!scene) {
+      scannedSoFar += 1;
+      continue;
+    }
 
     const orderNumber = typeof scene.orderNumber === 'number' ? scene.orderNumber : sceneIndex + 1;
     const sceneTitle = String(scene.cleanTitle || scene.title || `Sahne #${orderNumber}`).trim();
+    params.onSceneProgress?.({
+      scannedCount: scannedSoFar,
+      totalScenes: indices.length,
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      phase: 'start',
+    });
     const target = resolveSceneMediaTarget(params.projectDir, scene, sceneIndex);
 
     // 2.0 v5.0.7: 0-LLM Deterministic Turkish Proper Noun / Spelling Check on scene metadata & motionSpec.data
@@ -2834,6 +3019,16 @@ export async function runLocalPreChecks(params: {
         }
       }
     }
+
+    scannedSoFar += 1;
+    params.onSceneProgress?.({
+      scannedCount: scannedSoFar,
+      totalScenes: indices.length,
+      sceneIndex,
+      orderNumber,
+      sceneTitle,
+      phase: 'done',
+    });
   }
 
   return issues;
@@ -4964,12 +5159,12 @@ const CHAPTER_BLACK_BOUNDARY_TOLERANCE_SEC = 3.5;
 const SEVERE_MIDCLIP_BLACKOUT_MIN_SEC = 1.0;
 
 /**
- * v4.7.6: Scales ffmpeg blackdetect timeout dynamically by video duration (180s..600s)
- * so 21–60 minute 1080p documentaries never abort mid-scan under CPU load.
+ * v4.7.6 + v5.2.4: Scales ffmpeg blackdetect/dead-frame timeout dynamically by video duration (300s..600s)
+ * so 30–60 minute 1080p documentaries never abort mid-scan under CPU load.
  */
 export function computeBlackdetectTimeoutMs(totalDurSec: number): number {
   const safeDur = Number.isFinite(totalDurSec) && totalDurSec > 0 ? totalDurSec : 0;
-  return Math.max(180_000, Math.min(600_000, Math.round(safeDur * 250)));
+  return Math.max(300_000, Math.min(600_000, Math.round(safeDur * 250)));
 }
 
 function formatMmSs(totalSec: number): string {
@@ -5290,6 +5485,16 @@ export async function auditRenderedOutputMp4(params: {
   projectDir?: string;
   mp4Path?: string;
   timeline?: AuditTimelineDocument;
+  probeRunner?: (
+    cmd: string,
+    args: string[],
+    timeoutMs: number
+  ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
+  loudnessRunner?: (
+    cmd: string,
+    args: string[],
+    timeoutMs: number
+  ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
   blackdetectRunner?: (
     cmd: string,
     args: string[],
@@ -5335,9 +5540,12 @@ export async function auditRenderedOutputMp4(params: {
     };
   }
 
-  // 1) ffprobe: video/audio stream durations & A/V sync drift
-  const probeRes = await spawnCollectBuffer(
-    'ffprobe',
+  // 1) ffprobe: video/audio stream durations & A/V sync drift (v5.2.4: Windows binary resolver + 60s timeout + honest diagnostics)
+  const ffprobeBin = resolveFfprobeBinary();
+  const ffmpegBin = resolveFfmpegBinary();
+  const runProbe = params.probeRunner ?? spawnCollectBuffer;
+  const probeRes = await runProbe(
+    ffprobeBin,
     [
       '-v',
       'error',
@@ -5349,18 +5557,29 @@ export async function auditRenderedOutputMp4(params: {
       'json',
       targetPath,
     ],
-    20_000
+    60_000
   );
 
   if (probeRes.code !== 0) {
+    const stderrSummary = String(probeRes.stderr || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 220);
+    const codeLabel = probeRes.code === null ? 'null' : String(probeRes.code);
+    console.warn(
+      `[auditRenderedOutputMp4] ffprobe failed (bin=${ffprobeBin}, code=${codeLabel}, file=${targetPath}): ${stderrSummary || '(stderr boş)'}`
+    );
+    const diagTail = stderrSummary
+      ? `code=${codeLabel} · ${stderrSummary}`
+      : `code=${codeLabel} · bin=${ffprobeBin}`;
     return {
       status: 'skipped',
-      reason: 'ffprobe bu ortamda kullanılamıyor veya MP4 okunamadı.',
+      reason: `ffprobe başarısız oldu (${diagTail}).`,
       filePath: targetPath,
       fileName: path.basename(targetPath),
       fileSizeBytes: stat.size,
       checks: [],
-      summaryTr: 'ffprobe erişilemediği için final MP4 denetimi atlandı.',
+      summaryTr: `Final MP4 ffprobe hatası (${diagTail}).`,
     };
   }
 
@@ -5427,9 +5646,10 @@ export async function auditRenderedOutputMp4(params: {
   let integratedLufs: number | null = null;
   let truePeakDbtp: number | null = null;
   if (typeof audioDurationSec === 'number' && audioDurationSec > 0.05) {
-    const loudTimeoutMs = Math.max(120_000, Math.min(600_000, Math.round((totalDurSec || 0) * 150)));
-    const loudRes = await spawnCollectBuffer(
-      'ffmpeg',
+    const loudTimeoutMs = Math.max(300_000, Math.min(600_000, Math.round((totalDurSec || 0) * 180)));
+    const runLoudness = params.loudnessRunner ?? spawnCollectBuffer;
+    const loudRes = await runLoudness(
+      ffmpegBin,
       [
         '-nostdin',
         '-hide_banner',
@@ -6020,6 +6240,15 @@ export async function runDeterministicPreAudit(params: {
   sfxLibraryDir?: string;
   brandMusicDir?: string;
   checkRenderedOutputMp4?: boolean;
+  signal?: AbortSignal;
+  onSceneProgress?: (info: {
+    scannedCount: number;
+    totalScenes: number;
+    sceneIndex: number;
+    orderNumber: number;
+    sceneTitle: string;
+    phase: 'start' | 'done';
+  }) => void;
 }): Promise<{
   issues: QualityAuditIssue[];
   productionAudit: ProductionAuditSummary;
@@ -6033,6 +6262,8 @@ export async function runDeterministicPreAudit(params: {
     projectDir,
     scenes,
     targetIndices,
+    signal: params.signal,
+    onSceneProgress: params.onSceneProgress,
   });
 
   const extraIssues: QualityAuditIssue[] = [];
@@ -7106,12 +7337,45 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
   const targetIndices = selectTargetSceneIndices(scenes, scope, sceneIndices);
   const startedAt = nowFn();
 
+  const auditMode: 'local' | 'ai' = localOnly ? 'local' : 'ai';
+
   const emitProgress = (patch: Partial<QualityAuditProgress>) => {
     if (!onProgress) return;
+    const totalScenes =
+      typeof patch.totalScenes === 'number'
+        ? patch.totalScenes
+        : typeof patch.total === 'number'
+          ? patch.total
+          : targetIndices.length;
+    const scannedCount =
+      typeof patch.scannedCount === 'number'
+        ? patch.scannedCount
+        : typeof patch.checked === 'number'
+          ? patch.checked
+          : 0;
+    const percent =
+      typeof patch.percent === 'number'
+        ? Math.min(100, Math.max(0, Math.round(patch.percent)))
+        : totalScenes > 0
+          ? Math.min(100, Math.max(0, Math.round((scannedCount / totalScenes) * 100)))
+          : patch.running === false
+            ? 100
+            : 0;
+    const elapsedSec =
+      typeof patch.elapsedSec === 'number'
+        ? Math.max(0, Math.round(patch.elapsedSec))
+        : Math.max(0, Math.round((nowFn() - startedAt) / 1000));
+    const stageLabelTr = patch.stageLabelTr ?? patch.stage;
+
     onProgress({
       running: true,
-      checked: 0,
-      total: targetIndices.length,
+      mode: patch.mode ?? auditMode,
+      checked: scannedCount,
+      total: totalScenes,
+      scannedCount,
+      totalScenes,
+      percent,
+      elapsedSec,
       currentScene: null,
       startedAt,
       etaSec: null,
@@ -7119,6 +7383,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       errorCode: null,
       cancelled: false,
       ...patch,
+      stageLabelTr,
     });
   };
 
@@ -7137,8 +7402,17 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
   emitProgress({
     checked: 0,
     total: targetIndices.length,
-    stage: 'Lokal deterministik ön-tarama ve üretim sağlığı kontrol ediliyor...',
+    scannedCount: 0,
+    totalScenes: targetIndices.length,
+    percent: 0,
+    stage: localOnly
+      ? 'Lokal ön-tarama başlatılıyor (medya, kare ve ses sağlığı)...'
+      : 'Lokal ön-kontroller ve üretim sağlığı taranıyor...',
   });
+
+  let localSceneLastStartMs = nowFn();
+  let avgLocalSceneMs: number | null = null;
+  let lastLocalScannedCount = 0;
 
   const { issues: localIssues, productionAudit } = await runDeterministicPreAudit({
     projectDir,
@@ -7147,9 +7421,61 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
     sfxLibraryDir: options.sfxLibraryDir,
     brandMusicDir: options.brandMusicDir,
     checkRenderedOutputMp4: options.checkRenderedOutputMp4,
+    signal,
+    onSceneProgress: (info) => {
+      if (info.phase === 'start') {
+        localSceneLastStartMs = nowFn();
+        const remaining = Math.max(1, info.totalScenes - info.scannedCount);
+        const etaSec =
+          avgLocalSceneMs !== null
+            ? Math.max(1, Math.round((avgLocalSceneMs * remaining) / 1000))
+            : null;
+        const label = localOnly
+          ? `Lokal ön-tarama: Sahne #${info.orderNumber} taranıyor...`
+          : `Lokal ön-kontrol: Sahne #${info.orderNumber} inceleniyor...`;
+        emitProgress({
+          checked: info.scannedCount,
+          total: info.totalScenes,
+          scannedCount: info.scannedCount,
+          totalScenes: info.totalScenes,
+          currentScene: info.orderNumber,
+          currentSceneTitle: info.sceneTitle,
+          etaSec,
+          stage: label,
+          stageLabelTr: label,
+        });
+      } else {
+        lastLocalScannedCount = info.scannedCount;
+        const elapsedSceneMs = Math.max(50, nowFn() - localSceneLastStartMs);
+        avgLocalSceneMs =
+          avgLocalSceneMs === null
+            ? elapsedSceneMs
+            : avgLocalSceneMs * 0.65 + elapsedSceneMs * 0.35;
+        const remaining = Math.max(0, info.totalScenes - info.scannedCount);
+        const etaSec =
+          remaining === 0
+            ? 0
+            : Math.max(1, Math.round((avgLocalSceneMs * remaining) / 1000));
+        const label = localOnly
+          ? `Lokal ön-tarama: Sahne #${info.orderNumber} tamamlandı (${info.scannedCount}/${info.totalScenes})`
+          : `Lokal ön-kontrol: ${info.scannedCount}/${info.totalScenes} sahne tarandı`;
+        emitProgress({
+          checked: info.scannedCount,
+          total: info.totalScenes,
+          scannedCount: info.scannedCount,
+          totalScenes: info.totalScenes,
+          currentScene: info.orderNumber,
+          currentSceneTitle: info.sceneTitle,
+          etaSec,
+          stage: label,
+          stageLabelTr: label,
+        });
+      }
+    },
   });
 
   if (localOnly) {
+    const wasCancelled = Boolean(signal?.aborted);
     const existingAnchor = await readExistingEraAnchor(projectDir);
     const dedupedLocal = dedupeAndSortIssues(localIssues, previousDismissedById);
     const { kept: mergedIssues, suppressedCount: noiseSuppressedCount } =
@@ -7157,6 +7483,7 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
         issues: dedupedLocal,
         autoHealedKeys,
       });
+    const auditedLocalCount = wasCancelled ? lastLocalScannedCount : targetIndices.length;
     const report: QualityAuditReport = {
       auditedAt: new Date().toISOString(),
       scope,
@@ -7164,13 +7491,20 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
       eraAnchor: existingAnchor,
       stats: computeQualityAuditStats({
         totalScenes: scenes.length,
-        auditedScenes: targetIndices.length,
-        skippedScenesCount: 0,
+        auditedScenes: auditedLocalCount,
+        skippedScenesCount: Math.max(0, targetIndices.length - auditedLocalCount),
         issues: mergedIssues,
       }),
       skippedScenes: [],
       issues: mergedIssues,
       productionAudit,
+      ...(wasCancelled
+        ? {
+            partial: true,
+            stoppedReason: 'Lokal ön-tarama kullanıcı tarafından iptal edildi.',
+            errorCode: 'QA_AUDIT_CANCELLED',
+          }
+        : {}),
       ...(autoHealSummary ? { autoHeal: autoHealSummary } : {}),
       ...(noiseSuppressedCount > 0 ? { noiseSuppressedCount } : {}),
     };
@@ -7184,11 +7518,21 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
 
     emitProgress({
       running: false,
-      checked: targetIndices.length,
+      checked: auditedLocalCount,
       total: targetIndices.length,
+      scannedCount: auditedLocalCount,
+      totalScenes: targetIndices.length,
+      percent: wasCancelled
+        ? targetIndices.length > 0
+          ? Math.round((auditedLocalCount / targetIndices.length) * 100)
+          : 0
+        : 100,
       currentScene: null,
       etaSec: 0,
-      stage: 'Lokal ön-tarama tamamlandı.',
+      cancelled: wasCancelled,
+      errorCode: wasCancelled ? 'QA_AUDIT_CANCELLED' : null,
+      stage: wasCancelled ? 'Lokal ön-tarama iptal edildi.' : 'Lokal ön-tarama tamamlandı.',
+      stageLabelTr: wasCancelled ? 'Lokal ön-tarama iptal edildi.' : 'Lokal ön-tarama tamamlandı.',
     });
 
     return report;
@@ -7710,9 +8054,15 @@ const activeAuditJobs = new Map<string, ActiveQualityAuditJob>();
 export function makeIdleQualityAuditProgress(): QualityAuditProgress {
   return {
     running: false,
+    mode: null,
     checked: 0,
     total: 0,
+    scannedCount: 0,
+    totalScenes: 0,
+    percent: 0,
+    elapsedSec: 0,
     currentScene: null,
+    stageLabelTr: undefined,
     startedAt: null,
     etaSec: null,
     error: null,
@@ -7724,7 +8074,12 @@ export function makeIdleQualityAuditProgress(): QualityAuditProgress {
 export function getQualityAuditProgress(projectSlug: string): QualityAuditProgress {
   const key = String(projectSlug || '').trim().toLowerCase();
   const job = activeAuditJobs.get(key);
-  return job ? { ...job.progress } : makeIdleQualityAuditProgress();
+  if (!job) return makeIdleQualityAuditProgress();
+  const snapshot = { ...job.progress };
+  if (snapshot.running && typeof snapshot.startedAt === 'number') {
+    snapshot.elapsedSec = Math.max(0, Math.round((Date.now() - snapshot.startedAt) / 1000));
+  }
+  return snapshot;
 }
 
 export function cancelQualityAuditJob(projectSlug: string): { cancelled: boolean } {
@@ -7735,6 +8090,7 @@ export function cancelQualityAuditJob(projectSlug: string): { cancelled: boolean
   }
   job.progress.cancelled = true;
   job.progress.stage = 'İptal ediliyor...';
+  job.progress.stageLabelTr = 'İptal ediliyor...';
   job.controller.abort();
   return { cancelled: true };
 }
@@ -7748,21 +8104,29 @@ export function startQualityAuditBackgroundJob(
     return {
       started: false,
       alreadyRunning: true,
-      progress: { ...existing.progress },
+      progress: getQualityAuditProgress(options.projectSlug),
     };
   }
 
   const controller = new AbortController();
+  const mode: 'local' | 'ai' = options.localOnly ? 'local' : 'ai';
+  const initialStage = options.localOnly
+    ? 'Lokal ön-tarama başlatılıyor...'
+    : 'Tam YZ denetimi başlatılıyor...';
   const job: ActiveQualityAuditJob = {
     controller,
     progress: {
       running: true,
+      mode,
       checked: 0,
       total: 0,
+      scannedCount: 0,
+      totalScenes: 0,
+      percent: 0,
+      elapsedSec: 0,
       currentScene: null,
-      stage: options.localOnly
-        ? 'Hızlı lokal ön-tarama başlatılıyor...'
-        : 'YZ Adli Son Kontrol başlatılıyor...',
+      stage: initialStage,
+      stageLabelTr: initialStage,
       startedAt: Date.now(),
       etaSec: null,
       error: null,
@@ -9487,6 +9851,19 @@ export interface RunZeroClickSafeAutoHealParams {
 }
 
 /**
+ * v5.2.4 — Normalizes line endings, trailing horizontal whitespace, and consecutive
+ * blank lines so Auto-Heal NEVER rewrites an already-clean custom_html file or
+ * falsely flips `needsRerender = true` across repeated renders.
+ */
+export function normalizeHtmlForIdempotentDiff(html: string): string {
+  return String(html || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+$/gm, '')
+    .replace(/\n{2,}/g, '\n')
+    .trim();
+}
+
+/**
  * v5.0.0 — Zero-Click Safe Auto-Heal (0 LLM, 100% deterministic, 100% reversible).
  * Runs silently at audit start & before final export WITHOUT asking the user:
  *  1) `custom_html` 3D tilt/warp, foreground blur, early opacity:0 exit & 4-edge safe-box cleanup
@@ -9542,10 +9919,15 @@ export async function runZeroClickSafeAutoHeal(
         (timeline.brandPackaging as Record<string, unknown> | undefined)?.motionThemeId ||
         DEFAULT_MOTION_THEME_ID
     );
+  const resolvedCulturalMotif = String(
+    (timeline as unknown as Record<string, unknown>).culturalMotif ||
+      (timeline.brandPackaging as Record<string, unknown> | undefined)?.culturalMotif ||
+      'classic'
+  );
 
   // -------------------------------------------------------------------------
   // 1) custom_html deterministic 2D sharpness / warp / blur / early-opacity / safe-box heal
-  //    (brand_intro.html & brand_outro.html strictly excluded)
+  //    (brand_intro.html & brand_outro.html strictly excluded; v5.2.4 idempotent diff shield)
   // -------------------------------------------------------------------------
   const htmlMutations: Array<{
     sceneIndex: number;
@@ -9593,10 +9975,20 @@ export async function runZeroClickSafeAutoHeal(
     }
     if (!origHtml) continue;
 
-    const sharpenedBase = rethemeAndSharpenCustomHtml(origHtml, resolvedThemeId, tplName);
+    const sharpenedBase = rethemeAndSharpenCustomHtml(
+      origHtml,
+      resolvedThemeId,
+      tplName,
+      resolvedCulturalMotif
+    );
     const properNounHtmlRes = sanitizeHtmlVisibleTurkishProperNouns(sharpenedBase || origHtml);
     const sharpened = properNounHtmlRes.text;
-    if (sharpened && sharpened !== origHtml) {
+    // v5.2.4: Idempotent normalized diff check — NEVER rewrite disk or bump needsRerender/healedCount
+    // when the HTML is already clean/normalized (fixes #47/#109 infinite Auto-Heal loop).
+    if (
+      sharpened &&
+      normalizeHtmlForIdempotentDiff(origHtml) !== normalizeHtmlForIdempotentDiff(sharpened)
+    ) {
       htmlMutations.push({
         sceneIndex,
         orderNumber,

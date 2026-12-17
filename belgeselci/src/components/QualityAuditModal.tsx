@@ -11,13 +11,13 @@ import {
   Loader2,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Square,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react';
 import {
   ChapterTitleEntry,
@@ -45,6 +45,7 @@ import {
   formatQualityAuditReportForClipboard,
   getQualityAuditStatusSummary,
 } from '../utils/qualityAuditFormat';
+import { notifyError, notifySuccess } from '../utils/soundNotifier';
 
 interface QualityAuditModalProps {
   open: boolean;
@@ -105,12 +106,12 @@ const CATEGORY_META: Record<
   },
 };
 
-function formatEtaLabel(etaSec: number | null | undefined): string {
-  if (typeof etaSec !== 'number' || !Number.isFinite(etaSec) || etaSec <= 0) return '';
-  if (etaSec < 60) return `~${Math.round(etaSec)} sn`;
-  const mins = Math.floor(etaSec / 60);
-  const secs = Math.round(etaSec % 60);
-  return secs > 0 ? `~${mins} dk ${secs} sn` : `~${mins} dk`;
+function formatMmSs(totalSec: number | null | undefined): string {
+  if (typeof totalSec !== 'number' || !Number.isFinite(totalSec) || totalSec < 0) return '00:00';
+  const rounded = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
@@ -126,7 +127,7 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   const [eraAnchor, setEraAnchor] = useState<EraAnchorSheet | null>(null);
   const [progress, setProgress] = useState<QualityAuditProgress | null>(null);
   const [isLoadingState, setIsLoadingState] = useState(false);
-  const [isStarting, setIsStarting] = useState(false);
+  const [startingMode, setStartingMode] = useState<'ai' | 'local' | null>(null);
   const [isCancelling, setIsCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [scope, setScope] = useState<QualityAuditScope>('all');
@@ -143,6 +144,8 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
 
   const pollTimerRef = useRef<number | null>(null);
   const copyFeedbackTimerRef = useRef<number | null>(null);
+  const wasRunningRef = useRef(false);
+  const lastActiveModeRef = useRef<'ai' | 'local'>('ai');
 
   useEffect(() => {
     return () => {
@@ -168,9 +171,30 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       setEraAnchor(state.eraAnchor || state.report?.eraAnchor || null);
       setProgress(state.progress);
       onReportChange?.(state.report);
-      if (!state.progress.running) {
+      if (state.progress.running) {
+        wasRunningRef.current = true;
+        lastActiveModeRef.current = state.progress.mode === 'local' ? 'local' : 'ai';
+      } else {
         stopPolling();
         setIsCancelling(false);
+        if (wasRunningRef.current) {
+          wasRunningRef.current = false;
+          const modeLabel =
+            (state.progress.mode || lastActiveModeRef.current) === 'local'
+              ? 'Lokal Ön-Tarama'
+              : 'Tam YZ Denetim';
+          if (state.progress.error) {
+            notifyError(`${modeLabel} Hata ile Durdu`, state.progress.error);
+          } else if (!state.progress.cancelled) {
+            const totalFound = state.report?.issues?.filter((i) => !i.dismissed).length ?? 0;
+            notifySuccess(
+              `${modeLabel} Tamamlandı`,
+              totalFound === 0
+                ? 'Tüm sahneler temiz geçti (0 aktif bulgu).'
+                : `${totalFound} aktif bulgu tespit edildi.`
+            );
+          }
+        }
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Denetim durumu okunamadı.');
@@ -229,6 +253,11 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
   }, [open, onClose]);
 
   const isRunning = Boolean(progress?.running);
+  const activeAuditMode: 'ai' | 'local' | null = isRunning
+    ? progress?.mode === 'local'
+      ? 'local'
+      : 'ai'
+    : startingMode;
 
   const handleStart = async (localOnly: boolean) => {
     const slug = projectSlug.trim();
@@ -236,8 +265,10 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
       setActionError('Önce projeyi kaydedin (proje klasörü gerekli).');
       return;
     }
+    const mode: 'ai' | 'local' = localOnly ? 'local' : 'ai';
     setActionError(null);
-    setIsStarting(true);
+    setStartingMode(mode);
+    lastActiveModeRef.current = mode;
     try {
       const res = await startQualityAudit(slug, editorSettings, {
         scope,
@@ -253,14 +284,21 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
         setEraAnchor(res.eraAnchor);
       }
       if (res.progress?.running) {
+        wasRunningRef.current = true;
         startPolling();
       } else {
         await refreshState();
+        notifySuccess(
+          localOnly ? 'Lokal Ön-Tarama Tamamlandı' : 'Tam YZ Denetim Tamamlandı',
+          'Son kontrol raporu hazır.'
+        );
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Denetim başlatılamadı.');
+      const msg = err instanceof Error ? err.message : 'Denetim başlatılamadı.';
+      setActionError(msg);
+      notifyError('Denetim Başlatılamadı', msg);
     } finally {
-      setIsStarting(false);
+      setStartingMode(null);
     }
   };
 
@@ -311,10 +349,16 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
     });
   }, [report, showDismissed]);
 
+  const scannedCount = progress?.scannedCount ?? progress?.checked ?? 0;
+  const totalScenesCount = progress?.totalScenes || progress?.total || scenes.length;
   const progressPct = useMemo(() => {
-    if (!progress || !progress.total) return 0;
-    return Math.min(100, Math.max(0, Math.round((progress.checked / progress.total) * 100)));
-  }, [progress]);
+    if (!progress) return 0;
+    if (typeof progress.percent === 'number' && Number.isFinite(progress.percent)) {
+      return Math.min(100, Math.max(0, Math.round(progress.percent)));
+    }
+    if (!totalScenesCount) return 0;
+    return Math.min(100, Math.max(0, Math.round((scannedCount / totalScenesCount) * 100)));
+  }, [progress, scannedCount, totalScenesCount]);
 
   const handleClearReport = async () => {
     const slug = projectSlug.trim();
@@ -531,26 +575,32 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={isRunning || isStarting || !projectSlug.trim() || scenes.length === 0}
+              data-testid="qa-start-ai-btn"
+              disabled={activeAuditMode !== null || !projectSlug.trim() || scenes.length === 0}
               onClick={() => void handleStart(false)}
               className="flex items-center gap-1.5 rounded-lg bg-[#D99B26] px-3.5 py-2 text-xs font-bold text-[#0B0F17] transition-colors hover:bg-[#E5AA38] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              {isRunning || isStarting ? (
+              {activeAuditMode === 'ai' ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              <span>🕵️ Tam YZ + Lokal Denetim</span>
+              <span>🕵️ Tam YZ Denetim</span>
             </button>
 
             <button
               type="button"
-              disabled={isRunning || isStarting || !projectSlug.trim() || scenes.length === 0}
+              data-testid="qa-start-local-btn"
+              disabled={activeAuditMode !== null || !projectSlug.trim() || scenes.length === 0}
               onClick={() => void handleStart(true)}
               className="flex items-center gap-1.5 rounded-lg border border-emerald-400/40 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <Zap className="h-3.5 w-3.5 text-emerald-300" />
-              <span>⚡ Hızlı Lokal Ön-Tarama (0 Kota)</span>
+              {activeAuditMode === 'local' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+              ) : (
+                <Search className="h-3.5 w-3.5 text-emerald-300" />
+              )}
+              <span>🔍 Lokal Ön-Tarama (0 Kota)</span>
             </button>
 
             {isRunning && (
@@ -594,30 +644,58 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
           </div>
         </div>
 
-        {/* Live Progress Strip */}
+        {/* Live Progress Strip (v5.2.4: %, scanned/total, Elapsed & ETA) */}
         {isRunning && progress && (
-          <div className="space-y-2 border-b border-amber-400/20 bg-amber-950/20 px-5 py-3">
+          <div
+            data-testid="qa-live-progress"
+            className={`space-y-2 border-b px-5 py-3 ${
+              activeAuditMode === 'local'
+                ? 'border-emerald-400/25 bg-emerald-950/25'
+                : 'border-amber-400/25 bg-amber-950/20'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex min-w-0 items-center gap-2 text-amber-100">
-                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#D99B26]" />
+              <div className="flex min-w-0 items-center gap-2 text-[#F1F5F9]">
+                <Loader2
+                  className={`h-3.5 w-3.5 shrink-0 animate-spin ${
+                    activeAuditMode === 'local' ? 'text-emerald-300' : 'text-[#D99B26]'
+                  }`}
+                />
                 <span className="truncate font-medium">
-                  {progress.stage || 'Adli denetim sürüyor...'}
+                  {progress.stageLabelTr ||
+                    progress.stage ||
+                    (activeAuditMode === 'local'
+                      ? 'Lokal ön-tarama sürüyor...'
+                      : 'Tam YZ denetimi sürüyor...')}
                 </span>
               </div>
-              <div className="flex items-center gap-2.5 font-mono text-[11px] text-amber-200">
-                <span>
-                  {progress.checked}/{progress.total || scenes.length} sahne
+              <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px] text-[#E2E8F0]">
+                <span className="font-semibold">
+                  {scannedCount}/{totalScenesCount} sahne
                 </span>
-                <span>%{progressPct}</span>
-                {formatEtaLabel(progress.etaSec) && (
-                  <span className="text-amber-300/80">{formatEtaLabel(progress.etaSec)}</span>
-                )}
+                <span
+                  className={`font-bold ${
+                    activeAuditMode === 'local' ? 'text-emerald-300' : 'text-[#FDE68A]'
+                  }`}
+                >
+                  %{progressPct}
+                </span>
+                <span className="text-[#CBD5E1]">
+                  Geçen: {formatMmSs(progress.elapsedSec ?? (progress.startedAt ? (Date.now() - progress.startedAt) / 1000 : 0))}
+                  {' · '}
+                  Kalan:{' '}
+                  {typeof progress.etaSec === 'number' && progress.etaSec > 0
+                    ? `~${formatMmSs(progress.etaSec)}`
+                    : 'hesaplanıyor...'}
+                </span>
               </div>
             </div>
-            <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+            <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
               <div
-                className="h-full rounded-full bg-[#D99B26] transition-all duration-300"
-                style={{ width: `${Math.max(4, progressPct)}%` }}
+                className={`h-full rounded-full transition-all duration-300 ${
+                  activeAuditMode === 'local' ? 'bg-emerald-400' : 'bg-[#D99B26]'
+                }`}
+                style={{ width: `${Math.max(3, progressPct)}%` }}
               />
             </div>
           </div>
@@ -654,8 +732,8 @@ export const QualityAuditModal: React.FC<QualityAuditModalProps> = ({
                 Henüz Adli Son Kontrol Yapılmadı
               </h3>
               <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[#94A3B8]">
-                Final render öncesinde 0 kotalı <strong>Hızlı Lokal Ön-Tarama</strong> ile eksik medya, İngilizce etiket ve boş kareleri anında bulabilir veya{' '}
-                <strong>Tam YZ + Lokal Denetim</strong> ile dönem anakronizmlerini kare kare tarayabilirsiniz.
+                Final render öncesinde 0 kotalı <strong>Lokal Ön-Tarama (0 Kota)</strong> ile eksik medya, İngilizce etiket ve boş kareleri tarayabilir veya{' '}
+                <strong>Tam YZ Denetim</strong> ile dönem anakronizmlerini kare kare inceleyebilirsiniz.
               </p>
             </div>
           ) : (

@@ -183,9 +183,10 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
     (scene.motionSpec?.data as Record<string, unknown> | undefined)?.atmosphere
   );
 
+  // v5.2.4: All 6 cinematic visual effects are freely selectable on ALL scene types (including motion_graphic/custom_html)
   const activeFlatList = useMemo<ActiveFlatVfxItem[]>(
-    () => (isMotion ? [] : buildActiveFlatVfxList(scene)),
-    [scene, isMotion]
+    () => buildActiveFlatVfxList(scene),
+    [scene]
   );
 
   const activeProfileSet = useMemo(() => {
@@ -308,68 +309,56 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
     }
   };
 
-  // Sahne kartındaki Mor/Menekşe VFX rozeti (v5.1.4 çoklu efekt uyumlu)
+  // Sahne kartındaki Mor/Menekşe VFX rozeti (v5.2.4: tüm sahne tiplerinde 6 efekt birleşik)
   let badgeText = '🚫 Görsel: Yok';
   let badgeTitle = 'Sahne görsel efektlerini (Multi-VFX) görüntüle, önizle, ekle veya kaldır';
   let badgeClass =
     'border-white/[0.08] bg-transparent text-[#64748B] hover:border-violet-400/35 hover:text-violet-200';
 
-  if (isMotion) {
-    const opt =
-      MOTION_ATMOSPHERE_OPTIONS.find((o) => o.id === currentMotionAtmo) ||
-      MOTION_ATMOSPHERE_OPTIONS[0];
-    if (currentMotionAtmo === 'none') {
-      badgeText = '🚫 Görsel: Yok';
-      badgeTitle = 'Animasyon sahnesinde görsel atmosfer katmanı kapalı — düzenlemek için tıklayın';
-      badgeClass =
-        'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200';
-    } else if (currentMotionAtmo !== 'auto') {
+  if (activeCount === 0) {
+    if (isMotion && currentMotionAtmo !== 'auto' && currentMotionAtmo !== 'none') {
+      const opt =
+        MOTION_ATMOSPHERE_OPTIONS.find((o) => o.id === currentMotionAtmo) ||
+        MOTION_ATMOSPHERE_OPTIONS[0];
       badgeText = `${opt.emoji} Görsel: ${opt.labelTr}`;
-      badgeTitle = `Manuel Animasyon Görsel Efekti: ${opt.labelTr} — değiştirmek veya önizlemek için tıklayın`;
+      badgeTitle = `Animasyon Atmosferi: ${opt.labelTr} — 6 görsel efektten eklemek veya düzenlemek için tıklayın`;
       badgeClass =
         'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:border-amber-400/75 hover:bg-amber-500/25';
     } else {
-      badgeText = '✨ Görsel (Oto): Atmosfer';
-      badgeTitle = 'Animasyon şablonu otomatik görsel atmosfer kullanır — değiştirmek veya kapatmak için tıklayın';
-      badgeClass =
-        'border-violet-400/45 bg-violet-500/14 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/24';
-    }
-  } else {
-    if (activeCount === 0) {
       badgeText = '🚫 Görsel: Yok';
       badgeTitle =
         scene.atmosphereFxOverride === 'none'
-          ? 'Bu sahnede görsel Atmosfer VFX kapalı — efekt eklemek için tıklayın'
-          : 'Bu sahnede aktif görsel efekt yok — efekt eklemek için tıklayın';
+          ? 'Bu sahnede görsel Atmosfer VFX kapalı — 6 efektten eklemek için tıklayın'
+          : 'Bu sahnede aktif görsel efekt yok — 6 efektten eklemek için tıklayın';
       badgeClass =
         scene.atmosphereFxOverride === 'none'
           ? 'border-white/[0.12] bg-white/[0.04] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200'
           : 'border-white/[0.08] bg-transparent text-[#64748B] hover:border-violet-400/35 hover:text-violet-200';
-    } else if (activeCount === 1) {
-      const first = activeFlatList[0];
-      const meta = ATMOSPHERE_VFX_LABEL_MAP[first.profile];
-      if (first.isAuto) {
-        badgeText = `${meta.emoji} Görsel (Oto): ${meta.shortLabelTr}`;
-        badgeTitle = `Otomatik Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Genel ayar kapalı olduğu için pasif)' : ''} — üstüne efekt eklemek, önizlemek veya kaldırmak için tıklayın`;
-        badgeClass =
-          atmosphereFxMode === 'off'
-            ? 'border-white/[0.1] bg-white/[0.03] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200'
-            : 'border-violet-400/45 bg-violet-500/14 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/24';
-      } else {
-        badgeText = `${meta.emoji} Görsel: ${meta.shortLabelTr}`;
-        badgeTitle = `Manuel Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — üstüne efekt eklemek, önizlemek veya kaldırmak için tıklayın`;
-        badgeClass =
-          'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:border-amber-400/75 hover:bg-amber-500/25';
-      }
-    } else {
-      const joinedNames = activeFlatList
-        .map((entry) => ATMOSPHERE_VFX_LABEL_MAP[entry.profile].shortLabelTr)
-        .join(' + ');
-      badgeText = `✨ Görsel (${activeCount}): ${joinedNames}`;
-      badgeTitle = `Çoklu Görsel Efekt (${activeCount} katman): ${joinedNames}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — düzenlemek veya canlı önizlemek için tıklayın`;
-      badgeClass =
-        'border-violet-400/60 bg-violet-500/20 text-violet-100 hover:border-violet-300/80 hover:bg-violet-500/30';
     }
+  } else if (activeCount === 1) {
+    const first = activeFlatList[0];
+    const meta = ATMOSPHERE_VFX_LABEL_MAP[first.profile];
+    if (first.isAuto) {
+      badgeText = `${meta.emoji} Görsel (Oto): ${meta.shortLabelTr}`;
+      badgeTitle = `Otomatik Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Genel ayar kapalı olduğu için pasif)' : ''} — üstüne efekt eklemek, önizlemek veya kaldırmak için tıklayın`;
+      badgeClass =
+        atmosphereFxMode === 'off'
+          ? 'border-white/[0.1] bg-white/[0.03] text-[#94A3B8] hover:border-violet-400/35 hover:text-violet-200'
+          : 'border-violet-400/45 bg-violet-500/14 text-violet-200 hover:border-violet-400/70 hover:bg-violet-500/24';
+    } else {
+      badgeText = `${meta.emoji} Görsel: ${meta.shortLabelTr}`;
+      badgeTitle = `Manuel Görsel Efekt (VFX): ${meta.labelTr}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — üstüne efekt eklemek, önizlemek veya kaldırmak için tıklayın`;
+      badgeClass =
+        'border-amber-400/50 bg-amber-500/15 text-amber-200 hover:border-amber-400/75 hover:bg-amber-500/25';
+    }
+  } else {
+    const joinedNames = activeFlatList
+      .map((entry) => ATMOSPHERE_VFX_LABEL_MAP[entry.profile].shortLabelTr)
+      .join(' + ');
+    badgeText = `✨ Görsel (${activeCount}): ${joinedNames}`;
+    badgeTitle = `Çoklu Görsel Efekt (${activeCount} katman): ${joinedNames}${atmosphereFxMode === 'off' ? ' (Not: Genel Atmosfer VFX kapalı)' : ''} — düzenlemek veya canlı önizlemek için tıklayın`;
+    badgeClass =
+      'border-violet-400/60 bg-violet-500/20 text-violet-100 hover:border-violet-300/80 hover:bg-violet-500/30';
   }
 
   return (
@@ -423,23 +412,36 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#F1F5F9]">
               <Sparkles className="h-3.5 w-3.5 text-violet-300" />
-              <span>
-                Sahne #{scene.orderNumber} · {isMotion ? 'Animasyon Atmosferi' : 'Görsel Efektler'}
-              </span>
+              <span>Sahne #{scene.orderNumber} · Görsel Efektler</span>
             </span>
-            <button
-              type="button"
-              aria-label="Kapat"
-              onClick={() => setOpen(false)}
-              className="rounded-md p-0.5 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#E2E8F0]"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1">
+              {isMotion && onPreviewAnimation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onPreviewAnimation();
+                  }}
+                  title="Animasyon çıktısını önizle"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-violet-400/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-100 transition-all hover:border-violet-400/75 hover:bg-violet-500/25"
+                >
+                  <Eye className="h-3 w-3" />
+                  <span>Animasyon</span>
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Kapat"
+                onClick={() => setOpen(false)}
+                className="rounded-md p-0.5 text-[#64748B] transition-colors hover:bg-white/[0.06] hover:text-[#E2E8F0]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
 
-          {!isMotion ? (
-            <>
-              {/* Bölüm 1 — Aktif Görsel Efektler (Tek Düz Liste) */}
+          <>
+              {/* Bölüm 1 — Aktif Görsel Efektler (Tek Düz Liste — Tüm Sahne Türlerinde) */}
               <div
                 data-testid={`scene-active-vfx-list-${scene.id}`}
                 className="mb-3 rounded-lg border border-white/[0.08] bg-[#0B0F17]/85 p-2"
@@ -621,102 +623,37 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
                   <span>↺ Otomatiğe Sıfırla</span>
                 </button>
               </div>
-            </>
-          ) : (
-            <>
-              <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17]/80 px-2.5 py-2 text-[11px]">
-                <div className="text-[#94A3B8]">
-                  <span className="font-semibold text-violet-200">
-                    {MOTION_ATMOSPHERE_OPTIONS.find((o) => o.id === currentMotionAtmo)?.emoji}{' '}
-                    {MOTION_ATMOSPHERE_OPTIONS.find((o) => o.id === currentMotionAtmo)?.labelTr}
-                  </span>
-                  <p className="mt-0.5 text-[10px]">
-                    Değişiklik animasyon parmak izini günceller.
-                  </p>
+              {isMotion && onChangeMotionAtmosphere && (
+                <div className="mt-2.5 border-t border-white/[0.07] pt-2">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[10px] font-semibold text-[#94A3B8]">
+                      Şablon İçi Atmosfer (Opsiyonel)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {MOTION_ATMOSPHERE_OPTIONS.map((opt) => {
+                      const isSel = currentMotionAtmo === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onChangeMotionAtmosphere(opt.id)}
+                          className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                            isSel
+                              ? 'border-violet-400/60 bg-violet-500/20 text-violet-100'
+                              : 'border-white/[0.08] bg-[#0B0F17]/75 text-[#94A3B8] hover:border-white/[0.2] hover:text-[#E2E8F0]'
+                          }`}
+                        >
+                          <span>{opt.emoji}</span>
+                          <span>{opt.labelTr}</span>
+                          {isSel && <Check className="h-2.5 w-2.5" />}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                {onPreviewAnimation && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onPreviewAnimation();
-                    }}
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-violet-400/45 bg-violet-500/15 px-2 py-1 text-[10.5px] font-semibold text-violet-100 transition-all hover:border-violet-400/75 hover:bg-violet-500/25 active:scale-[0.98]"
-                  >
-                    <Eye className="h-3 w-3" />
-                    Önizle
-                  </button>
-                )}
-              </div>
-
-              <div className="mb-2.5 space-y-1">
-                {MOTION_ATMOSPHERE_OPTIONS.filter((o) => o.id !== 'auto' && o.id !== 'none').map((opt) => {
-                  const isSelected = currentMotionAtmo === opt.id;
-                  return (
-                    <div
-                      key={opt.id}
-                      className={`flex items-center justify-between gap-1.5 rounded-lg border px-1.5 py-1 transition-colors ${
-                        isSelected
-                          ? 'border-violet-400/50 bg-violet-500/16'
-                          : 'border-white/[0.07] bg-[#0B0F17]/75 hover:border-white/[0.18]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onChangeMotionAtmosphere?.(opt.id);
-                          setOpen(false);
-                        }}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded px-1 py-0.5 text-left"
-                      >
-                        <span className="text-sm leading-none">{opt.emoji}</span>
-                        <span className="truncate text-[11.5px] font-medium text-[#F1F5F9]">
-                          {opt.labelTr}
-                        </span>
-                        {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-violet-200" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setOpen(false);
-                          onPreviewVfx(opt.previewVfxProfile);
-                        }}
-                        title={`${opt.labelTr} atmosferini 16:9 canlı önizle`}
-                        className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1 text-[10px] font-semibold text-[#E2E8F0] transition-all hover:border-violet-400/60 hover:bg-violet-500/20 hover:text-violet-100 active:scale-[0.97]"
-                      >
-                        <Eye className="h-3 w-3" />
-                        <span>Önizle</span>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center justify-between gap-2 border-t border-white/[0.08] pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onChangeMotionAtmosphere?.('none');
-                    setOpen(false);
-                  }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.05] px-2 py-1 text-[10.5px] font-medium text-[#CBD5E1] transition-all hover:border-rose-400/45 hover:bg-rose-500/15 hover:text-rose-100 active:scale-[0.98]"
-                >
-                  <span>🚫 Kapat</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onChangeMotionAtmosphere?.('auto');
-                    setOpen(false);
-                  }}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/[0.12] bg-white/[0.05] px-2 py-1 text-[10.5px] font-medium text-[#CBD5E1] transition-all hover:border-violet-400/45 hover:bg-violet-500/15 hover:text-violet-100 active:scale-[0.98]"
-                >
-                  <span>↺ Otomatik</span>
-                </button>
-              </div>
-            </>
-          )}
+              )}
+          </>
         </div>,
           (document.fullscreenElement as HTMLElement | null) || document.body
         )}

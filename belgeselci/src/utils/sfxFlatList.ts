@@ -22,7 +22,16 @@ export const MAX_ACTIVE_FLAT_SFX = 1 + MAX_SCENE_EXTRA_SFX; // 4
 export const FLAT_SFX_MIN_DB = -40;
 export const FLAT_SFX_MAX_DB = 0;
 export const FLAT_SFX_DEFAULT_CUSTOM_DB = -18;
+export const FLAT_SFX_DEFAULT_CELESTIAL_DB = -22;
 export const FLAT_SFX_DEFAULT_AUTO_DB = -14;
+
+function getDefaultDbForFlatSfxPath(relPath: string): number {
+  const key = normalizeFlatSfxPathKey(relPath);
+  if (key.startsWith('celestial_voice/') || key.includes('celestial_sky_echo')) {
+    return FLAT_SFX_DEFAULT_CELESTIAL_DB;
+  }
+  return FLAT_SFX_DEFAULT_CUSTOM_DB;
+}
 
 export interface ActiveFlatSfxItem {
   /** `sfx-library/` içi göreli yol (ör. `ambience/rain.mp3`, `thunder_lightning/thunder_crack_rumble.mp3`) */
@@ -122,9 +131,10 @@ export function buildActiveFlatSfxList(
         const baseName = getBaseFilename(customPath);
         const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, customPath, baseName);
         const customDb = finiteOrUndefined(scene.customSfx?.volumeDb);
+        const pathFallbackDb = getDefaultDbForFlatSfxPath(customPath);
         const volDb = clampFlatSfxDb(
-          sceneVolumeOverrideDb ?? customDb ?? userDefDb ?? savedDefDb ?? FLAT_SFX_DEFAULT_CUSTOM_DB,
-          FLAT_SFX_DEFAULT_CUSTOM_DB
+          sceneVolumeOverrideDb ?? customDb ?? userDefDb ?? savedDefDb ?? pathFallbackDb,
+          pathFallbackDb
         );
         seenKeys.add(key);
         items.push({
@@ -193,9 +203,10 @@ export function buildActiveFlatSfxList(
         if (key) {
           const baseName = getBaseFilename(plannedPath);
           const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, plannedPath, baseName);
+          const pathFallbackDb = getDefaultDbForFlatSfxPath(plannedPath);
           const volDb = clampFlatSfxDb(
-            sceneVolumeOverrideDb ?? userDefDb ?? savedDefDb ?? FLAT_SFX_DEFAULT_CUSTOM_DB,
-            FLAT_SFX_DEFAULT_CUSTOM_DB
+            sceneVolumeOverrideDb ?? userDefDb ?? savedDefDb ?? pathFallbackDb,
+            pathFallbackDb
           );
           seenKeys.add(key);
           items.push({
@@ -221,9 +232,10 @@ export function buildActiveFlatSfxList(
       seenKeys.add(key);
       const baseName = getBaseFilename(cleanPath);
       const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, cleanPath, baseName);
+      const pathFallbackDb = getDefaultDbForFlatSfxPath(cleanPath);
       const volDb = clampFlatSfxDb(
-        finiteOrUndefined(extra.volumeDb) ?? userDefDb ?? FLAT_SFX_DEFAULT_CUSTOM_DB,
-        FLAT_SFX_DEFAULT_CUSTOM_DB
+        finiteOrUndefined(extra.volumeDb) ?? userDefDb ?? pathFallbackDb,
+        pathFallbackDb
       );
       items.push({
         path: cleanPath,
@@ -257,7 +269,8 @@ export function appendLibraryItemToFlatSfxList(
   }
   const baseName = item.name?.trim() || getBaseFilename(cleanPath);
   const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, cleanPath, baseName);
-  const initialDb = clampFlatSfxDb(userDefDb ?? FLAT_SFX_DEFAULT_CUSTOM_DB, FLAT_SFX_DEFAULT_CUSTOM_DB);
+  const pathFallbackDb = getDefaultDbForFlatSfxPath(cleanPath);
+  const initialDb = clampFlatSfxDb(userDefDb ?? pathFallbackDb, pathFallbackDb);
   return [
     ...currentList,
     {
@@ -293,7 +306,8 @@ export function serializeFlatSfxListToScenePatch(
       if (!key || seen.has(key)) continue;
       seen.add(key);
 
-      const db = clampFlatSfxDb(raw.volumeDb, FLAT_SFX_DEFAULT_CUSTOM_DB);
+      const pathFallbackDb = getDefaultDbForFlatSfxPath(cleanPath);
+      const db = clampFlatSfxDb(raw.volumeDb, pathFallbackDb);
       const label =
         typeof raw.label === 'string' && raw.label.trim()
           ? raw.label.trim()

@@ -24,7 +24,7 @@ import unicodedata
 # Public Constants & Configuration
 # ---------------------------------------------------------------------------
 
-FX_CACHE_VERSION = "v501"
+FX_CACHE_VERSION = "v524"
 FX_WIDTH = 960
 FX_HEIGHT = 540
 FX_FPS = 30
@@ -107,18 +107,18 @@ EXCLUDED_VISUAL_TEMPLATES: frozenset[str] = frozenset({
 
 REAL_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".flac"})
 
-# v5.0.1 Calibrated cinema screen-blend opacities: clearly perceptible & atmospheric without fatiguing or washing out
+# v5.2.4 Calibrated cinema screen-blend opacities: H.264 5 Mbps resilient & clearly visible without fatiguing or washing out
 PROFILE_OPACITY: dict[str, dict[str, float]] = {
-    "lightning": {"subtle": 0.42, "vivid": 0.62},
-    "rain": {"subtle": 0.34, "vivid": 0.52},
-    "smoke": {"subtle": 0.28, "vivid": 0.44},
-    "embers": {"subtle": 0.34, "vivid": 0.52},
-    "mist_wind": {"subtle": 0.26, "vivid": 0.42},
-    "god_rays": {"subtle": 0.28, "vivid": 0.44},
+    "lightning": {"subtle": 0.50, "vivid": 0.72},
+    "rain": {"subtle": 0.56, "vivid": 0.82},
+    "smoke": {"subtle": 0.30, "vivid": 0.46},
+    "embers": {"subtle": 0.36, "vivid": 0.54},
+    "mist_wind": {"subtle": 0.28, "vivid": 0.44},
+    "god_rays": {"subtle": 0.34, "vivid": 0.52},
     "fire": {"subtle": 0.24, "vivid": 0.38},
     "temple": {"subtle": 0.22, "vivid": 0.35},
     "wind": {"subtle": 0.20, "vivid": 0.32},
-    "storm": {"subtle": 0.36, "vivid": 0.54},
+    "storm": {"subtle": 0.48, "vivid": 0.72},
     "sea": {"subtle": 0.16, "vivid": 0.26},
     "river": {"subtle": 0.16, "vivid": 0.26},
 }
@@ -404,6 +404,23 @@ def is_excluded_atmosphere_scene(scene: dict | None) -> bool:
     return False
 
 
+def is_brand_packaging_scene(scene: dict | None) -> bool:
+    """Returns True strictly for brand intro/outro packaging scenes that must never get VFX overlays."""
+    for d in _iter_scene_dicts(scene):
+        if bool(d.get("is_brand")):
+            return True
+        for key in ("template", "visualType", "visual_type", "mediaType", "media_type", "fit_strategy", "fitStrategy"):
+            val = d.get(key)
+            if isinstance(val, str) and val.strip().lower() in ("brand_intro", "brand_outro"):
+                return True
+        ms = d.get("motionSpec")
+        if isinstance(ms, dict):
+            tmpl = str(ms.get("template") or "").strip().lower()
+            if tmpl in ("brand_intro", "brand_outro"):
+                return True
+    return False
+
+
 def _normalize_filename_tokens(raw_name: str) -> str:
     """Extracts human-readable tokens from a relative filename/label (e.g. `media/04_night_torch.png`)."""
     s = str(raw_name or "").strip()
@@ -624,10 +641,28 @@ def get_scene_atmosphere_fx_layers(scene: dict | None) -> list[str] | None:
     return None
 
 
+def is_scene_effects_confidence_rejected(scene: dict | None) -> bool:
+    """
+    v5.2.3: Returns True when the planner explicitly marked `effectsConfidence` as
+    `'medium'` or `'low'` (only `'high'` or omitted passes the 100%-certainty shield).
+    """
+    for d in _iter_scene_dicts(scene):
+        for key in ("effectsConfidence", "effects_confidence"):
+            raw = d.get(key)
+            if isinstance(raw, str) and raw.strip():
+                norm = raw.strip().lower()
+                if norm in ("low", "medium"):
+                    return True
+    return False
+
+
 def get_scene_planned_visual_fx(scene: dict | None) -> list[str]:
     """
-    v5.2.0: Extracts explicit `plannedVisualFx` / `planned_visual_fx` profiles (max 3).
+    v5.2.0 + v5.2.3: Extracts explicit `plannedVisualFx` / `planned_visual_fx` profiles (max 3).
+    Returns `[]` if `effectsConfidence` is `'medium'` or `'low'`.
     """
+    if is_scene_effects_confidence_rejected(scene):
+        return []
     for d in _iter_scene_dicts(scene):
         for key in ("plannedVisualFx", "planned_visual_fx"):
             raw = d.get(key)
@@ -652,24 +687,31 @@ def resolve_scene_atmosphere_fx_profiles(
     scene: dict | None,
     intensity: str = "subtle",
     strict_planned_only: bool = True,
+    allow_explicit_on_motion: bool = False,
 ) -> list[str]:
     """
-    v5.2.0: Resolves ALL simultaneous visual Atmosphere VFX profiles (max 3) for a scene.
+    v5.2.4: Resolves ALL simultaneous visual Atmosphere VFX profiles (max 3) for a scene.
     Strict priority (`strict_planned_only=True` default):
       1. Global `intensity == 'off'` -> `[]`
-      2. Excluded infographic/custom HTML/brand template -> `[]`
-      3. Non-empty `atmosphereFxLayers` -> deduplicated valid `VISUAL_FX_PROFILES` (max 3)
-      4. `atmosphereFxOverride == 'none' | 'off'` (with no layers) -> `[]` (blocks all auto-detection)
-      5. `atmosphereFxOverride` in 6 cinema profiles -> `[override]`
-      6. Explicit `plannedVisualFx` -> deduplicated valid profiles (max 3)
-      7. If `strict_planned_only` is True -> `[]` (never guess from prompt/narration/theme!)
-      8. Otherwise (opt-in `strict_planned_only=False`) -> `[classify_scene_atmosphere(scene)]`.
+      2. Brand intro/outro packaging scenes -> `[]` (always protected)
+      3. When `allow_explicit_on_motion=False`, excluded infographic/custom HTML templates -> `[]`
+         When `allow_explicit_on_motion=True` (used by render_v2.py), explicit `atmosphereFxLayers`,
+         `atmosphereFxOverride`, and `plannedVisualFx` work on ALL scene types including
+         `motion_graphic` and `custom_html`.
+      4. Non-empty `atmosphereFxLayers` -> deduplicated valid `VISUAL_FX_PROFILES` (max 3)
+      5. `atmosphereFxOverride == 'none' | 'off'` (with no layers) -> `[]` (blocks all auto-detection)
+      6. `atmosphereFxOverride` in 6 cinema profiles -> `[override]`
+      7. Explicit `plannedVisualFx` (only if `effectsConfidence` is NOT `'medium'`/`'low'`) -> max 3
+      8. If `strict_planned_only` is True -> `[]` (never guess from prompt/narration/theme!)
+      9. Otherwise (opt-in `strict_planned_only=False`) -> `[classify_scene_atmosphere(scene)]`.
     """
     if normalize_fx_intensity(intensity) == "off":
         return []
     if not isinstance(scene, dict):
         return []
-    if is_excluded_atmosphere_scene(scene):
+    if is_brand_packaging_scene(scene):
+        return []
+    if not allow_explicit_on_motion and is_excluded_atmosphere_scene(scene):
         return []
 
     layers = get_scene_atmosphere_fx_layers(scene)
@@ -686,7 +728,7 @@ def resolve_scene_atmosphere_fx_profiles(
     if planned:
         return planned
 
-    if strict_planned_only:
+    if strict_planned_only or is_excluded_atmosphere_scene(scene):
         return []
 
     prof = classify_scene_atmosphere(scene)
@@ -697,15 +739,17 @@ def resolve_scene_atmosphere_fx_profile(
     scene: dict | None,
     global_mode: str = "subtle",
     strict_planned_only: bool = True,
+    allow_explicit_on_motion: bool = False,
 ) -> str | None:
     """
-    v5.0.9 + v5.2.0 backward-compatible primary visual Atmosphere VFX profile resolver.
+    v5.0.9 + v5.2.4 backward-compatible primary visual Atmosphere VFX profile resolver.
     Returns the primary (first) profile from `resolve_scene_atmosphere_fx_profiles`, or `None`.
     """
     profiles = resolve_scene_atmosphere_fx_profiles(
         scene,
         intensity=global_mode,
         strict_planned_only=strict_planned_only,
+        allow_explicit_on_motion=allow_explicit_on_motion,
     )
     return profiles[0] if profiles else None
 
@@ -1089,34 +1133,34 @@ def _draw_cinematic_rain_streak(
     layer: int = 1,
 ) -> None:
     """
-    v5.0.1 3-Layer Wind-Angled Fine Cinematic Rain Renderer:
-      - layer 0 (far): ultra-fine 1px sub-pixel tapered veil streak
-      - layer 1 (mid): crisp wind-angled teardrop gradient streak (delicate tail -> bright head)
-      - layer 2 (near bokeh): sparse out-of-focus softly feathered translucent fast drop
-    Zero thick vertical white bars!
+    v5.2.4 3-Layer H.264 5 Mbps Resilient Wind-Angled Cinematic Rain Renderer (960x540 -> 1920x1080):
+      - layer 0 (far mist curtain): delicate fine 1px silver-blue veil streak
+      - layer 1 (mid crisp ~1.3px at 1080p): crisp wind-angled silver-white teardrop streak
+        with subtle perpendicular AA shoulder so 5 Mbps H.264 never drops fine streaks
+      - layer 2 (near foreground ~1.8-2.4px at 1080p): prominent luminous wind-angled silver-white
+        raindrop streak with bright leading head + soft perpendicular feather
     """
     if alpha <= 0.015:
         return
     dist = math.hypot(dx_total, dy_total)
-    steps = max(4, int(dist * (1.15 if layer <= 1 else 0.95)))
+    steps = max(5, int(dist * (1.25 if layer <= 1 else 1.15)))
     cr, cg, cb = color_rgb
     inv_s = 1.0 / float(steps)
+    nx = -dy_total / (dist + 1e-6)
+    ny = dx_total / (dist + 1e-6)
 
     if layer == 2:
-        # Soft bokeh foreground rain streak: gentle 3-tap perpendicular Gaussian feather
-        nx = -dy_total / (dist + 1e-6)
-        ny = dx_total / (dist + 1e-6)
+        # Foreground luminous 1.8-2.4px silver-white streak + soft bokeh shoulder
         for s in range(steps + 1):
             u = s * inv_s
-            # Asymmetric teardrop ramp: whisper-thin tail -> soft leading glow
-            head_taper = (u ** 1.45) * math.sin(math.pi * (0.08 + 0.92 * u))
-            a = head_taper * alpha
+            head_taper = (u ** 1.15) * math.sin(math.pi * (0.06 + 0.94 * u))
+            a = min(1.0, head_taper * alpha)
             if a <= 0.01:
                 continue
             fx = x0 + dx_total * u
             fy = y0 + dy_total * u
-            _blend_subpixel_rgb(buf, width, height, fx, fy, cr * a * 0.65, cg * a * 0.65, cb * a * 0.65)
-            for perp, pw in ((-1.15, 0.34), (1.15, 0.34), (-2.1, 0.14), (2.1, 0.14)):
+            _blend_subpixel_rgb(buf, width, height, fx, fy, cr * a * 0.96, cg * a * 0.96, cb * a * 0.96)
+            for perp, pw in ((-0.75, 0.56), (0.75, 0.56), (-1.45, 0.24), (1.45, 0.24)):
                 _blend_subpixel_rgb(
                     buf, width, height,
                     fx + nx * perp, fy + ny * perp,
@@ -1124,10 +1168,25 @@ def _draw_cinematic_rain_streak(
                 )
         return
 
-    # Layer 0 (far) & Layer 1 (mid): razor-thin sub-pixel anti-aliased streak with teardrop alpha gradient
+    if layer == 1:
+        # Mid-plane ~1.3px crisp silver-white wind-angled streak (survives H.264 5 Mbps cleanly)
+        for s in range(steps + 1):
+            u = s * inv_s
+            taper = min(1.0, (u ** 1.15) * math.sin(math.pi * (0.05 + 0.95 * u)) * alpha)
+            if taper <= 0.01:
+                continue
+            fx = x0 + dx_total * u
+            fy = y0 + dy_total * u
+            _blend_subpixel_rgb(buf, width, height, fx, fy, cr * taper, cg * taper, cb * taper)
+            side = taper * 0.34
+            _blend_subpixel_rgb(buf, width, height, fx - nx * 0.6, fy - ny * 0.6, cr * side, cg * side, cb * side)
+            _blend_subpixel_rgb(buf, width, height, fx + nx * 0.6, fy + ny * 0.6, cr * side, cg * side, cb * side)
+        return
+
+    # Layer 0 (far curtain): fine silver-blue rain veil
     for s in range(steps + 1):
         u = s * inv_s
-        taper = (u ** 1.35) * math.sin(math.pi * u) * alpha
+        taper = min(1.0, (u ** 1.2) * math.sin(math.pi * u) * alpha)
         if taper <= 0.01:
             continue
         fx = x0 + dx_total * u
@@ -1359,47 +1418,49 @@ def _build_smooth_field_filter(profile: str, intensity: str) -> str:
     w2 = "(4*PI*T/6.0)"
 
     if profile == "lightning":
-        # v5.0.1: 75% Volumetric Upper-Cloud Sheet Flash (cold-white / lavender upper atmosphere)
-        # Realistic double-flash rhythm synced to t0=1.00s (peak 1.10s) and t0=4.10s (peak 4.20s):
-        # 40ms flash -> 30ms dip -> 80ms peak -> 280ms soft decay (ZERO full-screen white strobe!)
+        # v5.2.4: Natural 3.3s rhythm (t0=0.85s & t0=4.15s in 6.0s seamless loop -> guaranteed 1-2 crisp flashes in any 10s scene)
+        # 40ms leader flash -> 30ms dip -> 80ms bright peak -> 280ms optical decay (ZERO full-screen white strobe)
         def _pulse_expr(t0: float) -> str:
             dt = f"mod(T-{t0:.2f}+6.0,6.0)"
             return (
-                f"(if(lt({dt},0.04),0.66*sin(PI*{dt}/0.04),"
-                f"if(lt({dt},0.07),0.06,"
-                f"if(lt({dt},0.15),0.25+0.75*sin(PI*({dt}-0.07)/0.08),"
-                f"if(lt({dt},0.43),0.58*pow(1-({dt}-0.15)/0.28,2.3),0)))))"
+                f"(if(lt({dt},0.04),0.74*sin(PI*{dt}/0.04),"
+                f"if(lt({dt},0.07),0.08,"
+                f"if(lt({dt},0.15),0.32+0.68*sin(PI*({dt}-0.07)/0.08),"
+                f"if(lt({dt},0.43),0.64*pow(1-({dt}-0.15)/0.28,2.1),0)))))"
             )
 
-        p1 = _pulse_expr(1.00)
-        p2 = _pulse_expr(4.10)
-        # Organic multi-lobe cloud-belly illumination strictly in upper ~52% of frame
+        p1 = _pulse_expr(0.85)
+        p2 = _pulse_expr(4.15)
         cloud_tex = "(0.66+0.22*sin(X/W*7.5+Y/H*5.0+0.8)+0.12*cos(X/W*13.0-Y/H*8.0))"
-        m1 = f"pow(max(0,1.0-Y/H/0.52),1.55)*(0.72*exp(-pow((X/W-0.68)/0.36,2))+0.28*exp(-pow((X/W-0.52)/0.48,2)))"
-        m2 = f"pow(max(0,1.0-Y/H/0.50),1.55)*(0.72*exp(-pow((X/W-0.30)/0.36,2))+0.28*exp(-pow((X/W-0.46)/0.48,2)))"
-        sky_base = "0.10*pow(max(0,1.0-Y/H/0.46),1.9)"
-        glow = f"({sky_base}+({m1}*{p1}+0.92*{m2}*{p2})*{cloud_tex})"
-        r_expr = f"clip({194 * gain:.1f}*{glow},0,255)"
-        g_expr = f"clip({206 * gain:.1f}*{glow},0,255)"
-        b_expr = f"clip({248 * gain:.1f}*{glow},0,255)"
-        blur_sigma = 18
+        m1 = f"pow(max(0,1.0-Y/H/0.56),1.45)*(0.74*exp(-pow((X/W-0.68)/0.38,2))+0.26*exp(-pow((X/W-0.50)/0.50,2)))"
+        m2 = f"pow(max(0,1.0-Y/H/0.54),1.45)*(0.74*exp(-pow((X/W-0.30)/0.38,2))+0.26*exp(-pow((X/W-0.46)/0.50,2)))"
+        sky_base = "0.11*pow(max(0,1.0-Y/H/0.46),1.9)"
+        glow = f"({sky_base}+({m1}*{p1}+0.95*{m2}*{p2})*{cloud_tex})"
+        r_expr = f"clip({214 * gain:.1f}*{glow},0,255)"
+        g_expr = f"clip({224 * gain:.1f}*{glow},0,255)"
+        b_expr = f"clip({255 * gain:.1f}*{glow},0,255)"
+        blur_sigma = 17
 
     elif profile in ("rain", "storm"):
-        # v5.0.1: Subtle bottom atmospheric rain mist + gentle cool upper storm-cloud breath
+        # v5.2.4: Atmospheric rain mist veil + subtle lower splash haze framing the 3-layer silver-white rain streaks
         bot_mist = (
-            f"pow(max(0,(Y/H-0.74)/0.26),1.8)*"
-            f"(0.62+0.38*sin(X/W*4.2-{w1}+sin(Y/H*8.0)*0.6))"
+            f"pow(max(0,(Y/H-0.70)/0.30),1.7)*"
+            f"(0.64+0.36*sin(X/W*4.2-{w1}+sin(Y/H*8.0)*0.6))"
+        )
+        rain_veil = (
+            f"0.32*(0.55+0.45*sin((X/W*5.5+Y/H*2.2)-{w1}))*"
+            f"pow(sin(PI*clip(Y/H,0.02,0.98)),0.9)"
         )
         if profile == "storm":
-            cloud_pulse = f"(0.24+0.64*pow(max(0,cos(PI*clip((T-2.4)/1.8,-0.5,0.5))),2.2))"
-            top_cloud = f"pow(max(0,1.0-Y/H/0.46),1.8)*(0.55+0.45*sin(PI*X/W+0.4))*{cloud_pulse}"
-            r_expr = f"clip({92 * gain:.1f}*{top_cloud}+{86 * gain:.1f}*{bot_mist},0,255)"
-            g_expr = f"clip({108 * gain:.1f}*{top_cloud}+{98 * gain:.1f}*{bot_mist},0,255)"
-            b_expr = f"clip({136 * gain:.1f}*{top_cloud}+{118 * gain:.1f}*{bot_mist},0,255)"
+            cloud_pulse = f"(0.28+0.62*pow(max(0,cos(PI*clip((T-2.4)/1.8,-0.5,0.5))),2.2))"
+            top_cloud = f"pow(max(0,1.0-Y/H/0.48),1.75)*(0.55+0.45*sin(PI*X/W+0.4))*{cloud_pulse}"
+            r_expr = f"clip({100 * gain:.1f}*{top_cloud}+{96 * gain:.1f}*{bot_mist}+{54 * gain:.1f}*{rain_veil},0,255)"
+            g_expr = f"clip({116 * gain:.1f}*{top_cloud}+{110 * gain:.1f}*{bot_mist}+{64 * gain:.1f}*{rain_veil},0,255)"
+            b_expr = f"clip({146 * gain:.1f}*{top_cloud}+{132 * gain:.1f}*{bot_mist}+{80 * gain:.1f}*{rain_veil},0,255)"
         else:
-            r_expr = f"clip({84 * gain:.1f}*{bot_mist},0,255)"
-            g_expr = f"clip({96 * gain:.1f}*{bot_mist},0,255)"
-            b_expr = f"clip({114 * gain:.1f}*{bot_mist},0,255)"
+            r_expr = f"clip({94 * gain:.1f}*{bot_mist}+{58 * gain:.1f}*{rain_veil},0,255)"
+            g_expr = f"clip({108 * gain:.1f}*{bot_mist}+{68 * gain:.1f}*{rain_veil},0,255)"
+            b_expr = f"clip({128 * gain:.1f}*{bot_mist}+{84 * gain:.1f}*{rain_veil},0,255)"
         blur_sigma = 16
 
     elif profile == "smoke":
@@ -1437,17 +1498,29 @@ def _build_smooth_field_filter(profile: str, intensity: str) -> str:
         blur_sigma = 16
 
     elif profile == "god_rays":
-        # v5.0.1: Soft diagonal volumetric celestial light shafts slanting top-left -> lower-right
-        diag = f"(X/W*0.76-Y/H*0.62)"
-        shaft1 = f"pow(max(0,sin({diag}*10.5+0.4+0.16*sin({w1}))),3.0)"
-        shaft2 = f"pow(max(0,sin({diag}*16.0-1.1-0.14*cos({w1}))),4.0)"
-        falloff = f"pow(max(0,1.0-Y/H*0.86),1.25)*pow(max(0,1.0-X/W*0.35),0.9)"
-        breathe = f"(0.74+0.26*sin({w1}+X/W*2.4))"
-        rays = f"(0.72*{shaft1}+0.38*{shaft2})*{falloff}*{breathe}"
-        r_expr = f"clip({236 * gain:.1f}*{rays},0,255)"
-        g_expr = f"clip({210 * gain:.1f}*{rays},0,255)"
-        b_expr = f"clip({154 * gain:.1f}*{rays},0,255)"
-        blur_sigma = 11
+        # v5.2.4: 3-Layer Cinema Sun Optics (ZERO hard sharp triangle edges):
+        #  1) Soft upper golden-amber radial sun bloom from upper-left sky
+        #  2) Feather-edged Gaussian volumetric radial fan sunbeams that gently breathe & scatter
+        #  3) Paired with golden bokeh dust motes in _generate_particle_frames
+        sun_dx = "(X/W-0.18)"
+        sun_dy = "(Y/H+0.12)"
+        sun_dist2 = f"({sun_dx}*{sun_dx}*1.05+{sun_dy}*{sun_dy}*1.35)"
+        upper_bloom = (
+            f"exp(-{sun_dist2}/0.22)*"
+            f"(0.82+0.18*sin({w1}+0.5))"
+        )
+        # Smooth angular volumetric scattering fan from upper sun origin (soft feathering, no ruler edges)
+        fan_ang = f"atan2({sun_dy},{sun_dx}+0.001)"
+        ray_a = f"pow(0.5+0.5*sin({fan_ang}*7.0-0.6+0.14*sin({w1})),2.4)"
+        ray_b = f"pow(0.5+0.5*cos({fan_ang}*11.0+1.1-0.12*cos({w1})),3.0)"
+        radial_decay = f"exp(-{sun_dist2}/0.92)*pow(max(0,1.0-Y/H*0.78),1.05)"
+        breathe = f"(0.76+0.24*sin({w1}+X/W*1.9))"
+        vol_rays = f"(0.64*{ray_a}+0.36*{ray_b})*{radial_decay}*{breathe}"
+        combined = f"(0.68*{upper_bloom}+0.72*{vol_rays})"
+        r_expr = f"clip({244 * gain:.1f}*{combined},0,255)"
+        g_expr = f"clip({206 * gain:.1f}*{combined},0,255)"
+        b_expr = f"clip({138 * gain:.1f}*{combined},0,255)"
+        blur_sigma = 15
 
     elif profile == "fire":
         r_expr = (
@@ -1523,23 +1596,23 @@ def _build_smooth_field_filter(profile: str, intensity: str) -> str:
 
 def _build_3layer_rain_drops(vivid: bool, salt_base: float, density_scale: float = 1.0) -> list[tuple[float, float, int, float, float, int]]:
     """
-    Precomputes 3 depth layers of wind-angled fine cinema raindrops:
+    v5.2.4 Precomputes 3 depth layers of H.264 5 Mbps resilient wind-angled cinema raindrops:
       (x0, y0, cycles_per_6s, length_px, alpha, layer_id)
-      - layer 0 (far curtain): dense, short, slow, low opacity
-      - layer 1 (mid crisp): medium length, angled, tapered teardrop alpha
-      - layer 2 (near bokeh): sparse, fast, long, soft translucent depth-of-field
+      - layer 0 (far curtain): dense, short, cool fine rain mist
+      - layer 1 (mid crisp ~1.3px): wind-angled bright silver-white streaks
+      - layer 2 (near foreground ~1.8-2.4px): prominent bright fast silver-white drops
     """
-    n_far = int(round((110 if vivid else 80) * density_scale))
-    n_mid = int(round((72 if vivid else 52) * density_scale))
-    n_near = int(round((18 if vivid else 12) * density_scale))
+    n_far = int(round((140 if vivid else 108) * density_scale))
+    n_mid = int(round((108 if vivid else 82) * density_scale))
+    n_near = int(round((34 if vivid else 24) * density_scale))
     drops: list[tuple[float, float, int, float, float, int]] = []
     for i in range(n_far):
         drops.append((
             _qrand(i, salt_base + 1.1),
             _qrand(i, salt_base + 2.3),
             3 + (i % 2),
-            12.0 + _qrand(i, salt_base + 3.7) * 10.0,
-            0.13 + _qrand(i, salt_base + 4.9) * 0.14,
+            14.0 + _qrand(i, salt_base + 3.7) * 11.0,
+            0.24 + _qrand(i, salt_base + 4.9) * 0.18,
             0,
         ))
     for i in range(n_mid):
@@ -1547,8 +1620,8 @@ def _build_3layer_rain_drops(vivid: bool, salt_base: float, density_scale: float
             _qrand(i + 300, salt_base + 5.3),
             _qrand(i + 300, salt_base + 6.7),
             5 + (i % 3),
-            20.0 + _qrand(i + 300, salt_base + 7.9) * 16.0,
-            0.24 + _qrand(i + 300, salt_base + 8.3) * 0.24,
+            24.0 + _qrand(i + 300, salt_base + 7.9) * 18.0,
+            0.46 + _qrand(i + 300, salt_base + 8.3) * 0.28,
             1,
         ))
     for i in range(n_near):
@@ -1556,8 +1629,8 @@ def _build_3layer_rain_drops(vivid: bool, salt_base: float, density_scale: float
             _qrand(i + 600, salt_base + 9.1),
             _qrand(i + 600, salt_base + 10.7),
             7 + (i % 2),
-            34.0 + _qrand(i + 600, salt_base + 11.9) * 20.0,
-            0.16 + _qrand(i + 600, salt_base + 12.5) * 0.16,
+            38.0 + _qrand(i + 600, salt_base + 11.9) * 22.0,
+            0.54 + _qrand(i + 600, salt_base + 12.5) * 0.30,
             2,
         ))
     return drops
@@ -1574,12 +1647,12 @@ def _generate_particle_frames(profile: str, intensity: str):
     frame_bytes = w * h * 3
 
     if profile == "lightning":
-        # Light wind-angled storm rain veil + 25% fine fractal midpoint-displaced bolts
-        drops = _build_3layer_rain_drops(vivid, salt_base=51.0, density_scale=0.68)
-        rain_cols = ((148, 174, 212), (174, 198, 232), (192, 212, 240))
+        # v5.2.4: Crisp storm rain veil + natural 3.3s fractal midpoint-displaced bolts (t0=0.85s & t0=4.15s)
+        drops = _build_3layer_rain_drops(vivid, salt_base=51.0, density_scale=0.64)
+        rain_cols = ((176, 198, 230), (206, 224, 246), (232, 242, 255))
         strikes = (
-            (1.00, w * 0.68, 0),  # peak at t = 1.10s (frame 33)
-            (4.10, w * 0.30, 1),  # peak at t = 4.20s (frame 126)
+            (0.85, w * 0.68, 0),  # peak at t = 0.95s
+            (4.15, w * 0.30, 1),  # peak at t = 4.25s
         )
         for f in range(n_frames):
             u = f / float(n_frames)
@@ -1597,15 +1670,15 @@ def _generate_particle_frames(profile: str, intensity: str):
                 if env > 0.04:
                     _draw_fractal_lightning_bolt(
                         buf, w, h, s_anchor_x,
-                        env * (1.0 if vivid else 0.88),
+                        min(1.0, env * (1.08 if vivid else 0.96)),
                         s_var,
                     )
             yield buf
 
     elif profile in ("rain", "storm"):
-        drops = _build_3layer_rain_drops(vivid, salt_base=31.0, density_scale=1.08 if profile == "storm" else 0.96)
-        rain_cols = ((145, 170, 204), (176, 200, 230), (196, 216, 242))
-        wind_slant = 0.27 if profile == "storm" else 0.21
+        drops = _build_3layer_rain_drops(vivid, salt_base=31.0, density_scale=1.12 if profile == "storm" else 1.05)
+        rain_cols = ((186, 206, 232), (218, 232, 248), (242, 248, 255))
+        wind_slant = 0.27 if profile == "storm" else 0.22
         for f in range(n_frames):
             u = f / float(n_frames)
             buf = bytearray(frame_bytes)
@@ -1764,12 +1837,13 @@ def _generate_particle_frames(profile: str, intensity: str):
             yield buf
 
     elif profile in ("god_rays", "temple"):
-        # v5.0.1 Shimmering golden micro-dust motes concentrated in the volumetric light corridor
-        count = 72 if vivid else 52
+        # v5.2.4 Slow-drifting golden bokeh dust motes inside the volumetric sunbeam corridor
+        count = 86 if vivid else 62
         sprites = [
-            _make_gaussian_sprite(2, (255, 246, 214), 0.90),
-            _make_gaussian_sprite(3, (248, 230, 182), 0.72),
-            _make_gaussian_sprite(5, (236, 210, 154), 0.46),
+            _make_gaussian_sprite(2, (255, 244, 206), 0.92),
+            _make_gaussian_sprite(3, (250, 226, 168), 0.76),
+            _make_bokeh_ember_sprite(6, (252, 224, 152), (255, 242, 194), 0.56),
+            _make_bokeh_ember_sprite(9, (242, 206, 134), (255, 232, 176), 0.40),
         ]
         motes = [
             (
@@ -1790,9 +1864,10 @@ def _generate_particle_frames(profile: str, intensity: str):
             for bx, by, ax, ay, phase, freq, sp_idx, amp in motes:
                 cx = int((bx + math.sin(2.0 * math.pi * u + phase) * ax) % w)
                 cy = int((by + math.cos(2.0 * math.pi * u + phase * 0.7) * ay) % h)
-                # Subtle corridor weighting so motes sparkle brightest inside diagonal shafts
-                corridor = 0.55 + 0.45 * max(0.0, math.sin(((cx / float(w)) * 0.76 - (cy / float(h)) * 0.62) * 10.5 + 0.4))
-                pulse = 0.40 + 0.60 * (0.5 + 0.5 * math.sin(2.0 * math.pi * u * freq + phase))
+                # Corridor weighting aligned to upper-left sun origin radial beams
+                ang = math.atan2((cy / float(h)) + 0.12, (cx / float(w)) - 0.18 + 0.001)
+                corridor = 0.42 + 0.58 * (0.5 + 0.5 * math.sin(ang * 7.0 - 0.6))
+                pulse = 0.42 + 0.58 * (0.5 + 0.5 * math.sin(2.0 * math.pi * u * freq + phase))
                 _stamp_additive(buf, w, h, cx, cy, sprites[sp_idx], amp * pulse * corridor)
             yield buf
 

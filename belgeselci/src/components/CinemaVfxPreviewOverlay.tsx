@@ -151,10 +151,10 @@ export function resolvePreviewAtmosphereProfiles(
   options?: { strictPlannedOnly?: boolean; allowAutoGuess?: boolean }
 ): CinemaVfxPreviewProfile[] {
   if (!scene || atmosphereFxMode === 'off') return [];
-  if (resolveSceneMediaType(scene) === 'motion_graphic') return [];
+  const isMotionScene = resolveSceneMediaType(scene) === 'motion_graphic';
 
   const strictPlannedOnly =
-    options?.allowAutoGuess === true ? false : options?.strictPlannedOnly !== false;
+    isMotionScene || (options?.allowAutoGuess === true ? false : options?.strictPlannedOnly !== false);
   const validSet = new Set<string>(CINEMA_VFX_PREVIEW_PROFILES);
 
   if (Array.isArray(scene.atmosphereFxLayers) && scene.atmosphereFxLayers.length > 0) {
@@ -177,7 +177,17 @@ export function resolvePreviewAtmosphereProfiles(
   if (override === 'none') return [];
   if (override !== 'auto') return [override];
 
-  if (Array.isArray(scene.plannedVisualFx) && scene.plannedVisualFx.length > 0) {
+  const rawConf =
+    typeof scene.effectsConfidence === 'string'
+      ? scene.effectsConfidence.trim().toLowerCase()
+      : '';
+  const confidenceBlocked = rawConf === 'low' || rawConf === 'medium';
+
+  if (
+    !confidenceBlocked &&
+    Array.isArray(scene.plannedVisualFx) &&
+    scene.plannedVisualFx.length > 0
+  ) {
     const seen = new Set<CinemaVfxPreviewProfile>();
     const planned: CinemaVfxPreviewProfile[] = [];
     for (const raw of scene.plannedVisualFx) {
@@ -573,43 +583,66 @@ function drawSinglePreviewVfxLayer(
     return;
   }
 
-  // 'god_rays' — Volumetric celestial golden light shafts + floating golden dust motes
+  // v5.2.4 'god_rays' — 3-Layer Cinema Sun Optics (ZERO hard ruler-straight triangle cones):
+  //  1) Soft upper golden-amber radial sun bloom
+  //  2) Feather-edged volumetric sunbeams via soft rotated radial ellipses
+  //  3) Slow-drifting golden bokeh dust motes inside the beam corridor
   const u = (t % 6.0) / 6.0;
-  const rayCount = 5;
+  const sunX = w * (0.20 + 0.018 * Math.sin(u * Math.PI * 2));
+  const sunY = -h * 0.06;
+  const bloomBreath = 0.84 + 0.16 * Math.sin(u * Math.PI * 2 + 0.5);
+  const bloomR = Math.max(w, h) * 0.58;
+  const sunBloom = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, bloomR);
+  sunBloom.addColorStop(0, `rgba(255, 226, 158, ${((vivid ? 0.34 : 0.24) * bloomBreath).toFixed(3)})`);
+  sunBloom.addColorStop(0.34, `rgba(248, 206, 128, ${((vivid ? 0.19 : 0.13) * bloomBreath).toFixed(3)})`);
+  sunBloom.addColorStop(0.72, `rgba(240, 190, 110, ${((vivid ? 0.06 : 0.04) * bloomBreath).toFixed(3)})`);
+  sunBloom.addColorStop(1, 'rgba(240, 190, 110, 0)');
+  ctx.fillStyle = sunBloom;
+  ctx.fillRect(0, 0, w, h);
+
+  const rayCount = 6;
   for (let i = 0; i < rayCount; i++) {
-    const sway = Math.sin(u * Math.PI * 2 + i * 1.3) * 18;
-    const topX = w * (0.08 + i * 0.16) + sway * 0.4;
-    const botX = topX + w * 0.24 + sway;
-    const rayW = 36 + (i % 2) * 24;
-    const a = (vivid ? 0.14 : 0.1) * (0.72 + 0.28 * Math.sin(u * Math.PI * 2 + i * 1.9));
-    const g = ctx.createLinearGradient(topX, 0, botX, h * 0.92);
-    g.addColorStop(0, `rgba(252, 228, 168, ${(a * 1.4).toFixed(3)})`);
-    g.addColorStop(0.55, `rgba(246, 214, 146, ${(a * 0.85).toFixed(3)})`);
-    g.addColorStop(1, 'rgba(240, 200, 128, 0)');
-    ctx.fillStyle = g;
+    const frac = i / Math.max(1, rayCount - 1);
+    const swayAng = Math.sin(u * Math.PI * 2 + i * 1.35) * 0.032;
+    const angle = 0.40 + frac * 0.86 + swayAng;
+    const beamLen = h * (0.96 + (i % 3) * 0.14);
+    const beamSpread = (42 + (i % 3) * 16) * (w / 640);
+    const breathe = 0.72 + 0.28 * Math.sin(u * Math.PI * 2 + i * 1.9);
+    const a = (vivid ? 0.14 : 0.095) * breathe;
+
+    ctx.save();
+    ctx.translate(sunX + (frac - 0.3) * w * 0.14, sunY);
+    ctx.rotate(angle);
+    ctx.scale(1, beamSpread / Math.max(1, beamLen * 0.55));
+    const rg = ctx.createRadialGradient(beamLen * 0.36, 0, 0, beamLen * 0.42, 0, beamLen * 0.62);
+    rg.addColorStop(0, `rgba(255, 230, 168, ${(a * 1.25).toFixed(3)})`);
+    rg.addColorStop(0.45, `rgba(248, 210, 136, ${(a * 0.68).toFixed(3)})`);
+    rg.addColorStop(0.78, `rgba(242, 196, 118, ${(a * 0.18).toFixed(3)})`);
+    rg.addColorStop(1, 'rgba(240, 190, 110, 0)');
+    ctx.fillStyle = rg;
     ctx.beginPath();
-    ctx.moveTo(topX - rayW * 0.38, 0);
-    ctx.lineTo(topX + rayW * 0.38, 0);
-    ctx.lineTo(botX + rayW, h);
-    ctx.lineTo(botX - rayW, h);
-    ctx.closePath();
+    ctx.arc(beamLen * 0.42, 0, beamLen * 0.62, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
   }
-  const motes = vivid ? 56 : 38;
+
+  const motes = vivid ? 64 : 44;
   for (let i = 0; i < motes; i++) {
     const bx = qrand(i, 11.1) * w;
     const by = qrand(i, 12.7) * h * 0.9;
     const phase = qrand(i, 17.5) * Math.PI * 2;
-    const cx = (((bx + Math.sin(u * Math.PI * 2 + phase) * 18) % w) + w) % w;
-    const cy = (((by + Math.cos(u * Math.PI * 2 + phase * 0.7) * 10) % h) + h) % h;
+    const cx = (((bx + Math.sin(u * Math.PI * 2 + phase) * 16) % w) + w) % w;
+    const cy = (((by + Math.cos(u * Math.PI * 2 + phase * 0.7) * 9) % h) + h) % h;
     const pulse = 0.42 + 0.58 * (0.5 + 0.5 * Math.sin(u * Math.PI * 2 * (1 + (i % 2)) + phase));
-    const r = 1.4 + qrand(i, 14.3) * 2.2;
-    const mg = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * 2.4);
-    mg.addColorStop(0, `rgba(255, 244, 206, ${(pulse * 0.72).toFixed(3)})`);
+    const isBokeh = i % 4 === 0;
+    const r = isBokeh ? 2.6 + qrand(i, 14.3) * 3.0 : 1.2 + qrand(i, 14.3) * 1.9;
+    const mg = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * 2.8);
+    mg.addColorStop(0, `rgba(255, 244, 206, ${(pulse * (isBokeh ? 0.36 : 0.74)).toFixed(3)})`);
+    mg.addColorStop(0.55, `rgba(248, 216, 148, ${(pulse * (isBokeh ? 0.18 : 0.32)).toFixed(3)})`);
     mg.addColorStop(1, 'rgba(246, 214, 146, 0)');
     ctx.fillStyle = mg;
     ctx.beginPath();
-    ctx.arc(cx, cy, r * 2.4, 0, Math.PI * 2);
+    ctx.arc(cx, cy, r * 2.8, 0, Math.PI * 2);
     ctx.fill();
   }
 }

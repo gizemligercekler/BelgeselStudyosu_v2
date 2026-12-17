@@ -16,6 +16,7 @@ import {
   normalizeCulturalMotifOrUndefined,
   DEFAULT_SUBTITLE_STYLE,
   DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
+  EffectsConfidence,
   FIXED_DISSOLVE_SEC,
   KineticSubtitleMode,
   KineticSubtitleSceneOverride,
@@ -37,7 +38,9 @@ import {
   VideoEncoderMode,
   VideoFitMode,
   VisualMoodPreset,
+  YoutubeCtaPlacement,
 } from '../types/editor';
+import { normalizeYoutubeCtaPlacements } from './youtubeCtaCatalog';
 
 export type { BuiltinMotionTemplate, CinemaActorConfig };
 import {
@@ -82,6 +85,7 @@ export interface ExportTimelinePayload {
   realSfxConfig?: RealSfxConfig;
   brandPackaging?: BrandPackagingConfig;
   youtubeCtaEnabled?: boolean;
+  youtubeCtaPlacements?: YoutubeCtaPlacement[];
   atmosphereFxMode?: AtmosphereFxMode;
   ambienceAudioEnabled?: boolean;
   enableMicroSfx?: boolean;
@@ -108,6 +112,7 @@ export interface ExportTimelinePayload {
     lightingMood?: SceneLightingMood;
     atmosphereFxOverride?: AtmosphereFxOverride;
     atmosphereFxLayers?: AtmosphereFxProfile[];
+    effectsConfidence?: EffectsConfidence;
     videoClips?: SceneVideoClip[];
     candidatesUsed?: SceneUsedCandidateMeta[];
     videoFitMode?: VideoFitMode;
@@ -343,8 +348,10 @@ export function buildTimelineJson(
   visualMoodPreset?: VisualMoodPreset,
   culturalMotif?: CulturalMotifId,
   subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
-  videoEncoderMode: VideoEncoderMode = 'auto'
+  videoEncoderMode: VideoEncoderMode = 'auto',
+  youtubeCtaPlacements?: YoutubeCtaPlacement[]
 ): ExportTimelinePayload {
+  const normalizedYoutubeCtaPlacements = normalizeYoutubeCtaPlacements(youtubeCtaPlacements);
   const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -538,6 +545,9 @@ export function buildTimelineJson(
       ? { brandPackaging }
       : {}),
     youtubeCtaEnabled: youtubeCtaEnabled !== false,
+    ...(normalizedYoutubeCtaPlacements.length > 0
+      ? { youtubeCtaPlacements: normalizedYoutubeCtaPlacements }
+      : {}),
     atmosphereFxMode,
     ambienceAudioEnabled: ambienceAudioEnabled !== false,
     enableMicroSfx: enableMicroSfx !== false,
@@ -585,6 +595,7 @@ export function buildTimelineJson(
           }
           return validLayers.length > 0 ? { atmosphereFxLayers: validLayers } : {};
         })(),
+        ...(sc.effectsConfidence ? { effectsConfidence: sc.effectsConfidence } : {}),
         ...(motionTemplate ? { motionTemplate } : {}),
         ...(chMeta
           ? {
@@ -1664,7 +1675,8 @@ export async function downloadKurguPaketiZip(
   kineticSubtitlesAss = '',
   brandPackaging?: BrandPackagingConfig,
   realSfxConfig?: RealSfxConfig,
-  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC
+  subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
+  youtubeCtaPlacements?: YoutubeCtaPlacement[]
 ): Promise<void> {
   const zip = new JSZip();
   const includeKinetic = kineticSubtitleMode !== 'off' && kineticSubtitlesAss.trim().length > 0;
@@ -1694,7 +1706,9 @@ export async function downloadKurguPaketiZip(
     undefined,
     undefined,
     undefined,
-    subtitleSyncOffsetSec
+    subtitleSyncOffsetSec,
+    'auto',
+    youtubeCtaPlacements
   );
 
   let renderPyContent = typeof renderPyOverride === 'string' && renderPyOverride.trim()

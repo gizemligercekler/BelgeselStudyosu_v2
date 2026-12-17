@@ -148,7 +148,7 @@ export function formatQualityAuditReportForClipboard(params: {
   const lines: string[] = [
     `# YZ Adli Son Kontrol Raporu — ${projectName || 'Belgesel Projesi'}`,
     `- **Tarih:** ${formattedDate}`,
-    `- **Mod:** ${report.localOnly ? 'Hızlı Lokal Ön-Tarama (0 Kota)' : 'Tam YZ + Lokal Denetim'}${report.modelUsed ? ` · Model: ${report.modelUsed}` : ''}`,
+    `- **Mod:** ${report.localOnly ? 'Lokal Ön-Tarama (0 Kota)' : 'Tam YZ Denetim'}${report.modelUsed ? ` · Model: ${report.modelUsed}` : ''}`,
     `- **Durum:** ${status.label}`,
     `- **Özet Sayaçlar:** Kritik: ${status.criticalCount} | Uyarı: ${status.warningCount} | Taranan: ${status.auditedScenes} | Atlanan: ${status.skippedScenes}${dismissedCount > 0 ? ` | Çözüldü: ${dismissedCount}` : ''}`,
   ];

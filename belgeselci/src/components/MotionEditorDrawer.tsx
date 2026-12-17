@@ -1590,47 +1590,45 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
         )}
       </div>
 
-      {/* v5.0.9: Universal Sahne Atmosfer Efekti (motionSpec.data.atmosphere) */}
-      {template !== 'parallax_stage' && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17]/80 px-3 py-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-[11px] font-semibold text-[#CBD5E1]">
-              ✨ Sahne Atmosferi:
-            </span>
-            {MOTION_ATMOSPHERE_OPTIONS.map((opt) => {
-              const active = motionAtmosphere === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setMotionAtmosphere(opt.id)}
-                  className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-all active:scale-[0.98] ${
-                    active
-                      ? opt.id === 'none'
-                        ? 'border-rose-400/65 bg-rose-500/20 text-rose-100'
-                        : 'border-violet-400/70 bg-violet-500/22 text-violet-100'
-                      : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.24] hover:text-[#F1F5F9]'
-                  }`}
-                >
-                  <span>{opt.emoji}</span>
-                  <span>{opt.labelTr}</span>
-                </button>
-              );
-            })}
-          </div>
-          {onOpenAnimationPreview && (
-            <button
-              type="button"
-              onClick={() => onOpenAnimationPreview()}
-              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1 text-[10.5px] font-semibold text-[#E2E8F0] transition-all hover:border-violet-400/60 hover:bg-violet-500/20 hover:text-violet-100 active:scale-[0.98]"
-            >
-              <Eye className="h-3 w-3" />
-              <span>Önizle</span>
-            </button>
-          )}
+      {/* v5.0.9 + v5.2.4: Universal Sahne Atmosfer Efekti (motionSpec.data.atmosphere — tüm şablonlarda açık) */}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17]/80 px-3 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="mr-1 text-[11px] font-semibold text-[#CBD5E1]">
+            ✨ Şablon Atmosferi:
+          </span>
+          {MOTION_ATMOSPHERE_OPTIONS.map((opt) => {
+            const active = motionAtmosphere === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={busy}
+                onClick={() => setMotionAtmosphere(opt.id)}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium transition-all active:scale-[0.98] ${
+                  active
+                    ? opt.id === 'none'
+                      ? 'border-rose-400/65 bg-rose-500/20 text-rose-100'
+                      : 'border-violet-400/70 bg-violet-500/22 text-violet-100'
+                    : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:border-white/[0.24] hover:text-[#F1F5F9]'
+                }`}
+              >
+                <span>{opt.emoji}</span>
+                <span>{opt.labelTr}</span>
+              </button>
+            );
+          })}
         </div>
-      )}
+        {onOpenAnimationPreview && (
+          <button
+            type="button"
+            onClick={() => onOpenAnimationPreview()}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-white/[0.14] bg-white/[0.06] px-2 py-1 text-[10.5px] font-semibold text-[#E2E8F0] transition-all hover:border-violet-400/60 hover:bg-violet-500/20 hover:text-violet-100 active:scale-[0.98]"
+          >
+            <Eye className="h-3 w-3" />
+            <span>Önizle</span>
+          </button>
+        )}
+      </div>
 
       {/* Dynamic Form Fields */}
       <div className="mt-3.5 space-y-3 rounded-md border border-white/[0.07] bg-[#0B0F17]/75 p-3.5">

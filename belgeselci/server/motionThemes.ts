@@ -683,13 +683,13 @@ const AMBIENT_BLUR_EXEMPT_RE =
   /bg-photo|bg-layer|bg-blur|ambient|light-shaft|cv5-light-shaft|nebula|mist|fog|halo|orb/i;
 
 const EXISTING_THEME_STYLE_RE =
-  /\n?<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>\s*/gi;
+  /[ \t]*(?:\r?\n)*<style\b[^>]*(?:id=["']cinema-theme-override["']|data-motion-theme=["']1["'])[^>]*>[\s\S]*?<\/style>[ \t]*(?:\r?\n)*/gi;
 
 const EXISTING_V498_HOLD_SCRIPT_RE =
-  /\n?<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>\s*/gi;
+  /[ \t]*(?:\r?\n)*<script\b[^>]*id=["']cinema-v498-flat-hold["'][^>]*>[\s\S]*?<\/script>[ \t]*(?:\r?\n)*/gi;
 
 const EXISTING_CULTURAL_MOTIF_RE =
-  /\n?<div\b[^>]*id=["']cinema-cultural-motif["'][^>]*>[\s\S]*?<\/div>[ \t]*\n?/gi;
+  /[ \t]*(?:\r?\n)*<div\b[^>]*id=["']cinema-cultural-motif["'][^>]*>[\s\S]*?<\/div>[ \t]*(?:\r?\n)*/gi;
 
 /**
  * Belgesel Stüdyosu v5.0.1 — Aristocratic low-opacity (0.18–0.20) inline SVG architectural
@@ -1222,18 +1222,21 @@ function ensureOpeningBgPhotoVisible(htmlText: string): string {
 }
 
 function preventEarlyFadeoutExit(htmlText: string): string {
-  const cleaned = htmlText.replace(EXISTING_V498_HOLD_SCRIPT_RE, '');
+  const cleaned = htmlText.replace(EXISTING_V498_HOLD_SCRIPT_RE, '\n');
   const bodyCloseMatch = /<\/body\s*>/i.exec(cleaned);
   if (bodyCloseMatch) {
     const idx = bodyCloseMatch.index;
-    return `${cleaned.slice(0, idx)}\n${V498_FLAT_HOLD_SCRIPT}\n${cleaned.slice(idx)}`;
+    const before = cleaned.slice(0, idx).replace(/[ \t\r\n]+$/, '');
+    const after = cleaned.slice(idx);
+    return `${before}\n${V498_FLAT_HOLD_SCRIPT}\n${after}`;
   }
-  return `${cleaned}\n${V498_FLAT_HOLD_SCRIPT}`;
+  return `${cleaned.replace(/[ \t\r\n]+$/, '')}\n${V498_FLAT_HOLD_SCRIPT}`;
 }
 
 /**
- * Belgesel Stüdyosu v4.9.8 — 0-LLM deterministic Broadcast Theme + Flat 2D (0deg) + 0px Sharpness
- * + Anti-Dead-Frame converter for custom_html scenes (mirrors `motion-engine/motion_themes.py` 1:1).
+ * Belgesel Stüdyosu v4.9.8 + v5.2.4 — 0-LLM deterministic, strictly idempotent
+ * Broadcast Theme + Flat 2D (0deg) + 0px Sharpness + Anti-Dead-Frame converter
+ * for custom_html scenes (mirrors `motion-engine/motion_themes.py` 1:1).
  */
 export function rethemeAndSharpenCustomHtml(
   htmlText: string,
@@ -1252,10 +1255,19 @@ export function rethemeAndSharpenCustomHtml(
   const bgRgb = hexToRgbCsv(pal.bg);
   const surfaceRgb = hexToRgbCsv(pal.surface);
 
+  // v5.2.4: Detect if this exact theme override was already baked in so we don't re-run
+  // iterative algorithmic RGB remapping and cause an infinite Auto-Heal rewrite loop!
+  const escapedTargetId = targetId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const alreadyHasSameTheme = new RegExp(
+    `<style\\b[^>]*id=["']cinema-theme-override["'][^>]*data-theme-id=["']${escapedTargetId}["']`,
+    'i'
+  ).test(htmlText);
+
   let out = htmlText
-    .replace(EXISTING_THEME_STYLE_RE, '')
-    .replace(EXISTING_V498_HOLD_SCRIPT_RE, '')
-    .replace(EXISTING_CULTURAL_MOTIF_RE, '');
+    .replace(/\r\n/g, '\n')
+    .replace(EXISTING_THEME_STYLE_RE, '\n')
+    .replace(EXISTING_V498_HOLD_SCRIPT_RE, '\n')
+    .replace(EXISTING_CULTURAL_MOTIF_RE, '\n');
 
   const hexMap = new Map<string, string>();
   const rgbMap = new Map<string, string>();
@@ -1290,7 +1302,7 @@ export function rethemeAndSharpenCustomHtml(
     rgbMap.set(toKey(otherPal.surface), surfaceRgb);
   }
 
-  if (hexMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID) {
+  if (!alreadyHasSameTheme && (hexMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID)) {
     out = out.replace(
       /(?<=[:\s,(\['"=])#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![0-9a-zA-Z_-])/g,
       (rawHex: string, digits: string) => {
@@ -1320,7 +1332,7 @@ export function rethemeAndSharpenCustomHtml(
     }
   }
 
-  if (rgbMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID) {
+  if (!alreadyHasSameTheme && (rgbMap.size > 0 || targetId !== DEFAULT_MOTION_THEME_ID)) {
     out = out.replace(
       /(rgba?)\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(\s*,\s*[^)]+)?\)/gi,
       (full, fnName: string, rStr: string, gStr: string, bStr: string, alpha?: string) => {
@@ -1349,26 +1361,29 @@ export function rethemeAndSharpenCustomHtml(
   const headCloseMatch = /<\/head\s*>/i.exec(out);
   if (headCloseMatch) {
     const idx = headCloseMatch.index;
-    out = `${out.slice(0, idx)}\n${overrideStyle}\n${out.slice(idx)}`;
+    const before = out.slice(0, idx).replace(/[ \t\r\n]+$/, '');
+    out = `${before}\n${overrideStyle}\n${out.slice(idx)}`;
   } else {
     const bodyOpenMatch = /<body\b[^>]*>/i.exec(out);
     if (bodyOpenMatch) {
       const idx = bodyOpenMatch.index;
-      out = `${out.slice(0, idx)}\n${overrideStyle}\n${out.slice(idx)}`;
+      const before = out.slice(0, idx).replace(/[ \t\r\n]+$/, '');
+      out = `${before}\n${overrideStyle}\n${out.slice(idx)}`;
     } else {
-      out = `${overrideStyle}\n${out}`;
+      out = `${overrideStyle}\n${out.replace(/^[ \t\r\n]+/, '')}`;
     }
   }
 
-  // v5.0.1: Inject idempotent architectural cultural motif overlay (classic => none; brand_intro/brand_outro exempt)
+  // v5.0.1 + v5.2.4: Inject idempotent architectural cultural motif overlay (classic => none; brand_intro/brand_outro exempt)
   const motifHtml = buildCulturalMotifOverlayHtml(resolvedMotifId, targetId);
   if (motifHtml) {
     const bodyOpenMatch = /<body\b[^>]*>/i.exec(out);
     if (bodyOpenMatch) {
       const insertAt = bodyOpenMatch.index + bodyOpenMatch[0].length;
-      out = `${out.slice(0, insertAt)}\n${motifHtml}\n${out.slice(insertAt)}`;
+      const after = out.slice(insertAt).replace(/^[ \t\r\n]+/, '');
+      out = `${out.slice(0, insertAt)}\n${motifHtml}\n${after}`;
     } else {
-      out = `${motifHtml}\n${out}`;
+      out = `${motifHtml}\n${out.replace(/^[ \t\r\n]+/, '')}`;
     }
   }
 
