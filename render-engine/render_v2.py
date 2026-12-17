@@ -4135,6 +4135,68 @@ YOUTUBE_CTA_ANCHORS: tuple[str, ...] = (
 )
 
 
+YOUTUBE_CTA_ANCHOR_ALIASES: dict[str, str] = {
+    "top_left": "top_left",
+    "topleft": "top_left",
+    "sol_ust": "top_left",
+    "ust_sol": "top_left",
+    "top_center": "top_center",
+    "topcenter": "top_center",
+    "orta_ust": "top_center",
+    "ust_orta": "top_center",
+    "top_right": "top_right",
+    "topright": "top_right",
+    "sag_ust": "top_right",
+    "ust_sag": "top_right",
+    "middle_left": "middle_left",
+    "middleleft": "middle_left",
+    "center_left": "middle_left",
+    "sol_orta": "middle_left",
+    "orta_sol": "middle_left",
+    "center": "center",
+    "middle": "center",
+    "middle_center": "center",
+    "middlecenter": "center",
+    "tam_orta": "center",
+    "merkez": "center",
+    "orta": "center",
+    "middle_right": "middle_right",
+    "middleright": "middle_right",
+    "center_right": "middle_right",
+    "sag_orta": "middle_right",
+    "orta_sag": "middle_right",
+    "bottom_left": "bottom_left",
+    "bottomleft": "bottom_left",
+    "sol_alt": "bottom_left",
+    "alt_sol": "bottom_left",
+    "bottom_center": "bottom_center",
+    "bottomcenter": "bottom_center",
+    "orta_alt": "bottom_center",
+    "alt_orta": "bottom_center",
+    "bottom_right": "bottom_right",
+    "bottomright": "bottom_right",
+    "sag_alt": "bottom_right",
+    "alt_sag": "bottom_right",
+    "custom": "custom",
+    "ozel": "custom",
+    "custom_xy": "custom",
+    "xy": "custom",
+    "coords": "custom",
+}
+
+
+def normalize_youtube_cta_anchor(raw: object) -> str:
+    """Normalizes English/Turkish/hyphenated/underscore CTA anchor names to canonical snake_case."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().lower()
+    for src, dst in (("ı", "i"), ("İ", "i"), ("ğ", "g"), ("ü", "u"), ("ş", "s"), ("ö", "o"), ("ç", "c")):
+        s = s.replace(src, dst)
+    s = "_".join(s.replace("-", " ").split())
+    s = "".join(ch for ch in s if ch.isalnum() or ch == "_")
+    return YOUTUBE_CTA_ANCHOR_ALIASES.get(s, "")
+
+
 def resolve_youtube_cta_overlay_coords(
     anchor: str,
     custom_x_pct: float | None = None,
@@ -4146,9 +4208,10 @@ def resolve_youtube_cta_overlay_coords(
     margin: int = 48,
 ) -> tuple[int, int]:
     """
-    Resolves exact broadcast-safe (x, y) top-left pixel coordinates on 1920x1080
-    for the 9 standard safe regions plus `'custom'` (clamped 8..92%), guaranteeing
-    every card stays strictly inside `>= 48px` safe margins.
+    v5.2.6-posfix: Resolves exact broadcast-safe (x, y) top-left pixel coordinates on 1920x1080
+    matching Live Studio's 4% horizontal / 5% top / 8% bottom margins for the 9 standard regions
+    plus `'custom'` (clamped 0..100% into `>= 48px` 4-edge safe-box), guaranteeing every card
+    stays strictly inside safe margins and never clips off-screen.
     """
     eff_w = max(320, int(frame_w))
     eff_h = max(180, int(frame_h))
@@ -4160,10 +4223,19 @@ def resolve_youtube_cta_overlay_coords(
     max_x = max(min_x, eff_w - eff_box_w - safe_margin)
     min_y = safe_margin
     max_y = max(min_y, eff_h - eff_box_h - safe_margin)
+
+    preset_x_margin = max(safe_margin, int(round(eff_w * 0.04)))
+    preset_top_margin = max(safe_margin, int(round(eff_h * 0.05)))
+    preset_bottom_margin = max(safe_margin, int(round(eff_h * 0.08)))
+
+    left_x = max(min_x, min(max_x, preset_x_margin))
+    right_x = max(min_x, min(max_x, eff_w - eff_box_w - preset_x_margin))
+    top_y = max(min_y, min(max_y, preset_top_margin))
+    bottom_y = max(min_y, min(max_y, eff_h - eff_box_h - preset_bottom_margin))
     center_x = (eff_w - eff_box_w) // 2
     center_y = (eff_h - eff_box_h) // 2
 
-    norm_anchor = str(anchor or "bottom_right").strip().lower()
+    norm_anchor = normalize_youtube_cta_anchor(anchor) or "bottom_right"
     if norm_anchor == "custom":
         try:
             x_pct = float(custom_x_pct) if custom_x_pct is not None else 80.0
@@ -4173,24 +4245,24 @@ def resolve_youtube_cta_overlay_coords(
             y_pct = float(custom_y_pct) if custom_y_pct is not None else 84.0
         except (TypeError, ValueError):
             y_pct = 84.0
-        x_pct = max(8.0, min(92.0, x_pct))
-        y_pct = max(8.0, min(92.0, y_pct))
+        x_pct = max(0.0, min(100.0, x_pct))
+        y_pct = max(0.0, min(100.0, y_pct))
         raw_x = int(round((eff_w * (x_pct / 100.0)) - (eff_box_w / 2.0)))
         raw_y = int(round((eff_h * (y_pct / 100.0)) - (eff_box_h / 2.0)))
         return (max(min_x, min(max_x, raw_x)), max(min_y, min(max_y, raw_y)))
 
     grid_map: dict[str, tuple[int, int]] = {
-        "top_left": (min_x, min_y),
-        "top_center": (center_x, min_y),
-        "top_right": (max_x, min_y),
-        "middle_left": (min_x, center_y),
+        "top_left": (left_x, top_y),
+        "top_center": (center_x, top_y),
+        "top_right": (right_x, top_y),
+        "middle_left": (left_x, center_y),
         "center": (center_x, center_y),
-        "middle_right": (max_x, center_y),
-        "bottom_left": (min_x, max_y),
-        "bottom_center": (center_x, max_y),
-        "bottom_right": (max_x, max_y),
+        "middle_right": (right_x, center_y),
+        "bottom_left": (left_x, bottom_y),
+        "bottom_center": (center_x, bottom_y),
+        "bottom_right": (right_x, bottom_y),
     }
-    x_val, y_val = grid_map.get(norm_anchor, (max_x, max_y))
+    x_val, y_val = grid_map.get(norm_anchor, (right_x, bottom_y))
     return (max(min_x, min(max_x, x_val)), max(min_y, min(max_y, y_val)))
 
 
@@ -4260,12 +4332,36 @@ def plan_youtube_cta_overlays(
                     continue
                 dur_sec = min(dur_sec, max(0.5, nar_dur - start_sec))
 
-            raw_anchor = str(raw_p.get("anchor") or "bottom_right").strip().lower()
-            anchor = raw_anchor if raw_anchor in YOUTUBE_CTA_ANCHORS else "bottom_right"
-            custom_x_pct = raw_p.get("customXPercent")
-            custom_y_pct = raw_p.get("customYPercent")
+            raw_anchor_val = (
+                raw_p.get("anchor")
+                or raw_p.get("position")
+                or raw_p.get("placement")
+                or raw_p.get("pos")
+                or raw_p.get("region")
+                or raw_p.get("align")
+            )
+            norm_anchor = normalize_youtube_cta_anchor(raw_anchor_val)
+            custom_x_pct = next(
+                (
+                    raw_p.get(k)
+                    for k in ("customXPercent", "customX", "xPct", "xPercent", "custom_x_percent", "custom_x", "x_pct")
+                    if raw_p.get(k) is not None and raw_p.get(k) != ""
+                ),
+                None,
+            )
+            custom_y_pct = next(
+                (
+                    raw_p.get(k)
+                    for k in ("customYPercent", "customY", "yPct", "yPercent", "custom_y_percent", "custom_y", "y_pct")
+                    if raw_p.get(k) is not None and raw_p.get(k) != ""
+                ),
+                None,
+            )
+            if not norm_anchor:
+                norm_anchor = "custom" if (custom_x_pct is not None or custom_y_pct is not None) else "bottom_right"
+            anchor = norm_anchor if norm_anchor in YOUTUBE_CTA_ANCHORS else "bottom_right"
             try:
-                scale = max(0.75, min(1.25, float(raw_p.get("scale", 1.0))))
+                scale = max(0.6, min(1.5, float(raw_p.get("scale", 1.0))))
             except (TypeError, ValueError):
                 scale = 1.0
             ov_x, ov_y = resolve_youtube_cta_overlay_coords(
@@ -4298,8 +4394,8 @@ def plan_youtube_cta_overlays(
                 "customSubtitle": str(raw_p.get("customSubtitle") or "").strip(),
                 "isCustomPlacement": True,
                 "placementId": entry_id,
-                **({"customXPercent": max(8.0, min(92.0, float(custom_x_pct)))} if anchor == "custom" and custom_x_pct is not None else {}),
-                **({"customYPercent": max(8.0, min(92.0, float(custom_y_pct)))} if anchor == "custom" and custom_y_pct is not None else {}),
+                **({"customXPercent": max(0.0, min(100.0, float(custom_x_pct)))} if anchor == "custom" and custom_x_pct is not None else {}),
+                **({"customYPercent": max(0.0, min(100.0, float(custom_y_pct)))} if anchor == "custom" and custom_y_pct is not None else {}),
             })
         custom_plans.sort(key=lambda item: float(item["narrationStartSec"]))
         for slot_idx, item in enumerate(custom_plans):

@@ -430,6 +430,73 @@ export function computeNextYoutubeCtaStartSec(
   return Math.round(Math.min(maxValidSec, Math.max(0, base)) * 100) / 100;
 }
 
+const YOUTUBE_CTA_ANCHOR_ALIASES: Record<string, YoutubeCtaAnchor> = {
+  top_left: 'top_left',
+  topleft: 'top_left',
+  sol_ust: 'top_left',
+  ust_sol: 'top_left',
+  top_center: 'top_center',
+  topcenter: 'top_center',
+  orta_ust: 'top_center',
+  ust_orta: 'top_center',
+  top_right: 'top_right',
+  topright: 'top_right',
+  sag_ust: 'top_right',
+  ust_sag: 'top_right',
+  middle_left: 'middle_left',
+  middleleft: 'middle_left',
+  center_left: 'middle_left',
+  sol_orta: 'middle_left',
+  orta_sol: 'middle_left',
+  center: 'center',
+  middle: 'center',
+  middle_center: 'center',
+  middlecenter: 'center',
+  tam_orta: 'center',
+  merkez: 'center',
+  orta: 'center',
+  middle_right: 'middle_right',
+  middleright: 'middle_right',
+  center_right: 'middle_right',
+  sag_orta: 'middle_right',
+  orta_sag: 'middle_right',
+  bottom_left: 'bottom_left',
+  bottomleft: 'bottom_left',
+  sol_alt: 'bottom_left',
+  alt_sol: 'bottom_left',
+  bottom_center: 'bottom_center',
+  bottomcenter: 'bottom_center',
+  orta_alt: 'bottom_center',
+  alt_orta: 'bottom_center',
+  bottom_right: 'bottom_right',
+  bottomright: 'bottom_right',
+  sag_alt: 'bottom_right',
+  alt_sag: 'bottom_right',
+  custom: 'custom',
+  ozel: 'custom',
+  custom_xy: 'custom',
+  xy: 'custom',
+  coords: 'custom',
+};
+
+export function normalizeYoutubeCtaAnchor(raw: unknown): YoutubeCtaAnchor | null {
+  if (typeof raw !== 'string') return null;
+  const key = raw
+    .trim()
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/İ/g, 'i')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[-\s]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '');
+  if (!key) return null;
+  return YOUTUBE_CTA_ANCHOR_ALIASES[key] ?? null;
+}
+
 export function normalizeYoutubeCtaPlacements(
   raw: unknown,
   maxTimelineSec?: number
@@ -443,7 +510,7 @@ export function normalizeYoutubeCtaPlacements(
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
 
-    const rawVariant = String(obj.variantId || '').trim().toLowerCase() as YoutubeCtaVariantId;
+    const rawVariant = String(obj.variantId || obj.variant || '').trim().toLowerCase() as YoutubeCtaVariantId;
     const variantMeta = YOUTUBE_CTA_VARIANT_IDS.has(rawVariant)
       ? getYoutubeCtaVariantMeta(rawVariant)
       : YOUTUBE_CTA_VARIANTS[0];
@@ -456,10 +523,15 @@ export function normalizeYoutubeCtaPlacements(
     }
 
     const durationSec = clampCtaDurationSec(obj.durationSec, variantMeta.defaultDurationSec);
-    const rawAnchor = String(obj.anchor || '').trim().toLowerCase() as YoutubeCtaAnchor;
-    const anchor: YoutubeCtaAnchor = YOUTUBE_CTA_ANCHOR_SET.has(rawAnchor)
-      ? rawAnchor
-      : variantMeta.defaultAnchor;
+    const rawCustomX = obj.customXPercent ?? obj.customX ?? obj.xPct ?? obj.xPercent;
+    const rawCustomY = obj.customYPercent ?? obj.customY ?? obj.yPct ?? obj.yPercent;
+    const parsedAnchor =
+      normalizeYoutubeCtaAnchor(obj.anchor) ??
+      normalizeYoutubeCtaAnchor(obj.position) ??
+      normalizeYoutubeCtaAnchor(obj.placement);
+    const anchor: YoutubeCtaAnchor =
+      parsedAnchor ??
+      (rawCustomX !== undefined || rawCustomY !== undefined ? 'custom' : variantMeta.defaultAnchor);
 
     const scale = clampCtaScale(obj.scale, variantMeta.defaultScale);
     const customTitle =
@@ -489,8 +561,8 @@ export function normalizeYoutubeCtaPlacements(
       scale,
       ...(anchor === 'custom'
         ? {
-            customXPercent: clampCtaCustomPercent(obj.customXPercent, 80),
-            customYPercent: clampCtaCustomPercent(obj.customYPercent, 84),
+            customXPercent: clampCtaCustomPercent(rawCustomX, 80),
+            customYPercent: clampCtaCustomPercent(rawCustomY, 84),
           }
         : {}),
       ...(customTitle ? { customTitle } : {}),

@@ -25,9 +25,10 @@
 
   #card-wrap {
     position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate3d(-50%, -50%, 0);
+    left: 0;
+    top: 0;
+    transform-origin: 50% 50%;
+    transform: translate3d(0, 0, 0);
     opacity: 0;
     will-change: transform, opacity;
   }
@@ -509,6 +510,264 @@
   var targets = [];
   var layoutInfo = { w: 680, h: 100, pts: [] };
   var currentDurationSec = 6.0;
+  var STAGE_W = 1920;
+  var STAGE_H = 1080;
+  var SAFE_X_PRESET = Math.round(STAGE_W * 0.04);      // 77px (4% — matches Live Studio)
+  var SAFE_TOP_PRESET = Math.round(STAGE_H * 0.05);    // 54px (5% — matches Live Studio)
+  var SAFE_BOTTOM_PRESET = Math.round(STAGE_H * 0.08); // 86px (8% — matches Live Studio)
+  var SAFE_BOX_MIN_MARGIN = 48;
+
+  var placementSpec = {
+    anchor: 'bottom_right',
+    hasExplicitAnchor: false,
+    customXPercent: null,
+    customYPercent: null,
+    overlayX: null,
+    overlayY: null,
+    scale: 1.0
+  };
+  var resolvedBox = {
+    baseX: 0,
+    baseY: 0,
+    centerX: 960,
+    centerY: 540,
+    cardW: 680,
+    cardH: 100,
+    scaledW: 680,
+    scaledH: 100,
+    scale: 1.0
+  };
+
+  var ANCHOR_ALIASES = {
+    'top_left': 'top_left',
+    'topleft': 'top_left',
+    'sol_ust': 'top_left',
+    'ust_sol': 'top_left',
+    'top_center': 'top_center',
+    'topcenter': 'top_center',
+    'orta_ust': 'top_center',
+    'ust_orta': 'top_center',
+    'top_right': 'top_right',
+    'topright': 'top_right',
+    'sag_ust': 'top_right',
+    'ust_sag': 'top_right',
+    'middle_left': 'middle_left',
+    'middleleft': 'middle_left',
+    'center_left': 'middle_left',
+    'sol_orta': 'middle_left',
+    'orta_sol': 'middle_left',
+    'center': 'center',
+    'middle': 'center',
+    'middle_center': 'center',
+    'middlecenter': 'center',
+    'tam_orta': 'center',
+    'merkez': 'center',
+    'orta': 'center',
+    'middle_right': 'middle_right',
+    'middleright': 'middle_right',
+    'center_right': 'middle_right',
+    'sag_orta': 'middle_right',
+    'orta_sag': 'middle_right',
+    'bottom_left': 'bottom_left',
+    'bottomleft': 'bottom_left',
+    'sol_alt': 'bottom_left',
+    'alt_sol': 'bottom_left',
+    'bottom_center': 'bottom_center',
+    'bottomcenter': 'bottom_center',
+    'orta_alt': 'bottom_center',
+    'alt_orta': 'bottom_center',
+    'bottom_right': 'bottom_right',
+    'bottomright': 'bottom_right',
+    'sag_alt': 'bottom_right',
+    'alt_sag': 'bottom_right',
+    'custom': 'custom',
+    'ozel': 'custom',
+    'custom_xy': 'custom',
+    'xy': 'custom',
+    'coords': 'custom'
+  };
+
+  function normalizeAnchorValue(raw) {
+    var s = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/ı/g, 'i')
+      .replace(/İ/g, 'i')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ş/g, 's')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c')
+      .replace(/[-\s]+/g, '_')
+      .replace(/[^a-z0-9_]/g, '');
+    if (!s) return '';
+    return ANCHOR_ALIASES[s] || '';
+  }
+
+  function parseFiniteNum(val) {
+    if (val === null || val === undefined || val === '') return null;
+    var n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function pickFirstFiniteNum(obj, keys, params, paramKeys) {
+    if (obj && typeof obj === 'object') {
+      for (var i = 0; i < keys.length; i++) {
+        var n = parseFiniteNum(obj[keys[i]]);
+        if (n !== null) return n;
+      }
+    }
+    if (params && paramKeys) {
+      for (var j = 0; j < paramKeys.length; j++) {
+        var pn = parseFiniteNum(params.get(paramKeys[j]));
+        if (pn !== null) return pn;
+      }
+    }
+    return null;
+  }
+
+  function clampVal(v, lo, hi) {
+    if (hi < lo) return lo;
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function parsePlacementSpec(d, params) {
+    var rawAnchor = '';
+    var anchorKeys = ['anchor', 'position', 'placement', 'pos', 'region', 'align'];
+    for (var i = 0; i < anchorKeys.length; i++) {
+      var cand = d && d[anchorKeys[i]];
+      if (typeof cand === 'string' && cand.trim()) {
+        var norm = normalizeAnchorValue(cand);
+        if (norm) {
+          rawAnchor = norm;
+          break;
+        }
+      }
+    }
+    if (!rawAnchor && params) {
+      for (var j = 0; j < anchorKeys.length; j++) {
+        var pc = params.get(anchorKeys[j]);
+        if (pc && pc.trim()) {
+          var pnorm = normalizeAnchorValue(pc);
+          if (pnorm) {
+            rawAnchor = pnorm;
+            break;
+          }
+        }
+      }
+    }
+
+    var cx = pickFirstFiniteNum(
+      d,
+      ['customXPercent', 'customX', 'xPct', 'xPercent', 'custom_x_percent', 'custom_x', 'x_pct'],
+      params,
+      ['customXPercent', 'customX', 'xPct']
+    );
+    var cy = pickFirstFiniteNum(
+      d,
+      ['customYPercent', 'customY', 'yPct', 'yPercent', 'custom_y_percent', 'custom_y', 'y_pct'],
+      params,
+      ['customYPercent', 'customY', 'yPct']
+    );
+    var ovX = pickFirstFiniteNum(d, ['overlayX', 'overlay_x'], params, ['overlayX']);
+    var ovY = pickFirstFiniteNum(d, ['overlayY', 'overlay_y'], params, ['overlayY']);
+    var rawScale = pickFirstFiniteNum(d, ['scale', 'ctaScale'], params, ['scale']);
+    var effScale = rawScale !== null ? clampVal(rawScale, 0.6, 1.5) : 1.0;
+
+    var hasExplicitAnchor = Boolean(rawAnchor);
+    var effAnchor = rawAnchor;
+    if (!effAnchor) {
+      if (cx !== null || cy !== null) {
+        effAnchor = 'custom';
+        hasExplicitAnchor = true;
+      } else {
+        effAnchor = 'bottom_right';
+      }
+    }
+
+    return {
+      anchor: effAnchor,
+      hasExplicitAnchor: hasExplicitAnchor,
+      customXPercent: cx !== null ? clampVal(cx, 0, 100) : null,
+      customYPercent: cy !== null ? clampVal(cy, 0, 100) : null,
+      overlayX: ovX,
+      overlayY: ovY,
+      scale: effScale
+    };
+  }
+
+  function applyCardPlacement(spec, measured) {
+    var cardW = Math.max(40, Number(measured.w) || 680);
+    var cardH = Math.max(32, Number(measured.h) || 100);
+    var scale = clampVal(Number(spec.scale) || 1.0, 0.6, 1.5);
+    var scaledW = cardW * scale;
+    var scaledH = cardH * scale;
+
+    // 4-edge broadcast safe-box clamp: card NEVER overflows 1920x1080
+    var minMarginX = (scaledW + SAFE_BOX_MIN_MARGIN * 2 <= STAGE_W) ? SAFE_BOX_MIN_MARGIN : 16;
+    var minMarginY = (scaledH + SAFE_BOX_MIN_MARGIN * 2 <= STAGE_H) ? SAFE_BOX_MIN_MARGIN : 16;
+    var minX = minMarginX;
+    var maxX = Math.max(minX, STAGE_W - scaledW - minMarginX);
+    var minY = minMarginY;
+    var maxY = Math.max(minY, STAGE_H - scaledH - minMarginY);
+
+    var leftX = SAFE_X_PRESET;
+    var centerXTopLeft = (STAGE_W - scaledW) / 2;
+    var rightX = STAGE_W - SAFE_X_PRESET - scaledW;
+    var topY = SAFE_TOP_PRESET;
+    var middleY = (STAGE_H - scaledH) / 2;
+    var bottomY = STAGE_H - SAFE_BOTTOM_PRESET - scaledH;
+
+    var rawX = rightX;
+    var rawY = bottomY;
+
+    if (spec.anchor === 'custom') {
+      var xPct = spec.customXPercent !== null ? spec.customXPercent : 80;
+      var yPct = spec.customYPercent !== null ? spec.customYPercent : 84;
+      rawX = (STAGE_W * (xPct / 100)) - (scaledW / 2);
+      rawY = (STAGE_H * (yPct / 100)) - (scaledH / 2);
+    } else if (!spec.hasExplicitAnchor && spec.overlayX !== null && spec.overlayY !== null) {
+      // Legacy overlayX/overlayY-only fallback when no anchor or custom coords were supplied
+      rawX = spec.overlayX;
+      rawY = spec.overlayY;
+    } else {
+      switch (spec.anchor) {
+        case 'top_left':      rawX = leftX;          rawY = topY;    break;
+        case 'top_center':    rawX = centerXTopLeft; rawY = topY;    break;
+        case 'top_right':     rawX = rightX;         rawY = topY;    break;
+        case 'middle_left':   rawX = leftX;          rawY = middleY; break;
+        case 'center':        rawX = centerXTopLeft; rawY = middleY; break;
+        case 'middle_right':  rawX = rightX;         rawY = middleY; break;
+        case 'bottom_left':   rawX = leftX;          rawY = bottomY; break;
+        case 'bottom_center': rawX = centerXTopLeft; rawY = bottomY; break;
+        case 'bottom_right':
+        default:              rawX = rightX;         rawY = bottomY; break;
+      }
+    }
+
+    var baseX = clampVal(rawX, minX, maxX);
+    var baseY = clampVal(rawY, minY, maxY);
+    var centerX = baseX + scaledW / 2;
+    var centerY = baseY + scaledH / 2;
+
+    // Place unscaled wrap so its 50%/50% transform-origin lands at exact (centerX, centerY)
+    wrap.style.left = (centerX - cardW / 2).toFixed(2) + 'px';
+    wrap.style.top = (centerY - cardH / 2).toFixed(2) + 'px';
+    wrap.style.transformOrigin = '50% 50%';
+
+    resolvedBox = {
+      baseX: Math.round(baseX * 100) / 100,
+      baseY: Math.round(baseY * 100) / 100,
+      centerX: Math.round(centerX * 100) / 100,
+      centerY: Math.round(centerY * 100) / 100,
+      cardW: Math.round(cardW * 100) / 100,
+      cardH: Math.round(cardH * 100) / 100,
+      scaledW: Math.round(scaledW * 100) / 100,
+      scaledH: Math.round(scaledH * 100) / 100,
+      scale: scale
+    };
+    return resolvedBox;
+  }
 
   function clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -757,9 +1016,40 @@
     }
 
     targets = Array.prototype.slice.call(root.querySelectorAll('[data-target]'));
+    placementSpec = parsePlacementSpec(d, params);
+
+    // Lock each button's minWidth to max(idle, clicked) so clicking never expands or shifts the card
     wrap.style.opacity = '1';
-    wrap.style.transform = 'translate3d(-50%, -50%, 0) scale(1)';
+    wrap.style.left = '0px';
+    wrap.style.top = '0px';
+    wrap.style.transformOrigin = '50% 50%';
+    wrap.style.transform = 'none';
+    for (var ti = 0; ti < targets.length; ti++) {
+      var btnEl = targets[ti];
+      if (btnEl.classList.contains('circle-btn')) continue;
+      var lblNode = btnEl.querySelector('[data-role="label"]');
+      var idleTxt = btnEl.getAttribute('data-label') || '';
+      var clickedTxt = btnEl.getAttribute('data-clicked-label') || idleTxt;
+      if (lblNode && clickedTxt && clickedTxt !== idleTxt) {
+        var idleW = btnEl.getBoundingClientRect().width;
+        btnEl.classList.add('is-clicked');
+        lblNode.textContent = clickedTxt;
+        var clickedW = btnEl.getBoundingClientRect().width;
+        btnEl.classList.remove('is-clicked');
+        lblNode.textContent = idleTxt;
+        var lockedW = Math.ceil(Math.max(idleW, clickedW));
+        if (lockedW > 0) {
+          btnEl.style.minWidth = lockedW + 'px';
+        }
+      }
+    }
+
+    // Measure true unscaled card dimensions & button centers at origin
     layoutInfo = measureTargets();
+
+    // Position card with 1:1 Live Studio WYSIWYG coordinates & 4-edge safe-box clamp
+    applyCardPlacement(placementSpec, layoutInfo);
+    wrap.style.transform = 'translate3d(0px, 0px, 0) scale(' + resolvedBox.scale.toFixed(4) + ')';
 
     window.__YT_CTA_META__ = {
       variant: variant,
@@ -767,7 +1057,19 @@
       realChannelName: realChannel,
       resolvedTitle: resolvedTitle,
       hasLogo: Boolean(logoSrc),
-      isChannelBrandedVariant: Boolean(CHANNEL_BRANDED_VARIANTS[variant])
+      isChannelBrandedVariant: Boolean(CHANNEL_BRANDED_VARIANTS[variant]),
+      anchor: placementSpec.anchor,
+      customXPercent: placementSpec.customXPercent,
+      customYPercent: placementSpec.customYPercent,
+      scale: resolvedBox.scale,
+      baseX: resolvedBox.baseX,
+      baseY: resolvedBox.baseY,
+      centerX: resolvedBox.centerX,
+      centerY: resolvedBox.centerY,
+      cardW: resolvedBox.cardW,
+      cardH: resolvedBox.cardH,
+      scaledW: resolvedBox.scaledW,
+      scaledH: resolvedBox.scaledH
     };
 
     if (typeof window.setTime === 'function') {
@@ -801,9 +1103,21 @@
       cardDy = Math.sin((t - inDur) * 1.8) * 1.5;
     }
 
+    // Re-sync layout if webfont/image load altered unscaled card width/height
+    var liveW = wrap.offsetWidth;
+    var liveH = wrap.offsetHeight;
+    if (liveW > 0 && liveH > 0 && (Math.abs(liveW - layoutInfo.w) > 1.5 || Math.abs(liveH - layoutInfo.h) > 1.5)) {
+      wrap.style.left = '0px';
+      wrap.style.top = '0px';
+      wrap.style.transform = 'none';
+      layoutInfo = measureTargets();
+      applyCardPlacement(placementSpec, layoutInfo);
+    }
+
+    var effScale = resolvedBox.scale * cardScale;
     wrap.style.opacity = cardAlpha.toFixed(4);
     wrap.style.transform =
-      'translate3d(-50%, calc(-50% + ' + cardDy.toFixed(2) + 'px), 0) scale(' + cardScale.toFixed(4) + ')';
+      'translate3d(0px, ' + cardDy.toFixed(2) + 'px, 0) scale(' + effScale.toFixed(4) + ')';
 
     // 2. Interactive Cursor + Sequential Button Click Timeline (0.75s .. dur - 0.80s)
     var pts = layoutInfo.pts;

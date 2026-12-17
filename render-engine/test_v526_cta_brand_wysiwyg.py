@@ -48,11 +48,11 @@ def main() -> None:
     # -------------------------------------------------------------------------
     # 1) Version bump & zero hardcoded channel name check
     # -------------------------------------------------------------------------
-    assert rco.CUSTOM_CTA_TEMPLATE_VERSION == "v5.2.6", (
-        f"Expected CUSTOM_CTA_TEMPLATE_VERSION == 'v5.2.6', got {rco.CUSTOM_CTA_TEMPLATE_VERSION}"
+    assert rco.CUSTOM_CTA_TEMPLATE_VERSION == "v5.2.6-posfix", (
+        f"Expected CUSTOM_CTA_TEMPLATE_VERSION == 'v5.2.6-posfix', got {rco.CUSTOM_CTA_TEMPLATE_VERSION}"
     )
-    assert rco.CTA_CACHE_VERSION == "v5.2.6", (
-        f"Expected CTA_CACHE_VERSION == 'v5.2.6', got {rco.CTA_CACHE_VERSION}"
+    assert rco.CTA_CACHE_VERSION == "v5.2.6-posfix", (
+        f"Expected CTA_CACHE_VERSION == 'v5.2.6-posfix', got {rco.CTA_CACHE_VERSION}"
     )
     assert not re.search(r"s[üu]mer\s+kronikleri", rco.DEFAULT_CHANNEL_NAME, re.IGNORECASE), (
         f"DEFAULT_CHANNEL_NAME must not hardcode a specific channel: {rco.DEFAULT_CHANNEL_NAME}"
@@ -61,7 +61,7 @@ def main() -> None:
     assert not re.search(r"s[üu]mer\s+kronikleri", rco_src, re.IGNORECASE), (
         "render_cta_overlays.py must not hardcode 'Sümer Kronikleri'"
     )
-    print("PASS [1/4]: render_cta_overlays.py version bumped to v5.2.6 & zero hardcoded channel name")
+    print("PASS [1/5]: render_cta_overlays.py version bumped to v5.2.6-posfix & zero hardcoded channel name")
     passed += 1
 
     # -------------------------------------------------------------------------
@@ -242,7 +242,51 @@ def main() -> None:
         )
         assert settings_tl["channelName"] == "Timeline Marka Kanalı", f"Got: {settings_tl}"
 
-    print("PASS [2/4]: Project-isolated brand settings, placeholder inheritance, alias keys, timeline fallback, base64 logo & cache fingerprint verified")
+        # Cache key MUST also invalidate on anchor, customX/Y, and scale changes (v5.2.6-posfix)
+        key_br = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "anchor": "bottom_right"},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        key_tl = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "anchor": "top_left"},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        key_custom_a = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "anchor": "custom", "customX": 22, "customY": 78},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        key_custom_b = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "anchor": "custom", "customX": 78, "customY": 22},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        key_scaled = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "anchor": "bottom_right", "scale": 1.2},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        assert len({key_br, key_tl, key_custom_a, key_custom_b, key_scaled}) == 5, (
+            "Cache keys MUST differ across anchor, customX/Y, and scale"
+        )
+        # Alias equivalence: 'bottom-right' == 'bottom_right' == 'Sağ Alt'
+        key_br_hyphen = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "position": "bottom-right"},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        key_br_tr = rco.compute_custom_cta_cache_key(
+            plan={**legacy_placement, "placement": "Sağ Alt"},
+            channel_name="Test Kanalı",
+            logo_path=logo_file,
+        )
+        assert key_br == key_br_hyphen == key_br_tr, (
+            "Equivalent anchor aliases ('bottom_right', 'bottom-right', 'Sağ Alt') must share cache key"
+        )
+
+    print("PASS [2/5]: Project-isolated brand settings, placeholder inheritance, alias keys, position cache fingerprint & base64 logo verified")
     passed += 1
 
     # -------------------------------------------------------------------------
@@ -261,14 +305,53 @@ def main() -> None:
         "youtube_cta_custom.html must not hardcode 'Sümer Kronikleri'"
     )
 
-    # Optional live Playwright check if installed in environment
-    pw_checked = False
-    try:
-        from playwright.sync_api import sync_playwright  # type: ignore
+    # -------------------------------------------------------------------------
+    # 3) Live Playwright 1920x1080 RGBA Pixel Proof: Brand + Positioning (WYSIWYG)
+    # -------------------------------------------------------------------------
+    from playwright.sync_api import sync_playwright  # type: ignore
+    from PIL import Image  # type: ignore
+    import numpy as np  # type: ignore
 
+    sys.path.insert(0, str(RENDER_DIR))
+    import render_v2 as rv2  # noqa: E402
+
+    def measure_rgba_opaque_bbox(png_path: Path, alpha_threshold: int = 10) -> dict:
+        img = Image.open(png_path).convert("RGBA")
+        w_img, h_img = img.size
+        assert (w_img, h_img) == (1920, 1080), f"Expected 1920x1080 frame, got {(w_img, h_img)}"
+        arr = np.asarray(img)
+        alpha = arr[:, :, 3]
+        ys, xs = np.nonzero(alpha > alpha_threshold)
+        assert len(xs) > 500, f"Expected visible CTA pixels (alpha>{alpha_threshold}), found {len(xs)}"
+        min_x = int(xs.min())
+        max_x = int(xs.max())
+        min_y = int(ys.min())
+        max_y = int(ys.max())
+        center_x = float(xs.mean())
+        center_y = float(ys.mean())
+        bbox_cx = (min_x + max_x) / 2.0
+        bbox_cy = (min_y + max_y) / 2.0
+        return {
+            "min_x": min_x,
+            "max_x": max_x,
+            "min_y": min_y,
+            "max_y": max_y,
+            "width": max_x - min_x + 1,
+            "height": max_y - min_y + 1,
+            "center_x": round(center_x, 1),
+            "center_y": round(center_y, 1),
+            "bbox_cx": round(bbox_cx, 1),
+            "bbox_cy": round(bbox_cy, 1),
+            "opaque_pixels": int(len(xs)),
+        }
+
+    pw_measurements: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="v526_cta_pw_pos_") as pw_tmp:
+        pw_tmp_path = Path(pw_tmp)
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1920, "height": 1080})
+            browser = rco.render_motion.launch_browser(p)
+            context = browser.new_context(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+            page = context.new_page()
             page.goto((MOTION_DIR / "templates" / "youtube_cta_custom.html").as_uri(), wait_until="load")
 
             # Logo-present case with legacy placeholder "Belgesel Kanalı"
@@ -276,7 +359,7 @@ def main() -> None:
             meta_with_logo = page.evaluate(
                 """(payload) => {
                     window.initMotion(payload);
-                    window.setTime(2.6);
+                    window.setTime(2.6, 6.0);
                     const img = document.getElementById('ctaBrandLogoImg');
                     const text = document.getElementById('stage').innerText;
                     return {
@@ -287,12 +370,14 @@ def main() -> None:
                     };
                 }""",
                 {
-                    "templateId": "subscribe_bell",
+                    "variant": "subscribe_bell",
                     "channelName": "Test Kanalı",
                     "customTitle": "Belgesel Kanalı",
                     "customSubtitle": "Yeni belgeselleri kaçırma",
                     "logoDataUri": data_uri,
-                    "duration": 6.0,
+                    "durationSec": 6.0,
+                    "anchor": "bottom_right",
+                    "scale": 1.0,
                 },
             )
             assert "Test Kanalı" in meta_with_logo["text"], f"Expected 'Test Kanalı' in rendered DOM: {meta_with_logo}"
@@ -303,38 +388,136 @@ def main() -> None:
             meta_no_logo = page.evaluate(
                 """(payload) => {
                     window.initMotion(payload);
-                    window.setTime(2.6);
+                    window.setTime(2.6, 6.0);
                     return {
                         imgCount: document.querySelectorAll('#stage img').length,
                         text: document.getElementById('stage').innerText,
                     };
                 }""",
                 {
-                    "templateId": "subscribe_like_pair",
+                    "variant": "subscribe_like_pair",
                     "channelName": "Logosuz Kanal",
                     "customTitle": "",
                     "logoDataUri": "",
-                    "duration": 6.0,
+                    "durationSec": 6.0,
+                    "anchor": "top_left",
+                    "scale": 1.0,
                 },
             )
             assert meta_no_logo["imgCount"] == 0, f"Logo-less CTA must render 0 <img> tags: {meta_no_logo}"
             assert "Logosuz Kanal" in meta_no_logo["text"]
-            browser.close()
-            pw_checked = True
-    except Exception:
-        pw_checked = False
 
-    print(
-        f"PASS [3/4]: youtube_cta_custom.html flat-2D determinism & window.initMotion verified (playwright_live={pw_checked})"
+            # End-to-end plan_youtube_cta_overlays -> build_custom_cta_payload -> Playwright 1920x1080 PNG pixel measurements
+            pos_cases = [
+                (
+                    "bottom-right",
+                    {
+                        "id": "pos_br",
+                        "variantId": "minimal_badge",
+                        "startSec": 50,
+                        "durationSec": 6.0,
+                        "anchor": "bottom-right",
+                        "scale": 1.0,
+                    },
+                ),
+                (
+                    "top-left",
+                    {
+                        "id": "pos_tl",
+                        "variantId": "like_comment_pair",
+                        "startSec": 300,
+                        "durationSec": 6.0,
+                        "anchor": "top-left",
+                        "scale": 1.0,
+                    },
+                ),
+                (
+                    "custom_22_78",
+                    {
+                        "id": "pos_custom",
+                        "variantId": "minimal_badge",
+                        "startSec": 600,
+                        "durationSec": 6.0,
+                        "anchor": "custom",
+                        "customX": 22,
+                        "customY": 78,
+                        "scale": 1.0,
+                    },
+                ),
+            ]
+            planned_cases = rv2.plan_youtube_cta_overlays(
+                narration_dur_sec=1200.0,
+                enabled=True,
+                cta_placements=[cfg for _, cfg in pos_cases],
+            )
+            assert len(planned_cases) == 3, f"Expected 3 planned CTAs, got {len(planned_cases)}"
+
+            for (case_name, _), plan in zip(pos_cases, planned_cases):
+                payload = rco.build_custom_cta_payload(
+                    plan=plan,
+                    channel_name="Test Kanalı",
+                    logo_path=None,
+                )
+                page.evaluate(
+                    "(d) => { window.initMotion(d); window.setTime(2.6, d.durationSec || 6.0); }",
+                    payload,
+                )
+                png_out = pw_tmp_path / f"cta_{case_name}.png"
+                page.screenshot(path=str(png_out), type="png", omit_background=True, animations="disabled")
+                stats = measure_rgba_opaque_bbox(png_out, alpha_threshold=10)
+                pw_measurements[case_name] = stats
+                assert 0 <= stats["min_x"] and stats["max_x"] <= 1920, f"{case_name} X out of bounds: {stats}"
+                assert 0 <= stats["min_y"] and stats["max_y"] <= 1080, f"{case_name} Y out of bounds: {stats}"
+
+            # Also prove scale works (1.25 wider/taller than 0.80)
+            scale_widths = {}
+            for sc in (0.80, 1.25):
+                pl = rco.build_custom_cta_payload(
+                    plan={"variant": "minimal_badge", "durationSec": 6.0, "anchor": "bottom_right", "scale": sc},
+                    channel_name="Test Kanalı",
+                    logo_path=None,
+                )
+                page.evaluate("(d) => { window.initMotion(d); window.setTime(2.6, 6.0); }", pl)
+                png_sc = pw_tmp_path / f"cta_scale_{int(sc*100)}.png"
+                page.screenshot(path=str(png_sc), type="png", omit_background=True, animations="disabled")
+                scale_widths[sc] = measure_rgba_opaque_bbox(png_sc, alpha_threshold=10)["width"]
+            assert scale_widths[1.25] > scale_widths[0.80] * 1.35, (
+                f"Expected scale=1.25 to render visibly larger than scale=0.80, got {scale_widths}"
+            )
+
+            context.close()
+            browser.close()
+
+    # Assert exact quadrant & coordinate expectations on real rendered 1920x1080 RGBA PNGs
+    br = pw_measurements["bottom-right"]
+    assert br["center_x"] > 1150 and br["center_y"] > 700, f"bottom-right must be in lower-right quadrant, got {br}"
+
+    tl = pw_measurements["top-left"]
+    assert tl["center_x"] < 770 and tl["center_y"] < 380, f"top-left must be in upper-left quadrant, got {tl}"
+
+    cu = pw_measurements["custom_22_78"]
+    assert abs(cu["center_x"] - 422.4) <= 95.0, f"custom(22,78) center_x should be near 422, got {cu}"
+    assert abs(cu["center_y"] - 842.4) <= 75.0, f"custom(22,78) center_y should be near 842, got {cu}"
+    assert abs(cu["center_x"] - 960.0) > 250.0 and abs(cu["center_y"] - 540.0) > 150.0, (
+        f"custom(22,78) must NOT fall back to screen center (960,540), got {cu}"
     )
-    passed += 1
+
+    print("PASS [3/5]: youtube_cta_custom.html flat-2D determinism & brand DOM verified")
+    print(
+        "PASS [4/5]: Live Playwright 1920x1080 RGBA pixel positions verified:\n"
+        f"   - bottom-right : bbox=({br['min_x']},{br['min_y']})-({br['max_x']},{br['max_y']}) center=({br['center_x']}, {br['center_y']})\n"
+        f"   - top-left     : bbox=({tl['min_x']},{tl['min_y']})-({tl['max_x']},{tl['max_y']}) center=({tl['center_x']}, {tl['center_y']})\n"
+        f"   - custom(22,78): bbox=({cu['min_x']},{cu['min_y']})-({cu['max_x']},{cu['max_y']}) center=({cu['center_x']}, {cu['center_y']})\n"
+        f"   - scale check  : width@0.80={scale_widths[0.80]}px < width@1.25={scale_widths[1.25]}px"
+    )
+    passed += 2
 
     # -------------------------------------------------------------------------
-    # 4) render_v2.py integration check
+    # 5) render_v2.py integration check
     # -------------------------------------------------------------------------
     render_v2_src = (RENDER_DIR / "render_v2.py").read_text(encoding="utf-8")
     assert "render_cta_overlays" in render_v2_src, (
-        "render_v2.py must delegate CTA overlay rendering to render_cta_overlays (v5.2.6)"
+        "render_v2.py must delegate CTA overlay rendering to render_cta_overlays (v5.2.6-posfix)"
     )
     assert "project_dir=base_dir" in render_v2_src, (
         "render_v2.py must pass project_dir=base_dir for project-isolated CTA brand resolution"
@@ -342,10 +525,10 @@ def main() -> None:
     assert "logo_path_override" in render_v2_src, (
         "render_v2.py must thread project logo path into CTA overlay renderer"
     )
-    print("PASS [4/4]: render_v2.py CTA v5.2.6 project_dir & logo_path_override wiring verified")
+    print("PASS [5/5]: render_v2.py CTA v5.2.6-posfix project_dir & logo_path_override wiring verified")
     passed += 1
 
-    print(f"\nALL {passed}/4 v5.2.6 PYTHON CTA BRAND WYSIWYG TESTS PASSED.")
+    print(f"\nALL {passed}/5 v5.2.6-posfix PYTHON CTA BRAND & POSITION WYSIWYG TESTS PASSED.")
 
 
 if __name__ == "__main__":

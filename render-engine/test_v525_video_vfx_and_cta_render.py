@@ -38,8 +38,8 @@ class TestV525VideoVfxAndCtaRender(unittest.TestCase):
         self.assertAlmostEqual(afx.PROFILE_OPACITY["smoke"]["vivid"], 0.56, places=2)
 
     def test_02_ten_animated_red_white_cta_variants_and_cache_bump(self):
-        self.assertIn(rcta.CUSTOM_CTA_TEMPLATE_VERSION, ("v5.2.5", "v5.2.6"))
-        self.assertIn(rcta.CTA_CACHE_VERSION, ("v5.2.5", "v5.2.6"))
+        self.assertIn(rcta.CUSTOM_CTA_TEMPLATE_VERSION, ("v5.2.5", "v5.2.6", "v5.2.6-posfix"))
+        self.assertIn(rcta.CTA_CACHE_VERSION, ("v5.2.5", "v5.2.6", "v5.2.6-posfix"))
         expected_variants = {
             "subscribe_bell",
             "like_support",

@@ -48,7 +48,7 @@ import render_motion  # noqa: E402
 
 CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
-CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.6"
+CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.6-posfix"
 CTA_CUSTOM_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CTA_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CUSTOM_CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_custom.html"
@@ -688,6 +688,137 @@ def ensure_cta_overlays(
     return results
 
 
+CTA_ANCHOR_ALIASES: dict[str, str] = {
+    "top_left": "top_left",
+    "topleft": "top_left",
+    "sol_ust": "top_left",
+    "ust_sol": "top_left",
+    "top_center": "top_center",
+    "topcenter": "top_center",
+    "orta_ust": "top_center",
+    "ust_orta": "top_center",
+    "top_right": "top_right",
+    "topright": "top_right",
+    "sag_ust": "top_right",
+    "ust_sag": "top_right",
+    "middle_left": "middle_left",
+    "middleleft": "middle_left",
+    "center_left": "middle_left",
+    "sol_orta": "middle_left",
+    "orta_sol": "middle_left",
+    "center": "center",
+    "middle": "center",
+    "middle_center": "center",
+    "middlecenter": "center",
+    "tam_orta": "center",
+    "merkez": "center",
+    "orta": "center",
+    "middle_right": "middle_right",
+    "middleright": "middle_right",
+    "center_right": "middle_right",
+    "sag_orta": "middle_right",
+    "orta_sag": "middle_right",
+    "bottom_left": "bottom_left",
+    "bottomleft": "bottom_left",
+    "sol_alt": "bottom_left",
+    "alt_sol": "bottom_left",
+    "bottom_center": "bottom_center",
+    "bottomcenter": "bottom_center",
+    "orta_alt": "bottom_center",
+    "alt_orta": "bottom_center",
+    "bottom_right": "bottom_right",
+    "bottomright": "bottom_right",
+    "sag_alt": "bottom_right",
+    "alt_sag": "bottom_right",
+    "custom": "custom",
+    "ozel": "custom",
+    "custom_xy": "custom",
+    "xy": "custom",
+    "coords": "custom",
+}
+
+
+def normalize_cta_anchor(raw: Any) -> str:
+    """Normalizes English/Turkish/hyphenated/underscore CTA anchor names to canonical snake_case."""
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip().lower()
+    for src, dst in (("ı", "i"), ("İ", "i"), ("ğ", "g"), ("ü", "u"), ("ş", "s"), ("ö", "o"), ("ç", "c")):
+        s = s.replace(src, dst)
+    s = "_".join(s.replace("-", " ").split())
+    s = "".join(ch for ch in s if ch.isalnum() or ch == "_")
+    return CTA_ANCHOR_ALIASES.get(s, "")
+
+
+def _pick_first_float(plan: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for key in keys:
+        val = plan.get(key)
+        if val is None or val == "":
+            continue
+        try:
+            f = float(val)
+            if f == f and f not in (float("inf"), float("-inf")):
+                return f
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def normalize_custom_cta_position(plan: dict[str, Any]) -> dict[str, Any]:
+    """
+    v5.2.6-posfix: Single-source-of-truth position & scale normalizer for custom CTA plans.
+    Accepts `anchor`, `position`, `placement`, `pos`, `region`, `align` (including hyphenated
+    forms like `bottom-right` and Turkish labels) + `customXPercent`/`customX`/`xPct`,
+    `customYPercent`/`customY`/`yPct`, `scale`, and legacy `overlayX`/`overlayY`.
+    """
+    raw_anchor = ""
+    for key in ("anchor", "position", "placement", "pos", "region", "align"):
+        cand = normalize_cta_anchor(plan.get(key))
+        if cand:
+            raw_anchor = cand
+            break
+
+    custom_x = _pick_first_float(
+        plan,
+        ("customXPercent", "customX", "xPct", "xPercent", "custom_x_percent", "custom_x", "x_pct"),
+    )
+    custom_y = _pick_first_float(
+        plan,
+        ("customYPercent", "customY", "yPct", "yPercent", "custom_y_percent", "custom_y", "y_pct"),
+    )
+    ov_x = _pick_first_float(plan, ("overlayX", "overlay_x"))
+    ov_y = _pick_first_float(plan, ("overlayY", "overlay_y"))
+    raw_scale = _pick_first_float(plan, ("scale", "ctaScale"))
+    scale = round(max(0.6, min(1.5, raw_scale if raw_scale is not None else 1.0)), 2)
+
+    has_explicit_anchor = bool(raw_anchor)
+    eff_anchor = raw_anchor
+    if not eff_anchor:
+        if custom_x is not None or custom_y is not None:
+            eff_anchor = "custom"
+            has_explicit_anchor = True
+        elif ov_x is None or ov_y is None:
+            eff_anchor = "bottom_right"
+
+    clamped_cx = round(max(0.0, min(100.0, custom_x)), 2) if custom_x is not None else None
+    clamped_cy = round(max(0.0, min(100.0, custom_y)), 2) if custom_y is not None else None
+    if eff_anchor == "custom":
+        if clamped_cx is None:
+            clamped_cx = 80.0
+        if clamped_cy is None:
+            clamped_cy = 84.0
+
+    return {
+        "anchor": eff_anchor,
+        "hasExplicitAnchor": has_explicit_anchor,
+        "customXPercent": clamped_cx,
+        "customYPercent": clamped_cy,
+        "overlayX": int(round(ov_x)) if ov_x is not None else None,
+        "overlayY": int(round(ov_y)) if ov_y is not None else None,
+        "scale": scale,
+    }
+
+
 def build_custom_cta_payload(
     *,
     plan: dict[str, Any],
@@ -696,16 +827,18 @@ def build_custom_cta_payload(
     template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
 ) -> dict[str, Any]:
     """
-    v5.2.6: Builds the deterministic Playwright initMotion payload for `youtube_cta_custom.html`,
-    automatically replacing empty or legacy generic placeholder titles (`"Belgesel Kanalı"`,
-    `"Kanal Adı"`, `"YouTube Kanalı"`, etc.) with the active project's real channel name and
-    embedding the local logo as a zero-network base64 data URI when available.
+    v5.2.6-posfix: Builds the deterministic Playwright initMotion payload for `youtube_cta_custom.html`,
+    preserving exact 1:1 WYSIWYG position (`anchor`/`position`, `customXPercent`, `customYPercent`,
+    `overlayX`, `overlayY`, `scale`), automatically replacing empty or legacy generic placeholder
+    titles with the active project's real channel name, and embedding the local logo as a zero-network
+    base64 data URI when available.
     """
     norm_variant = str(plan.get("variant") or plan.get("variantId") or "subscribe_bell").strip().lower()
     if norm_variant not in CUSTOM_CTA_VARIANTS:
         norm_variant = "subscribe_bell"
     eff_dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
     resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    pos = normalize_custom_cta_position(plan)
 
     raw_custom_title = str(plan.get("customTitle") or "").strip()
     if is_generic_cta_channel_placeholder(raw_custom_title):
@@ -724,12 +857,10 @@ def build_custom_cta_payload(
                 "logoPath",
             )
 
-    return {
+    payload: dict[str, Any] = {
         "variant": norm_variant,
         "durationSec": eff_dur,
-        "overlayX": int(plan.get("overlayX", 1332)),
-        "overlayY": int(plan.get("overlayY", 912)),
-        "scale": max(0.75, min(1.25, float(plan.get("scale", 1.0)))),
+        "scale": pos["scale"],
         "customTitle": effective_custom_title,
         "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
         "channelName": resolved_channel,
@@ -737,6 +868,20 @@ def build_custom_cta_payload(
         "logoPath": logo_data_uri,
         "imageDataUri": logo_data_uri,
     }
+    if pos["anchor"]:
+        payload["anchor"] = pos["anchor"]
+        payload["position"] = pos["anchor"]
+    if pos["customXPercent"] is not None:
+        payload["customXPercent"] = pos["customXPercent"]
+        payload["customX"] = pos["customXPercent"]
+    if pos["customYPercent"] is not None:
+        payload["customYPercent"] = pos["customYPercent"]
+        payload["customY"] = pos["customYPercent"]
+    if pos["overlayX"] is not None:
+        payload["overlayX"] = pos["overlayX"]
+    if pos["overlayY"] is not None:
+        payload["overlayY"] = pos["overlayY"]
+    return payload
 
 
 def compute_custom_cta_cache_key(
@@ -748,15 +893,18 @@ def compute_custom_cta_cache_key(
     template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
 ) -> str:
     """
-    v5.2.6: Computes a deterministic 16-char SHA-256 cache key for a custom CTA placement,
-    incorporating template version bump (`v5.2.6`), channelName, and logo file fingerprint
-    (`sha256`, `size`, `mtimeNs`) so stale `"Belgesel Kanalı"` / old-logo overlays never leak.
+    v5.2.6-posfix: Computes a deterministic 16-char SHA-256 cache key for a custom CTA placement,
+    incorporating template version bump (`v5.2.6-posfix`), full normalized position (`anchor`,
+    `customXPercent`, `customYPercent`, `overlayX`, `overlayY`, `scale`), variant, channelName,
+    customTitle/customSubtitle, and logo file fingerprint (`sha256`, `size`, `mtimeNs`) so stale
+    centered or old-brand overlays can never leak into final MP4 renders.
     """
     tpl_hash = _sha256_file(template_path)
     logo_fp = _file_fingerprint(Path(logo_path) if logo_path is not None else None)
     resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
     raw_custom_title = str(plan.get("customTitle") or "").strip()
     norm_custom_title = "" if is_generic_cta_channel_placeholder(raw_custom_title) else raw_custom_title
+    pos = normalize_custom_cta_position(plan)
 
     raw_spec = json.dumps(
         {
@@ -764,9 +912,13 @@ def compute_custom_cta_cache_key(
             "templateSha256": tpl_hash,
             "variant": str(plan.get("variant") or plan.get("variantId") or "subscribe_bell").strip().lower(),
             "durationSec": round(float(plan.get("durationSec", 6.0)), 2),
-            "overlayX": int(plan.get("overlayX", 1332)),
-            "overlayY": int(plan.get("overlayY", 912)),
-            "scale": round(float(plan.get("scale", 1.0)), 2),
+            "anchor": pos["anchor"],
+            "position": pos["anchor"],
+            "customXPercent": pos["customXPercent"],
+            "customYPercent": pos["customYPercent"],
+            "overlayX": pos["overlayX"],
+            "overlayY": pos["overlayY"],
+            "scale": pos["scale"],
             "customTitle": norm_custom_title,
             "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
             "channelName": resolved_channel,
