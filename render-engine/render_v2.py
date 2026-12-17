@@ -11191,6 +11191,87 @@ def should_skip_ambience_audio_for_scene(
     return False, ""
 
 
+def build_ambience_audio_blocks_for_render(
+    *,
+    parsed_scenes: list,
+    scene_atmosphere_profiles: list[str],
+    valid_real_sfx_events: list[dict],
+    plan_bframes: list[int],
+    fps: float,
+    ambience_library: dict[str, Path],
+    is_after_hook_intro: bool,
+    hook_scene_index: int,
+    actual_intro_sec: float,
+    actual_outro_sec: float,
+    ambience_audio_enabled: bool = True,
+    no_audio: bool = False,
+    strict_planned_only: bool = True,
+) -> tuple[list[dict], list[str]]:
+    """
+    v5.2.0: When `strict_planned_only=True` (default), NEVER synthesizes hidden -30 dB
+    `ambience_audio_blocks` from theme/keyword classification; only explicit scene SFX
+    (`customSfx` / `extraSfx` / `realSfxConfig`) play.
+    """
+    if strict_planned_only or (not ambience_audio_enabled) or no_audio or (not ambience_library):
+        return [], []
+
+    active_real_sfx_scene_indices: set[int] = set()
+    active_real_sfx_order_numbers: set[int] = set()
+    for ev_rs in valid_real_sfx_events:
+        if not isinstance(ev_rs, dict):
+            continue
+        rs_idx = ev_rs.get("sceneIndex")
+        if isinstance(rs_idx, int) and not isinstance(rs_idx, bool) and rs_idx >= 0:
+            active_real_sfx_scene_indices.add(rs_idx)
+        rs_ord = ev_rs.get("orderNumber")
+        if isinstance(rs_ord, int) and not isinstance(rs_ord, bool) and rs_ord >= 1:
+            active_real_sfx_order_numbers.add(rs_ord)
+            for ps_idx, ps_item in enumerate(parsed_scenes):
+                raw_item = ps_item.get("raw") if isinstance(ps_item, dict) else None
+                sc_ord = raw_item.get("orderNumber") if isinstance(raw_item, dict) else None
+                if sc_ord == rs_ord or (sc_ord is None and (ps_idx + 1) == rs_ord):
+                    active_real_sfx_scene_indices.add(ps_idx)
+                    break
+
+    scene_global_profiles: list[dict] = []
+    ambience_skipped_reasons: list[str] = []
+    for i_sc, prof in enumerate(scene_atmosphere_profiles):
+        if prof == "none":
+            continue
+        ps_sc = parsed_scenes[i_sc] if 0 <= i_sc < len(parsed_scenes) else None
+        skip_amb, skip_amb_reason = should_skip_ambience_audio_for_scene(
+            ps_sc,
+            i_sc,
+            active_real_sfx_scene_indices,
+            active_real_sfx_order_numbers,
+        )
+        if skip_amb:
+            ambience_skipped_reasons.append(f"#{i_sc + 1}({skip_amb_reason})")
+            continue
+        is_pre_hook_sc = is_after_hook_intro and (i_sc <= hook_scene_index)
+        sc_intro_off = 0.0 if is_pre_hook_sc else actual_intro_sec
+        g_start = sc_intro_off + (plan_bframes[i_sc] / float(fps))
+        g_end = sc_intro_off + (plan_bframes[i_sc + 1] / float(fps))
+        scene_global_profiles.append({
+            "scene_num": i_sc + 1,
+            "profile": prof,
+            "global_start_sec": g_start,
+            "global_end_sec": g_end,
+        })
+
+    ambience_total_timeline_sec = (
+        actual_intro_sec
+        + (plan_bframes[-1] / float(fps))
+        + actual_outro_sec
+    )
+    blocks = atmosphere_fx.plan_merged_ambience_blocks(
+        scene_profiles=scene_global_profiles,
+        ambience_library=ambience_library,
+        total_timeline_sec=ambience_total_timeline_sec,
+    )
+    return blocks, ambience_skipped_reasons
+
+
 def collect_extra_sfx_events_for_scenes(
     parsed_scenes: list,
     sfx_library_dir: Path | str | None,
@@ -11493,6 +11574,11 @@ def main() -> None:
         "--no-ambience-sfx",
         action="store_true",
         help="Dinamik lokal ortam seslerini devre disi birak (--ambience-audio off esdegeri).",
+    )
+    parser.add_argument(
+        "--allow-auto-guess",
+        action="store_true",
+        help="v5.2.0: Varsayilan plan-odakli katiligi kapatip kelimeden otomatik efekt tahminini acar (yalnizca eski test opt-in).",
     )
     parser.add_argument(
         "--fx-cache-dir",
@@ -12084,7 +12170,11 @@ def _run_render_main(args: argparse.Namespace) -> None:
     )
     mood_graded_scenes = 0
 
-    # Classify every scene once (0 LLM, 100% deterministic; infographics/custom_html always -> 'none')
+    # Classify every scene once (v5.2.0: strict_planned_effects=True by default prevents auto-guessing VFX/ambience)
+    strict_planned_effects = not (
+        bool(getattr(args, "allow_auto_guess", False))
+        or data.get("strictPlannedEffects") is False
+    )
     scene_atmosphere_profiles: list[str] = []
     atmo_fx_clip_cache: dict[str, Path] = {}
     atmo_fx_applied_scenes = 0
@@ -12095,10 +12185,18 @@ def _run_render_main(args: argparse.Namespace) -> None:
         if mood_info["ffmpeg_filter"]:
             mood_graded_scenes += 1
 
-        prof = atmosphere_fx.classify_scene_atmosphere(ps)
+        prof = (
+            "none"
+            if strict_planned_effects
+            else atmosphere_fx.classify_scene_atmosphere(ps)
+        )
         ps["atmosphere_profile"] = prof
         scene_atmosphere_profiles.append(prof)
-        fx_profiles = atmosphere_fx.resolve_scene_atmosphere_fx_profiles(ps, intensity=atmosphere_fx_mode)
+        fx_profiles = atmosphere_fx.resolve_scene_atmosphere_fx_profiles(
+            ps,
+            intensity=atmosphere_fx_mode,
+            strict_planned_only=strict_planned_effects,
+        )
         scene_fx_layers: list[dict] = []
         for fx_prof in fx_profiles:
             if fx_prof not in atmosphere_fx.VISUAL_FX_PROFILES:
@@ -12144,70 +12242,29 @@ def _run_render_main(args: argparse.Namespace) -> None:
         if probe_has_audio_stream(ffprobe_bin, fpath)
     }
 
-    ambience_audio_blocks: list[dict] = []
-    if ambience_audio_enabled and not args.no_audio and ambience_library:
-        active_real_sfx_scene_indices: set[int] = set()
-        active_real_sfx_order_numbers: set[int] = set()
-        for ev_rs in valid_real_sfx_events:
-            if not isinstance(ev_rs, dict):
-                continue
-            rs_idx = ev_rs.get("sceneIndex")
-            if isinstance(rs_idx, int) and not isinstance(rs_idx, bool) and rs_idx >= 0:
-                active_real_sfx_scene_indices.add(rs_idx)
-            rs_ord = ev_rs.get("orderNumber")
-            if isinstance(rs_ord, int) and not isinstance(rs_ord, bool) and rs_ord >= 1:
-                active_real_sfx_order_numbers.add(rs_ord)
-                for ps_idx, ps_item in enumerate(parsed_scenes):
-                    raw_item = ps_item.get("raw") if isinstance(ps_item, dict) else None
-                    sc_ord = raw_item.get("orderNumber") if isinstance(raw_item, dict) else None
-                    if sc_ord == rs_ord or (sc_ord is None and (ps_idx + 1) == rs_ord):
-                        active_real_sfx_scene_indices.add(ps_idx)
-                        break
-
-        scene_global_profiles: list[dict] = []
-        ambience_skipped_reasons: list[str] = []
-        plan_bframes: list[int] = transition_plan["boundary_frames"]
-        for i_sc, prof in enumerate(scene_atmosphere_profiles):
-            if prof == "none":
-                continue
-            ps_sc = parsed_scenes[i_sc] if 0 <= i_sc < len(parsed_scenes) else None
-            skip_amb, skip_amb_reason = should_skip_ambience_audio_for_scene(
-                ps_sc,
-                i_sc,
-                active_real_sfx_scene_indices,
-                active_real_sfx_order_numbers,
-            )
-            if skip_amb:
-                ambience_skipped_reasons.append(f"#{i_sc + 1}({skip_amb_reason})")
-                continue
-            is_pre_hook_sc = is_after_hook_intro and (i_sc <= hook_scene_index)
-            sc_intro_off = 0.0 if is_pre_hook_sc else actual_intro_sec
-            g_start = sc_intro_off + (plan_bframes[i_sc] / float(fps))
-            g_end = sc_intro_off + (plan_bframes[i_sc + 1] / float(fps))
-            scene_global_profiles.append({
-                "scene_num": i_sc + 1,
-                "profile": prof,
-                "global_start_sec": g_start,
-                "global_end_sec": g_end,
-            })
-        if ambience_skipped_reasons:
-            preview_skipped = ", ".join(ambience_skipped_reasons[:12])
-            extra_cnt = max(0, len(ambience_skipped_reasons) - 12)
-            extra_suffix = f" (+{extra_cnt})" if extra_cnt else ""
-            print(
-                f"[AMBIENCE] {len(ambience_skipped_reasons)} sahne susturma/kilit/aktif-SFX kalkani ile atlandi: "
-                f"{preview_skipped}{extra_suffix}",
-                flush=True,
-            )
-        ambience_total_timeline_sec = (
-            actual_intro_sec
-            + (plan_bframes[-1] / float(fps))
-            + actual_outro_sec
-        )
-        ambience_audio_blocks = atmosphere_fx.plan_merged_ambience_blocks(
-            scene_profiles=scene_global_profiles,
-            ambience_library=ambience_library,
-            total_timeline_sec=ambience_total_timeline_sec,
+    ambience_audio_blocks, ambience_skipped_reasons = build_ambience_audio_blocks_for_render(
+        parsed_scenes=parsed_scenes,
+        scene_atmosphere_profiles=scene_atmosphere_profiles,
+        valid_real_sfx_events=valid_real_sfx_events,
+        plan_bframes=transition_plan["boundary_frames"],
+        fps=float(fps),
+        ambience_library=ambience_library,
+        is_after_hook_intro=is_after_hook_intro,
+        hook_scene_index=hook_scene_index,
+        actual_intro_sec=actual_intro_sec,
+        actual_outro_sec=actual_outro_sec,
+        ambience_audio_enabled=ambience_audio_enabled,
+        no_audio=bool(args.no_audio),
+        strict_planned_only=strict_planned_effects,
+    )
+    if ambience_skipped_reasons:
+        preview_skipped = ", ".join(ambience_skipped_reasons[:12])
+        extra_cnt = max(0, len(ambience_skipped_reasons) - 12)
+        extra_suffix = f" (+{extra_cnt})" if extra_cnt else ""
+        print(
+            f"[AMBIENCE] {len(ambience_skipped_reasons)} sahne susturma/kilit/aktif-SFX kalkani ile atlandi: "
+            f"{preview_skipped}{extra_suffix}",
+            flush=True,
         )
 
     enable_transition_sfx = (not args.no_sfx) and bool(studio_flow.get("enableTransitionSfx", True))
@@ -12420,7 +12477,10 @@ def _run_render_main(args: argparse.Namespace) -> None:
         if probe_has_audio_stream(ffprobe_bin, Path(entry["path"]))
     ]
     event_sfx_events: list[dict] = []
-    has_explicit_sfx_plan = micro_sfx.timeline_has_explicit_sfx_plan(data, scenes)
+    has_explicit_sfx_plan = (
+        micro_sfx.timeline_has_explicit_sfx_plan(data, scenes)
+        or strict_planned_effects
+    )
     if event_sfx_enabled and (not args.no_audio) and event_sfx_library:
         event_sfx_events = micro_sfx.plan_event_sfx_events(
             event_library=event_sfx_library,

@@ -187,6 +187,24 @@ export function buildActiveFlatSfxList(
             });
           }
         }
+      } else if (!isSfxLocked && Array.isArray(scene.plannedSfx) && scene.plannedSfx.length > 0) {
+        const plannedPath = String(scene.plannedSfx[0] || '').trim();
+        const key = normalizeFlatSfxPathKey(plannedPath);
+        if (key) {
+          const baseName = getBaseFilename(plannedPath);
+          const userDefDb = lookupUserSfxDefaultDbForRealSfx(userDefaults, plannedPath, baseName);
+          const volDb = clampFlatSfxDb(
+            sceneVolumeOverrideDb ?? userDefDb ?? savedDefDb ?? FLAT_SFX_DEFAULT_CUSTOM_DB,
+            FLAT_SFX_DEFAULT_CUSTOM_DB
+          );
+          seenKeys.add(key);
+          items.push({
+            path: plannedPath,
+            label: baseName,
+            volumeDb: volDb,
+            isAuto: true,
+          });
+        }
       }
     }
   }

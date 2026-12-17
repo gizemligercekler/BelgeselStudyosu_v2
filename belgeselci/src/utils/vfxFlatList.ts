@@ -70,13 +70,18 @@ export function normalizeAtmosphereFxLayers(raw: unknown): AtmosphereFxProfile[]
  *  - `atmosphereFxOverride === 'none'` ve `atmosphereFxLayers` boş/tanımsızsa -> `[]`
  *  - `atmosphereFxLayers` doluysa -> o listedeki her profil (`isAuto: false`)
  *  - `atmosphereFxLayers` yoksa ama `atmosphereFxOverride` 6 geçerli profilden biriyse -> `[atmosphereFxOverride]` (`isAuto: false`)
- *  - Aksi halde (`'auto'` / tanımsız) -> otomatik algılama (`resolveAutoPreviewAtmosphereProfile`) sonucu varsa `[autoProfile]` (`isAuto: true`), yoksa `[]`.
+ *  - Açık `plannedVisualFx` varsa -> o listedeki profiller (`isAuto: false`)
+ *  - `strictPlannedOnly: true` (varsayılan) -> `[]` (asla kelimeden/temadan otomatik uydurmaz!)
+ *  - Yalnızca opt-in `allowAutoGuess: true` verilirse `resolveAutoPreviewAtmosphereProfile` sonucu döner.
  */
 export function buildActiveFlatVfxList(
-  scene: TimelineScene | null | undefined
+  scene: TimelineScene | null | undefined,
+  options?: { strictPlannedOnly?: boolean; allowAutoGuess?: boolean }
 ): ActiveFlatVfxItem[] {
   if (!scene) return [];
 
+  const strictPlannedOnly =
+    options?.allowAutoGuess === true ? false : options?.strictPlannedOnly !== false;
   const layers = normalizeAtmosphereFxLayers(scene.atmosphereFxLayers);
   const override = normalizeAtmosphereFxOverrideProfile(scene.atmosphereFxOverride);
 
@@ -98,6 +103,18 @@ export function buildActiveFlatVfxList(
         isAuto: false,
       },
     ];
+  }
+
+  const planned = normalizeAtmosphereFxLayers(scene.plannedVisualFx);
+  if (planned.length > 0) {
+    return planned.map((profile) => ({
+      profile,
+      isAuto: false,
+    }));
+  }
+
+  if (strictPlannedOnly) {
+    return [];
   }
 
   const autoProfile = resolveAutoPreviewAtmosphereProfile(scene);

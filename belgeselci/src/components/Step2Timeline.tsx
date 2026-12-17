@@ -218,6 +218,7 @@ import {
   MotionAtmosphereChoice,
   SceneVisualFxPopover,
 } from './SceneVisualFxPopover';
+import { ActiveSceneEffectsDock } from './ActiveSceneEffectsDock';
 import {
   VisualAndAnimationPreviewModal,
   VisualAndAnimationPreviewMode,
@@ -784,6 +785,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     if (realSfxCategories.length === 0 || scenes.length === 0) return map;
     const events = matchRealSfxForScenes(scenes, realSfxCategories, {
       userDefaults: userSfxDefaults,
+      strictPlannedOnly: true,
     });
     for (const ev of events) {
       if (typeof ev.sceneIndex === 'number') {
@@ -1499,15 +1501,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   useEffect(() => {
     if (audioRef.current) audioRef.current.playbackRate = liveRate;
   }, [liveRate, audioObjectUrl, isPlaying]);
-  const handleMuteActiveSceneSfx = () => {
-    if (!activeScene || activeIdx < 0) return;
-    liveAudio.stopAllSfx(true);
-    handleChangeSceneSfx(activeIdx, activeScene, {
-      muteAutoSfx: true, sfxLocked: true,
-      customSfx: null,
-      extraSfx: [],
-    });
-  };
+
+  const effectsUndoStackRef = useRef<Array<{ scenes: TimelineScene[]; labelTr: string }>>([]);
+  const effectsUndoActionRef = useRef<(() => void) | null>(null);
+  const [effectsDockToast, setEffectsDockToast] = useState<{
+    messageTr: string;
+    canUndo: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!effectsDockToast) return;
+    const t = window.setTimeout(() => setEffectsDockToast(null), 5500);
+    return () => window.clearTimeout(t);
+  }, [effectsDockToast]);
+
   const resolvePreviewMoodGrade = (sc: TimelineScene | null | undefined) =>
     liveLayers.vfx
       ? resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, sc)
@@ -1541,9 +1548,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       )
     : { transform: 'scale(1)', scale: 1.0 };
 
-  // v5.1.4: 1:1 Cinema Volumetric Multi-VFX Live Preview (up to 3 simultaneous profiles)
+  // v5.1.4 + v5.2.0: 1:1 Cinema Volumetric Multi-VFX Live Preview (strictPlannedOnly default)
   const activeVfxPreviewProfiles = liveLayers.vfx
-    ? resolvePreviewAtmosphereProfiles(activeScene, atmosphereFxMode)
+    ? resolvePreviewAtmosphereProfiles(activeScene, atmosphereFxMode, {
+        strictPlannedOnly: true,
+      })
     : [];
 
   const prevCameraMotion = prevScene ? resolveSceneCameraMotion(prevScene) : 'zoom_out';
@@ -1813,6 +1822,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
       if (isEditableElement(e.target) || isEditableElement(document.activeElement)) {
         return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+        if (effectsUndoStackRef.current.length > 0 && effectsUndoActionRef.current) {
+          e.preventDefault();
+          effectsUndoActionRef.current();
+          return;
+        }
       }
 
       if ((e.key === ' ' || e.code === 'Space') && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -4054,6 +4071,66 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     },
     []
   );
+
+  // v5.2.0: Dock batch effects commit + Ctrl+Z Undo handlers (after buildCurrentTimelinePayload)
+  const handleCommitDockBatchScenes = useCallback(
+    (nextScenes: TimelineScene[], toastMessageTr: string) => {
+      liveAudio.stopAllSfx(true);
+      const prevSnapshot = latestScenesForMotionRef.current.map((sc) => ({
+        ...sc,
+        customSfx: sc.customSfx ? { ...sc.customSfx } : sc.customSfx,
+        extraSfx: Array.isArray(sc.extraSfx) ? sc.extraSfx.map((item) => ({ ...item })) : sc.extraSfx,
+        atmosphereFxLayers: Array.isArray(sc.atmosphereFxLayers)
+          ? [...sc.atmosphereFxLayers]
+          : sc.atmosphereFxLayers,
+      }));
+      effectsUndoStackRef.current = [
+        ...effectsUndoStackRef.current.slice(-14),
+        { scenes: prevSnapshot, labelTr: toastMessageTr },
+      ];
+      latestScenesForMotionRef.current = nextScenes;
+      onBatchUpdateScenes(() => nextScenes);
+      setEffectsDockToast({ messageTr: toastMessageTr, canUndo: true });
+
+      const activeSlug = projectSlug.trim();
+      if (!activeSlug) return;
+      void mediaSaveQueueRef.current
+        .enqueue(async () => {
+          const timelinePayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+          await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+        })
+        .catch(() => {
+          // Silent fallback; memory state remains updated
+        });
+    },
+    [liveAudio, onBatchUpdateScenes, projectSlug, buildCurrentTimelinePayload]
+  );
+
+  const handleUndoLastEffectsAction = useCallback(() => {
+    const stack = effectsUndoStackRef.current;
+    if (stack.length === 0) return;
+    liveAudio.stopAllSfx(true);
+    const entry = stack[stack.length - 1];
+    effectsUndoStackRef.current = stack.slice(0, -1);
+
+    latestScenesForMotionRef.current = entry.scenes;
+    onBatchUpdateScenes(() => entry.scenes);
+    setEffectsDockToast({
+      messageTr: `Geri alındı: ${entry.labelTr}`,
+      canUndo: effectsUndoStackRef.current.length > 0,
+    });
+
+    const activeSlug = projectSlug.trim();
+    if (!activeSlug) return;
+    void mediaSaveQueueRef.current
+      .enqueue(async () => {
+        const timelinePayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+        await saveProjectTimeline(activeSlug, { timeline: timelinePayload });
+      })
+      .catch(() => undefined);
+  }, [liveAudio, onBatchUpdateScenes, projectSlug, buildCurrentTimelinePayload]);
+
+  effectsUndoActionRef.current = handleUndoLastEffectsAction;
 
   const handleRemoveSubClip = (sceneIdx: number, scene: TimelineScene, clipIdx: number) => {
     const existing = scene.videoClips || [];
@@ -6493,46 +6570,65 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               })}
             </div>
 
-            {activeScene && liveLayers.sfx && (liveAudio.sfxTracks.length > 0 || liveAudio.sfxPlan.active) && (
+            {activeScene && (
+              <ActiveSceneEffectsDock
+                scenes={scenes}
+                activeScene={activeScene}
+                activeIdx={activeIdx}
+                atmosphereFxMode={atmosphereFxMode}
+                autoSfxPreviewMap={autoSfxPreviewMap}
+                matchedRealSfxBySceneIndex={matchedRealSfxBySceneIndex}
+                sfxLibraryItems={sfxLibraryItems}
+                isLoadingSfxLibrary={isLoadingSfxLibrary}
+                userSfxDefaults={userSfxDefaults}
+                onEnsureSfxLibraryLoaded={ensureSfxLibraryLoaded}
+                onChangeSceneSfx={handleChangeSceneSfx}
+                onBatchApplySameSfx={handleBatchApplySameSfx}
+                onSaveUserSfxDefault={handleSaveUserSfxDefault}
+                onChangeSceneAtmosphereFx={handleChangeSceneAtmosphereFx}
+                onChangeSceneAtmosphereFxOverride={handleChangeSceneAtmosphereFxOverride}
+                onChangeSceneMotionAtmosphere={handleChangeSceneMotionAtmosphere}
+                onPreviewVfx={(sceneId, profile, previewProfiles) =>
+                  setVisualPreviewState({
+                    isOpen: true,
+                    mode: 'vfx',
+                    sceneId,
+                    initialVfxProfile: profile,
+                    initialVfxProfiles: previewProfiles,
+                    focusActorLabel: null,
+                  })
+                }
+                onPreviewAnimation={(sceneId, focusActorLabel) =>
+                  setVisualPreviewState({
+                    isOpen: true,
+                    mode: 'animation',
+                    sceneId,
+                    focusActorLabel: focusActorLabel ?? null,
+                  })
+                }
+                onCommitBatchScenes={handleCommitDockBatchScenes}
+                onScrollToSceneCard={(sceneId) => scrollToTimelineSceneCard(sceneId)}
+                canUndoEffects={effectsUndoStackRef.current.length > 0}
+                lastUndoMessageTr={effectsUndoStackRef.current[effectsUndoStackRef.current.length - 1]?.labelTr ?? null}
+                onUndoLastEffectsAction={handleUndoLastEffectsAction}
+              />
+            )}
+
+            {effectsDockToast && (
               <div
-                data-testid="live-sfx-info"
-                className="flex flex-wrap items-center gap-2 text-[11px] text-[#94A3B8]"
+                data-testid="dock-effects-toast"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-400/35 bg-emerald-500/12 px-3 py-1.5 text-[11px] text-emerald-100"
               >
-                {liveAudio.sfxTracks.length > 1 ? (
-                  <span className="font-mono tabular-nums text-cyan-200/95">
-                    🔊 #{activeScene.orderNumber} Ses ({liveAudio.sfxTracks.length}):{' '}
-                    {liveAudio.sfxTracks
-                      .map((tr) => `${tr.label || tr.filePath} · ${Math.round(tr.volumeDb)} dB`)
-                      .join(' + ')}
-                  </span>
-                ) : liveAudio.sfxPlan.active ? (
-                  <span className="font-mono tabular-nums text-sky-200/90">
-                    🔊 #{activeScene.orderNumber} Ses{liveAudio.sfxPlan.source === 'custom' ? ': ' : ' (Oto): '}
-                    {liveAudio.sfxPlan.label || liveAudio.sfxPlan.filePath} · {Math.round(liveAudio.sfxPlan.volumeDb)} dB
-                  </span>
-                ) : (
-                  <span className="font-mono tabular-nums text-cyan-200/95">
-                    🔊 #{activeScene.orderNumber} Ses (+Ek):{' '}
-                    {liveAudio.sfxTracks[0].label || liveAudio.sfxTracks[0].filePath} ·{' '}
-                    {Math.round(liveAudio.sfxTracks[0].volumeDb)} dB
-                  </span>
+                <span>✓ {effectsDockToast.messageTr}</span>
+                {effectsDockToast.canUndo && (
+                  <button
+                    type="button"
+                    onClick={handleUndoLastEffectsAction}
+                    className="cursor-pointer rounded border border-emerald-300/45 bg-emerald-500/20 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-50 transition-colors hover:bg-emerald-500/35"
+                  >
+                    ↩️ Geri Al (Ctrl+Z)
+                  </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => scrollToTimelineSceneCard(activeScene.id)}
-                  title="Sahne kartındaki SFX katmanlarını düzenle"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-cyan-400/50 hover:text-cyan-100 active:scale-[0.97]"
-                >
-                  🎛️ Düzenle
-                </button>
-                <button
-                  type="button"
-                  onClick={handleMuteActiveSceneSfx}
-                  title="Bu sahnenin tüm SFX katmanlarını sustur (sahneye kaydedilir)"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-white/[0.12] bg-white/[0.04] px-2.5 py-1 text-[11px] font-medium text-[#CBD5E1] transition-colors hover:border-rose-400/50 hover:text-rose-200 active:scale-[0.97]"
-                >
-                  🔇 Bu Sahneyi Sustur
-                </button>
               </div>
             )}
           </div>

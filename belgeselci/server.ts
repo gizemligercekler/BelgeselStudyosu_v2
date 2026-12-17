@@ -61,6 +61,10 @@ import {
 } from './server/selectiveSubtitlesSrt.ts';
 import { scoreAndNormalizeScenePlan } from './server/preFlightPlanScorer.ts';
 import {
+  normalizePlannedVisualFxList,
+  reconcilePlannedEffectsWithStockMeta,
+} from './src/utils/plannedEffects.ts';
+import {
   DEFAULT_VISUAL_MOOD_PRESET,
   normalizeVisualMoodPresetOrUndefined,
   type VisualMoodPreset,
@@ -16882,6 +16886,21 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                     },
                   },
                 },
+                plannedVisualFx: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.STRING,
+                    enum: ['lightning', 'rain', 'smoke', 'embers', 'mist_wind', 'god_rays'],
+                  },
+                  description:
+                    'Optional physical visual FX visible in this scene ([] for calm scenes). Max 3.',
+                },
+                plannedSfx: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'Optional physical sound effects from the library (e.g. ambience/rain.mp3, thunder_lightning/thunder_crack_rumble.mp3, ambience/fire.mp3, ambience/sea.mp3, ambience/river.mp3, ambience/wind.mp3, vulture_hawk/vulture.mp3). [] for calm scenes; NEVER add temple.mp3 or phantom sounds.',
+                },
               },
               required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'mediaType', 'imagePrompt'],
             },
@@ -16912,6 +16931,21 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                   type: Type.STRING,
                   description:
                     'Single-paragraph 55-85 word English positive-only historical documentary photograph prompt that MUST explicitly include the historical century or year inside the prompt text itself (e.g. "7th-century CE", "in 610 CE", "6th-century BCE", "in 1959") so clothing and architecture match the exact era, ending with "full-frame edge-to-edge photograph", zero cinema/film/resolution terms, zero negative "no ..." phrases.',
+                },
+                plannedVisualFx: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.STRING,
+                    enum: ['lightning', 'rain', 'smoke', 'embers', 'mist_wind', 'god_rays'],
+                  },
+                  description:
+                    'Optional physical visual FX visible in this scene ([] for calm scenes). Max 3.',
+                },
+                plannedSfx: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description:
+                    'Optional physical sound effects strictly justified by the scene visual/action. [] for calm scenes; NEVER add temple.mp3 or abstract mood sounds.',
                 },
               },
               required: ['title', 'era', 'startSegIdx', 'endSegIdx', 'imagePrompt'],
@@ -17021,6 +17055,12 @@ Sinema/film dili yerine her zaman belgesel fotoğrafçılık dili kullan:
 - ÖRNEK DOĞRU PROMPT:
   "Wide-angle historical documentary photograph from behind of a forty-year-old Arab man in a rough woven wool cloak and headwrap descending steep jagged rocky slopes outside Mecca on a summer night in 610 CE, silhouette against barren desert ridges and distant mudbrick dwellings below, illuminated solely by pale silver moonlight, muted earthy nocturnal palette, authentic 7th-century CE Hijazi textiles and weathered stone textures, full-frame edge-to-edge photograph"
 
+6. BİRLEŞİK GÖRSEL + VFX + SFX PLANLAMA (v5.2.0 SIFIR-SÜRPRİZ KURALI):
+- Görselle birlikte sahnenin "plannedVisualFx" ve "plannedSfx" dizilerini şimdiden karar altına al (sakin sahnelerde her ikisi de boş dizi \`[]\` olur).
+- "plannedVisualFx": Yalnızca sahnede gerçekten görünen fiziksel atmosfer katmanlarını yaz ("lightning", "rain", "smoke", "embers", "mist_wind", "god_rays"; maks 3).
+- "plannedSfx": Yalnızca sahnede gerçekten görünen/işitilen somut fiziksel sesleri yaz (ör. "ambience/rain.mp3", "thunder_lightning/thunder_crack_rumble.mp3", "ambience/fire.mp3", "ambience/sea.mp3", "ambience/river.mp3", "ambience/wind.mp3", "vulture_hawk/vulture.mp3").
+- YASAK: Tema/ambiyans adına ("tapınak", "inanç", "sand", "desert", "altar") ASLA "temple.mp3", hayalet rüzgâr, ateş veya su efekti ekleme!
+
 ZAMANLAMA VE SEGMENT-İNDEKS ÇAPALAMA KURALLARI (SIFIR-KAYMA KİLİDİ — KESİN):
 - Saniye tahmin etme! Her sahneyi mutlaka transkriptteki [SEG #N] numaralarıyla (startSegIdx, endSegIdx) çapala.
 - İlk sahne KESİNLİKLE startSegIdx = ${resolvedBlockStartIdx} olarak başlamalıdır.
@@ -17065,6 +17105,8 @@ ${isHybridMode
         cameraMotion?: string;
         stockQueries?: string[];
         motionSpec?: RawMotionSpec;
+        plannedVisualFx?: string[];
+        plannedSfx?: string[];
       };
 
       type NormalizedMotionSpec = {
@@ -17089,6 +17131,8 @@ ${isHybridMode
         cameraMotion?: CameraMotionServer;
         stockQueries?: string[];
         motionSpec?: NormalizedMotionSpec;
+        plannedVisualFx: string[];
+        plannedSfx: string[];
         isFallbackSplit?: boolean;
         warningNote?: string;
         _aiMotionSpecProvided?: boolean;
@@ -17792,6 +17836,14 @@ ${isHybridMode
             .join(' ');
           const cleanEra = String(item.era || '').trim();
 
+          const itemPlannedVisualFx = normalizePlannedVisualFxList(item.plannedVisualFx);
+          const itemPlannedSfx = Array.isArray(item.plannedSfx)
+            ? item.plannedSfx
+                .map((s) => (typeof s === 'string' ? s.trim().replace(/\\/g, '/').replace(/^\/+/, '') : ''))
+                .filter(Boolean)
+                .slice(0, 4)
+            : [];
+
           if (!isHybridMode) {
             return {
               title: cleanTitle,
@@ -17803,6 +17855,8 @@ ${isHybridMode
               durationSec,
               transcriptSnippet,
               imagePrompt: sanitizeDocumentaryPrompt(item.imagePrompt || '', cleanTitle, sceneSegText, cleanEra),
+              plannedVisualFx: itemPlannedVisualFx,
+              plannedSfx: itemPlannedSfx,
             };
           }
 
@@ -17863,6 +17917,8 @@ ${isHybridMode
             ...(isStaticMediaType(mediaType) ? { cameraMotion } : {}),
             ...(stockQueries ? { stockQueries } : {}),
             ...(motionSpec ? { motionSpec } : {}),
+            plannedVisualFx: mediaType === 'motion_graphic' ? [] : itemPlannedVisualFx,
+            plannedSfx: itemPlannedSfx,
             _aiMotionSpecProvided: hasAiMotionSpec,
             _aiStockQueriesProvided: hasAiStockQueries,
           };
@@ -18751,14 +18807,26 @@ ${enrichPayloadText}`;
           ? { stockQueries: sc.stockQueries }
           : {}),
         ...(isHybridMode && sc.motionSpec ? { motionSpec: sc.motionSpec } : {}),
+        plannedVisualFx: sc.plannedVisualFx,
+        plannedSfx: sc.plannedSfx,
         ...(sc.isFallbackSplit ? { isFallbackSplit: true } : {}),
         ...(sc.warningNote ? { warningNote: sc.warningNote } : {}),
       }));
+
+      // v5.2.0: Read available SFX library + user defaults so plan-first plannedSfx/plannedVisualFx hydrate cleanly
+      const [availableSfxEntries, userSfxDefaults] = await Promise.all([
+        scanSfxLibraryFiles(SFX_LIBRARY_DIR).catch(() => []),
+        readUserSfxDefaults(SFX_LIBRARY_DIR).catch(() => ({} as Record<string, number>)),
+      ]);
+      const availableSfxRelPaths = availableSfxEntries.map((entry) => entry.relPath);
 
       // v5.0.0: 0-LLM Probabilistic Pre-Flight Plan Risk Engine (normalizes <2.5s flash cuts,
       // AI text-gibberish prompts, <0.78 stock -> ai_image, 4+ static monotony, and atomic SFX)
       const preFlight = scoreAndNormalizeScenePlan(rawPlannedScenes, {
         projectContext: payload.documentaryContext || '',
+        availableSfxRelPaths,
+        userDefaults: userSfxDefaults,
+        strictPlannedOnly: true,
       });
       if (preFlight.actions.length > 0) {
         console.log(`[/${logLabel}] Pre-Flight v5.0.0: ${preFlight.summary.summaryTr}`);
@@ -21784,6 +21852,15 @@ KURALLAR:
         | 'converted_living_photo_budget';
       curatorScore?: number;
       curatorReason?: string;
+      atmosphereFxLayers?: string[];
+      atmosphereFxOverride?: string;
+      customSfx?: { path: string; label: string; volumeDb?: number } | null;
+      extraSfx?: Array<{ path: string; label: string; volumeDb?: number }>;
+      sfxVolumeDb?: number | null;
+      muteAutoSfx?: boolean;
+      sfxLocked?: boolean;
+      plannedVisualFx?: string[];
+      plannedSfx?: string[];
       error?: string;
     }> = [];
     try {
@@ -21811,6 +21888,15 @@ KURALLAR:
             inlineHtml?: string;
             data?: Record<string, unknown>;
           };
+          plannedVisualFx?: string[];
+          plannedSfx?: string[];
+          atmosphereFxLayers?: string[];
+          atmosphereFxOverride?: string;
+          customSfx?: { path?: string; label?: string; volumeDb?: number } | null;
+          extraSfx?: Array<{ path?: string; label?: string; volumeDb?: number }>;
+          sfxVolumeDb?: number | null;
+          muteAutoSfx?: boolean;
+          sfxLocked?: boolean;
           status?: string;
         }>;
       };
@@ -22533,6 +22619,57 @@ KURALLAR:
         return converted;
       };
 
+      const reconcileStockEffectsForAutoFill = (
+        sceneItem: (typeof scenesInput)[number],
+        candMetaList: Array<{ title?: string }>,
+        primaryRelPath?: string,
+        clipsList?: Array<{ path?: string }>
+      ) => {
+        const metaParts: string[] = [];
+        for (const m of candMetaList) {
+          if (m?.title) metaParts.push(m.title);
+        }
+        if (primaryRelPath) metaParts.push(primaryRelPath);
+        if (Array.isArray(clipsList)) {
+          for (const c of clipsList) {
+            if (c?.path) metaParts.push(c.path);
+          }
+        }
+        const reconciled = reconcilePlannedEffectsWithStockMeta(
+          sceneItem as unknown as Record<string, unknown>,
+          metaParts.join(' ')
+        );
+        return {
+          ...(Array.isArray(reconciled.atmosphereFxLayers)
+            ? { atmosphereFxLayers: reconciled.atmosphereFxLayers as string[] }
+            : {}),
+          ...(typeof reconciled.atmosphereFxOverride === 'string'
+            ? { atmosphereFxOverride: reconciled.atmosphereFxOverride }
+            : {}),
+          ...(reconciled.customSfx !== undefined
+            ? { customSfx: reconciled.customSfx as { path: string; label: string; volumeDb?: number } | null }
+            : {}),
+          ...(Array.isArray(reconciled.extraSfx)
+            ? { extraSfx: reconciled.extraSfx as Array<{ path: string; label: string; volumeDb?: number }> }
+            : {}),
+          ...(reconciled.sfxVolumeDb !== undefined
+            ? { sfxVolumeDb: reconciled.sfxVolumeDb as number | null }
+            : {}),
+          ...(typeof reconciled.muteAutoSfx === 'boolean'
+            ? { muteAutoSfx: reconciled.muteAutoSfx }
+            : {}),
+          ...(typeof reconciled.sfxLocked === 'boolean'
+            ? { sfxLocked: reconciled.sfxLocked }
+            : {}),
+          ...(Array.isArray(reconciled.plannedVisualFx)
+            ? { plannedVisualFx: reconciled.plannedVisualFx as string[] }
+            : {}),
+          ...(Array.isArray(reconciled.plannedSfx)
+            ? { plannedSfx: reconciled.plannedSfx as string[] }
+            : {}),
+        };
+      };
+
       let filledCount = 0;
       let skippedCount = 0;
       let failedCount = 0;
@@ -22737,6 +22874,7 @@ KURALLAR:
               selectionSource: archiveSelectionMode,
               ...(archiveCuratorScore > 0 ? { curatorScore: archiveCuratorScore } : {}),
               ...(archiveCuratorReason ? { curatorReason: archiveCuratorReason } : {}),
+              ...reconcileStockEffectsForAutoFill(sc, usedMeta, dlLocal.relativePath, clipsOut),
             });
             markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
             continue;
@@ -22863,6 +23001,7 @@ KURALLAR:
                 selectionSource: 'stock_vision_curator',
                 curatorScore: visionOutcome.score,
                 curatorReason: visionOutcome.reason,
+                ...reconcileStockEffectsForAutoFill(sc, usedMeta, dlA.relativePath, clipsOut),
               });
               markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
               continue;
@@ -23016,6 +23155,7 @@ KURALLAR:
               : {}),
             candidatesUsed: usedMeta,
             selectionSource: 'stock_legacy',
+            ...reconcileStockEffectsForAutoFill(sc, usedMeta, dlPrimary.relativePath, clipsOut),
           });
           markAutoFillSceneProgress(orderNumber, fallbackQuery, true);
         } catch (errS) {
@@ -33686,11 +33826,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.post('/api/sfx-plan-preview', async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as { scenes?: unknown };
+      const body = (req.body || {}) as {
+        scenes?: unknown;
+        strictPlannedOnly?: unknown;
+        allowAutoGuess?: unknown;
+      };
       const rawScenes = Array.isArray(body.scenes) ? body.scenes.slice(0, 2000) : [];
+      const strictPlannedOnly =
+        body.allowAutoGuess === true ? false : body.strictPlannedOnly !== false;
       const scenes = await computeAutoSfxPlanPreview({
         sfxRootDir: SFX_LIBRARY_DIR,
         scenes: rawScenes.filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object')),
+        strictPlannedOnly,
       });
       res.json({ ok: true, scenes });
     } catch (err) {

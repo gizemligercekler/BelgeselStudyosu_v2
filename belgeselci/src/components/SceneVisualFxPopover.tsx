@@ -145,6 +145,11 @@ interface SceneVisualFxPopoverProps {
     previewProfiles?: CinemaVfxPreviewProfile[]
   ) => void;
   onPreviewAnimation?: () => void;
+  /** v5.2.0: Canlı oynatıcı altı paneli vb. için özel tetikleyici görünümü */
+  triggerLabel?: string;
+  triggerClassName?: string;
+  triggerTestId?: string;
+  popoverAlign?: 'left' | 'right';
 }
 
 export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
@@ -155,6 +160,10 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
   onChangeMotionAtmosphere,
   onPreviewVfx,
   onPreviewAnimation,
+  triggerLabel,
+  triggerClassName,
+  triggerTestId,
+  popoverAlign = 'left',
 }) => {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -317,7 +326,7 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
     >
       <button
         type="button"
-        data-testid={`scene-vfx-badge-${scene.id}`}
+        data-testid={triggerTestId || `scene-vfx-badge-${scene.id}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         title={badgeTitle}
@@ -325,18 +334,23 @@ export const SceneVisualFxPopover: React.FC<SceneVisualFxPopoverProps> = ({
           e.stopPropagation();
           setOpen((v) => !v);
         }}
-        className={`inline-flex ${
-          activeCount >= 2 ? 'max-w-[310px]' : 'max-w-[240px]'
-        } cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`}
+        className={
+          triggerClassName ||
+          `inline-flex ${
+            activeCount >= 2 ? 'max-w-[310px]' : 'max-w-[240px]'
+          } cursor-pointer items-center gap-1 truncate rounded border px-1.5 py-0.5 font-sans text-[10px] font-medium transition-all active:scale-[0.98] ${badgeClass}`
+        }
       >
-        <span className="truncate">{badgeText}</span>
+        <span className="truncate">{triggerLabel || badgeText}</span>
       </button>
 
       {open && (
         <div
           role="dialog"
           aria-label={`Sahne #${scene.orderNumber} Görsel Efektler`}
-          className="absolute left-0 top-full z-40 mt-1.5 w-80 rounded-xl border border-white/[0.12] bg-[#111722] p-3 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-96"
+          className={`absolute ${
+            popoverAlign === 'right' ? 'right-0' : 'left-0'
+          } top-full z-40 mt-1.5 w-80 rounded-xl border border-white/[0.12] bg-[#111722] p-3 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-96`}
         >
           {/* Kompakt Başlık */}
           <div className="mb-2.5 flex items-center justify-between gap-2">

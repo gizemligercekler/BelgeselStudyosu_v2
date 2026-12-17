@@ -89,6 +89,10 @@ import {
   generateChaptersAss,
 } from '../utils/exportBundle';
 import { matchRealSfxForScenes } from '../utils/sfxMatcher';
+import {
+  extractStockMetaTextFromScene,
+  reconcilePlannedEffectsWithStockMeta,
+} from '../utils/plannedEffects';
 import { segmentsToSrt } from '../utils/mediaUtils';
 import { motionSceneNeedsAiBackdrop } from '../utils/sceneMediaMeta';
 import { logAction, logError, logWarn } from '../utils/clientLogger';
@@ -417,6 +421,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
       if (studioFlow.enableRealSfx !== false && sfxStatus && sfxStatus.readyCategories > 0) {
         const events = matchRealSfxForScenes(scenesOverride, sfxStatus.categories, {
           userDefaults: sfxStatus.userDefaults,
+          strictPlannedOnly: true,
         });
         if (events.length > 0) {
           realSfxConfig = {
@@ -637,8 +642,37 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
           };
         }
         if (!match.ok) return sc;
+        const mergeStockReconciled = (baseScene: TimelineScene): TimelineScene => {
+          const withServerFields: TimelineScene = {
+            ...baseScene,
+            ...(Array.isArray(match.atmosphereFxLayers)
+              ? { atmosphereFxLayers: match.atmosphereFxLayers as TimelineScene['atmosphereFxLayers'] }
+              : {}),
+            ...(typeof match.atmosphereFxOverride === 'string'
+              ? { atmosphereFxOverride: match.atmosphereFxOverride as TimelineScene['atmosphereFxOverride'] }
+              : {}),
+            ...(match.customSfx !== undefined ? { customSfx: match.customSfx } : {}),
+            ...(Array.isArray(match.extraSfx) ? { extraSfx: match.extraSfx } : {}),
+            ...(match.sfxVolumeDb !== undefined ? { sfxVolumeDb: match.sfxVolumeDb } : {}),
+            ...(typeof match.muteAutoSfx === 'boolean' ? { muteAutoSfx: match.muteAutoSfx } : {}),
+            ...(typeof match.sfxLocked === 'boolean' ? { sfxLocked: match.sfxLocked } : {}),
+            ...(Array.isArray(match.plannedVisualFx)
+              ? { plannedVisualFx: match.plannedVisualFx as TimelineScene['plannedVisualFx'] }
+              : {}),
+            ...(Array.isArray(match.plannedSfx) ? { plannedSfx: match.plannedSfx } : {}),
+          };
+          const metaText = extractStockMetaTextFromScene(
+            withServerFields as unknown as Record<string, unknown>
+          );
+          return metaText
+            ? reconcilePlannedEffectsWithStockMeta(
+                withServerFields as unknown as Record<string, unknown>,
+                metaText
+              ) as unknown as TimelineScene
+            : withServerFields;
+        };
         if (match.mediaType === 'stock_video') {
-          return {
+          return mergeStockReconciled({
             ...sc,
             filename: match.filename || sc.filename,
             videoClips: match.videoClips || sc.videoClips,
@@ -647,16 +681,16 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               : {}),
             status: 'ready' as const,
             clipBudgetChecked: undefined,
-          };
+          });
         }
-        return {
+        return mergeStockReconciled({
           ...sc,
           filename: match.filename || sc.filename,
           ...(match.candidatesUsed && match.candidatesUsed.length > 0
             ? { candidatesUsed: match.candidatesUsed }
             : {}),
           status: 'ready' as const,
-        };
+        });
       });
       commitScenes(nextScenes);
       return nextScenes;

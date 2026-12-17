@@ -50,7 +50,7 @@ const PROFILE_PREVIEW_RULES: ReadonlyArray<{
   },
   {
     profile: 'god_rays',
-    re: /(gök\s+ışığ|gok\s+isig|ışık\s+huzme|isik\s+huzme|ilahi\s+ışık|vahiy\s+ışığ|god\s*rays?|light\s+shafts?|sunbeams?|sunrays?|volumetric\s+light|heavenly\s+light|divine\s+light|tapınak|tapinak|kutsal\s+alan|sanctuary|cathedral)/i,
+    re: /(gök\s+ışığ|gok\s+isig|ışık\s+huzme|isik\s+huzme|ilahi\s+ışık|vahiy\s+ışığ|god\s*rays?|light\s+shafts?|sunbeams?|sunrays?|volumetric\s+light|heavenly\s+light|divine\s+light)/i,
   },
 ];
 
@@ -107,7 +107,7 @@ export function resolveAutoPreviewAtmosphereProfile(
   if (rawTag === 'smoke') return 'smoke';
   if (rawTag === 'embers' || rawTag === 'fire') return 'embers';
   if (rawTag === 'mist_wind' || rawTag === 'wind') return 'mist_wind';
-  if (rawTag === 'god_rays' || rawTag === 'temple') return 'god_rays';
+  if (rawTag === 'god_rays') return 'god_rays';
 
   const isStock = isStockPreviewScene(scene);
   const stockMetaTitles = Array.isArray(scene.candidatesUsed)
@@ -135,23 +135,29 @@ export function resolveAutoPreviewAtmosphereProfile(
 }
 
 /**
- * v5.1.4: Sahnede eşzamanlı gösterilecek tüm Atmosfer VFX profillerini (maks. 3) çözer.
- * Öncelik:
+ * v5.2.0: Sahnede eşzamanlı gösterilecek tüm Atmosfer VFX profillerini (maks. 3) çözer.
+ * Öncelik (`strictPlannedOnly = true` varsayılan):
  *  1. Genel `atmosphereFxMode === 'off'` veya `motion_graphic` -> `[]`
  *  2. Dolu `scene.atmosphereFxLayers` -> geçerli, tekilleştirilmiş, maks. 3 profil
  *  3. `atmosphereFxOverride === 'none'` -> `[]`
  *  4. `atmosphereFxOverride` 6 profilden biri -> `[override]`
- *  5. `'auto'` / tanımsız -> otomatik algılama varsa `[autoProfile]`, yoksa `[]`.
+ *  5. Açık `scene.plannedVisualFx` varsa -> o profiller
+ *  6. `'auto'` / tanımsız -> `strictPlannedOnly: true` iken `[]` (kelimeden/temadan asla uydurmaz!);
+ *     yalnızca opt-in `allowAutoGuess: true` verilirse otomatik algılama çalışır.
  */
 export function resolvePreviewAtmosphereProfiles(
   scene: TimelineScene | null,
-  atmosphereFxMode: AtmosphereFxMode
+  atmosphereFxMode: AtmosphereFxMode,
+  options?: { strictPlannedOnly?: boolean; allowAutoGuess?: boolean }
 ): CinemaVfxPreviewProfile[] {
   if (!scene || atmosphereFxMode === 'off') return [];
   if (resolveSceneMediaType(scene) === 'motion_graphic') return [];
 
+  const strictPlannedOnly =
+    options?.allowAutoGuess === true ? false : options?.strictPlannedOnly !== false;
+  const validSet = new Set<string>(CINEMA_VFX_PREVIEW_PROFILES);
+
   if (Array.isArray(scene.atmosphereFxLayers) && scene.atmosphereFxLayers.length > 0) {
-    const validSet = new Set<string>(CINEMA_VFX_PREVIEW_PROFILES);
     const seen = new Set<CinemaVfxPreviewProfile>();
     const layers: CinemaVfxPreviewProfile[] = [];
     for (const raw of scene.atmosphereFxLayers) {
@@ -171,15 +177,35 @@ export function resolvePreviewAtmosphereProfiles(
   if (override === 'none') return [];
   if (override !== 'auto') return [override];
 
+  if (Array.isArray(scene.plannedVisualFx) && scene.plannedVisualFx.length > 0) {
+    const seen = new Set<CinemaVfxPreviewProfile>();
+    const planned: CinemaVfxPreviewProfile[] = [];
+    for (const raw of scene.plannedVisualFx) {
+      const norm = String(raw || '').trim().toLowerCase();
+      if (!validSet.has(norm)) continue;
+      const prof = norm as CinemaVfxPreviewProfile;
+      if (seen.has(prof)) continue;
+      seen.add(prof);
+      planned.push(prof);
+      if (planned.length >= MAX_SCENE_VISUAL_FX) break;
+    }
+    if (planned.length > 0) return planned;
+  }
+
+  if (strictPlannedOnly) {
+    return [];
+  }
+
   const autoProf = resolveAutoPreviewAtmosphereProfile(scene);
   return autoProf ? [autoProf] : [];
 }
 
 export function resolvePreviewAtmosphereProfile(
   scene: TimelineScene | null,
-  atmosphereFxMode: AtmosphereFxMode
+  atmosphereFxMode: AtmosphereFxMode,
+  options?: { strictPlannedOnly?: boolean; allowAutoGuess?: boolean }
 ): CinemaVfxPreviewProfile | null {
-  return resolvePreviewAtmosphereProfiles(scene, atmosphereFxMode)[0] ?? null;
+  return resolvePreviewAtmosphereProfiles(scene, atmosphereFxMode, options)[0] ?? null;
 }
 
 function qrand(idx: number, salt: number): number {

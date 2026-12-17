@@ -224,6 +224,7 @@ async function main() {
       const realEvents = matchRealSfxForScenes([scene2Stock], categories, {
         minCategoryGapSec: 0,
         maxDensityRatio: 1,
+        allowAutoGuess: true,
       });
       const fireEv = realEvents.find(
         (ev) => ev.categoryId === 'fire_crackle' || (ev.fileName || '').toLowerCase().includes('fire')
@@ -237,6 +238,7 @@ async function main() {
       const autoPreview = await computeAutoSfxPlanPreview({
         sfxRootDir: sfxRoot,
         scenes: [scene2Stock as unknown as Record<string, unknown>],
+        allowAutoGuess: true,
       });
       const previewFire = autoPreview.find((item) =>
         (item.relPath || '').toLowerCase().includes('fire')
@@ -291,6 +293,7 @@ async function main() {
       const realEvents = matchRealSfxForScenes([scene3Plow], categories, {
         minCategoryGapSec: 0,
         maxDensityRatio: 1,
+        allowAutoGuess: true,
       });
       const waterEv = realEvents.find(
         (ev) =>
@@ -353,6 +356,7 @@ async function main() {
       const realEvents = matchRealSfxForScenes([realSeaScene, realFireScene], categories, {
         minCategoryGapSec: 5,
         maxDensityRatio: 1,
+        allowAutoGuess: true,
       });
 
       const seaEv = realEvents.find((ev) => ev.sceneIndex === 0);
@@ -438,6 +442,7 @@ async function main() {
       const events = matchRealSfxForScenes(scenes, categories, {
         minCategoryGapSec: 0,
         maxDensityRatio: 1,
+        allowAutoGuess: true,
       });
 
       assert.equal(

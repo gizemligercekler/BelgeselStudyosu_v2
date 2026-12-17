@@ -1,5 +1,6 @@
 import type { StockMediaCandidate, TimelineScene } from '../types/editor';
 import type { StockDownloadResponse } from '../services/editorApi';
+import { reconcilePlannedEffectsWithStockMeta } from './plannedEffects';
 
 export type SceneSaveFeedbackState = {
   state: 'saving' | 'saved' | 'error';
@@ -102,10 +103,73 @@ export function applySceneMediaReplacement(
   const patch = buildSceneMediaReplacementPatch(scene, downloaded, candidate, mode);
   const byIdIdx = scene.id ? scenes.findIndex((s) => s.id === scene.id) : -1;
   const resolvedIndex = byIdIdx >= 0 ? byIdIdx : sceneIdx;
+
+  // v5.2.0: On 'replace', if scene has planned/active physical effects, reconcile them against
+  // the newly selected stock media's metadata so incompatible rain/lightning/smoke/SFX auto-clear.
+  let finalPatch = patch;
+  const hasAnyEffectsToCheck =
+    (Array.isArray(scene.atmosphereFxLayers) && scene.atmosphereFxLayers.length > 0) ||
+    (typeof scene.atmosphereFxOverride === 'string' &&
+      scene.atmosphereFxOverride !== 'auto' &&
+      scene.atmosphereFxOverride !== 'none') ||
+    (Array.isArray(scene.plannedVisualFx) && scene.plannedVisualFx.length > 0) ||
+    Boolean(scene.customSfx?.path) ||
+    (Array.isArray(scene.extraSfx) && scene.extraSfx.length > 0) ||
+    (Array.isArray(scene.plannedSfx) && scene.plannedSfx.length > 0);
+
+  if (mode === 'replace' && hasAnyEffectsToCheck) {
+    const mergedForReconcile = {
+      ...scene,
+      ...patch,
+    } as unknown as Record<string, unknown>;
+    const stockMetaText = [
+      candidate.title || '',
+      candidate.filename || '',
+      downloaded.sourceFile || '',
+      downloaded.relativePath || '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const reconciled = reconcilePlannedEffectsWithStockMeta(mergedForReconcile, stockMetaText);
+    finalPatch = {
+      ...patch,
+      ...(reconciled.atmosphereFxLayers !== undefined
+        ? { atmosphereFxLayers: reconciled.atmosphereFxLayers as TimelineScene['atmosphereFxLayers'] }
+        : {}),
+      ...(reconciled.atmosphereFxOverride !== undefined
+        ? {
+            atmosphereFxOverride:
+              reconciled.atmosphereFxOverride as TimelineScene['atmosphereFxOverride'],
+          }
+        : {}),
+      ...(reconciled.customSfx !== undefined
+        ? { customSfx: reconciled.customSfx as TimelineScene['customSfx'] }
+        : {}),
+      ...(reconciled.extraSfx !== undefined
+        ? { extraSfx: reconciled.extraSfx as TimelineScene['extraSfx'] }
+        : {}),
+      ...(reconciled.sfxVolumeDb !== undefined
+        ? { sfxVolumeDb: reconciled.sfxVolumeDb as TimelineScene['sfxVolumeDb'] }
+        : {}),
+      ...(reconciled.muteAutoSfx !== undefined
+        ? { muteAutoSfx: reconciled.muteAutoSfx as boolean }
+        : {}),
+      ...(reconciled.sfxLocked !== undefined
+        ? { sfxLocked: reconciled.sfxLocked as boolean }
+        : {}),
+      ...(reconciled.plannedVisualFx !== undefined
+        ? { plannedVisualFx: reconciled.plannedVisualFx as TimelineScene['plannedVisualFx'] }
+        : {}),
+      ...(reconciled.plannedSfx !== undefined
+        ? { plannedSfx: reconciled.plannedSfx as TimelineScene['plannedSfx'] }
+        : {}),
+    };
+  }
+
   const nextScenes = scenes.map((sc, idx) =>
-    idx === resolvedIndex ? { ...sc, ...patch } : sc
+    idx === resolvedIndex ? { ...sc, ...finalPatch } : sc
   );
-  return { patch, nextScenes, resolvedIndex };
+  return { patch: finalPatch, nextScenes, resolvedIndex };
 }
 
 /**

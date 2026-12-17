@@ -547,12 +547,6 @@ const EVENT_SFX_CATALOG: readonly EventSfxCatalogRule[] = [
     textTerms: ['ruzgar', 'ruzgari', 'col firtinasi', 'kum firtinasi', 'tipi', 'wind', 'sandstorm', 'dust storm', 'desert wind', 'howling wind', 'gale', 'blizzard'],
   },
   {
-    concept: 'temple',
-    labelTr: 'Tapınak / Kutsal Mekan',
-    fileAliases: ['temple', 'temple_ambience', 'sanctuary', 'shrine', 'tapinak', 'mabed', 'mabet'],
-    textTerms: ['tapinak', 'tapinagi', 'mabed', 'mabet', 'ibadethane', 'kutsal mekan', 'temple', 'sanctuary', 'shrine', 'sacred chamber'],
-  },
-  {
     concept: 'battle',
     labelTr: 'Savaş / Kalabalık',
     fileAliases: ['battle', 'battle_clash', 'crowd', 'crowd_voices', 'crowd_ritual', 'savas', 'kalabalik'],
@@ -566,7 +560,6 @@ const PHYSICAL_VISUAL_REQUIRED_CONCEPTS = new Set<string>([
   'fire',
   'sea',
   'wind',
-  'temple',
   'battle',
 ]);
 
@@ -588,7 +581,6 @@ const LEGACY_EVENT_SUBFOLDER_CONCEPTS: readonly [string, string][] = [
   ['fire_crackle', 'fire'],
   ['water_river', 'sea'],
   ['wind_desert', 'wind'],
-  ['temple_ambience', 'temple'],
   ['crowd_ritual', 'battle'],
   ['crowd_voices', 'battle'],
   ['rain_storm', 'rain'],
@@ -600,7 +592,6 @@ const AMBIENCE_FALLBACK_SPECS: readonly [string, readonly string[]][] = [
   ['rain', ['rain', 'yagmur', 'downpour', 'saganak']],
   ['wind', ['wind', 'ruzgar', 'desert', 'steppe']],
   ['sea', ['sea', 'ocean', 'waves', 'river', 'water', 'stream', 'deniz', 'nehir']],
-  ['temple', ['temple', 'sanctuary', 'shrine', 'tapinak', 'mabed']],
   ['battle', ['crowd', 'kalabalik', 'ritual', 'market', 'bazaar']],
 ];
 
@@ -1161,16 +1152,6 @@ function matchPhysicalConceptInVisualOrAtmosphere(
     if (m) return { confirmed: true, matchedTerm: m[0] };
     return { confirmed: false, matchedTerm: null };
   }
-  if (concept === 'temple') {
-    if (/\b(?:temple|sanctuary|shrine|tapinak)\b/.test(atmoFolded)) {
-      return { confirmed: true, matchedTerm: 'atmosphere_temple' };
-    }
-    const m = visFolded.match(
-      /\b(?:temple\s+interior|inside\s+(?:the\s+)?temple|sanctuary\s+hall|sacred\s+chamber|cathedral\s+interior|tapinak\s+ici|kutsal\s+mabed|mabed\s+ici)\b/
-    );
-    if (m) return { confirmed: true, matchedTerm: m[0] };
-    return { confirmed: false, matchedTerm: null };
-  }
   if (concept === 'battle') {
     const m = visFolded.match(
       /\b(?:battlefield|ancient\s+battle|warriors?\s+clashing|army\s+marching|soldiers?\s+fighting|angry\s+crowd|riot|bustling\s+crowd|ritual\s+crowd|savas\s+alani|meydan\s+savas\w*|kalabalik\s+isyan\w*)\b/
@@ -1263,11 +1244,15 @@ export function confirmThunderLightningInVisualTs(
 export async function computeAutoSfxPlanPreview(params: {
   sfxRootDir: string;
   scenes: Array<Record<string, unknown>>;
+  strictPlannedOnly?: boolean;
+  allowAutoGuess?: boolean;
 }): Promise<AutoSfxPlanPreviewItem[]> {
   const [files, userDefaults] = await Promise.all([
     scanSfxLibraryFiles(params.sfxRootDir),
     readUserSfxDefaults(params.sfxRootDir),
   ]);
+  const strictPlannedOnly =
+    params.allowAutoGuess === true ? false : params.strictPlannedOnly !== false;
   const eventRules = discoverEventRulesFromFiles(files);
   const scenes = Array.isArray(params.scenes) ? params.scenes : [];
 
@@ -1314,6 +1299,45 @@ export async function computeAutoSfxPlanPreview(params: {
     };
 
     if (isLockedEmpty) {
+      results.push(item);
+      continue;
+    }
+
+    // v5.2.0 Sıfır-Sürpriz: Varsayılan strictPlannedOnly modunda kelime/tema tahmini yapılmaz;
+    // yalnızca sahnede açıkça `plannedSfx` varsa ve kütüphanede mevcutsa döner.
+    if (strictPlannedOnly) {
+      const plannedArr = Array.isArray(sc.plannedSfx)
+        ? sc.plannedSfx.map((p) => (typeof p === 'string' ? p.trim().replace(/\\/g, '/').replace(/^\/+/, '') : '')).filter(Boolean)
+        : [];
+      if (!isMuted && !hasCustomSfx && plannedArr.length > 0 && files.length > 0) {
+        const reqKey = plannedArr[0].toLowerCase();
+        const reqBase = (reqKey.split('/').pop() || reqKey).trim();
+        const matchedFile =
+          files.find((f) => f.relPath.toLowerCase() === reqKey) ||
+          files.find((f) => f.name.toLowerCase() === reqBase);
+        if (matchedFile) {
+          const matchedRule = eventRules.find(
+            (r) => r.relPath.toLowerCase() === matchedFile.relPath.toLowerCase()
+          );
+          const userDefDb = lookupUserSfxDefaultDb(
+            userDefaults,
+            matchedFile.relPath,
+            matchedFile.name
+          );
+          item = {
+            sceneIndex: idx,
+            ...(sceneId ? { sceneId } : {}),
+            orderNumber,
+            kind: 'event_sfx',
+            concept: matchedRule?.concept || 'planned',
+            labelTr: matchedRule?.labelTr || matchedFile.name,
+            relPath: matchedFile.relPath,
+            fileName: matchedFile.name,
+            matchedTerm: 'plannedSfx',
+            ...(userDefDb !== undefined ? { defaultVolumeDb: userDefDb } : {}),
+          };
+        }
+      }
       results.push(item);
       continue;
     }
@@ -1388,7 +1412,7 @@ export async function computeAutoSfxPlanPreview(params: {
             );
             if (visCheck.confirmed && visCheck.matchedTerm) {
               // Confirmed visually or via atmosphereFx — trigger even if narration omits the word!
-              const pos = rule.concept === 'thunder' ? 0 : rule.concept === 'temple' ? 12 : 10;
+              const pos = rule.concept === 'thunder' ? 0 : 10;
               if (rule.concept === 'thunder') {
                 thunderMatch = { charPos: pos, rule, term: visCheck.matchedTerm };
               }

@@ -138,7 +138,7 @@ async function main(): Promise<void> {
         assert.equal(MAX_ACTIVE_FLAT_VFX, 3);
 
         const autoRainScene = makeScene();
-        const flatInitial = buildActiveFlatVfxList(autoRainScene);
+        const flatInitial = buildActiveFlatVfxList(autoRainScene, { allowAutoGuess: true });
         assert.equal(flatInitial.length, 1);
         assert.equal(flatInitial[0].profile, 'rain');
         assert.equal(flatInitial[0].isAuto, true);
@@ -189,7 +189,7 @@ async function main(): Promise<void> {
           atmosphereFxOverride: 'auto',
         });
         const sceneRestored: TimelineScene = { ...sceneEmpty, ...resetPatch };
-        const flatRestored = buildActiveFlatVfxList(sceneRestored);
+        const flatRestored = buildActiveFlatVfxList(sceneRestored, { allowAutoGuess: true });
         assert.equal(flatRestored.length, 1);
         assert.equal(flatRestored[0].profile, 'rain');
         assert.equal(flatRestored[0].isAuto, true);
@@ -279,7 +279,9 @@ async function main(): Promise<void> {
         imagePrompt: 'Quiet stone courtyard at dusk',
         atmosphereFxLayers: ['rain', 'lightning'],
       };
-      const matched = matchRealSfxForScenes([calmSceneWithMultiLayers], cats);
+      const matched = matchRealSfxForScenes([calmSceneWithMultiLayers], cats, {
+        allowAutoGuess: true,
+      });
       assert.equal(matched.length, 1);
       assert.ok(
         matched[0].categoryId === 'thunder_lightning' || matched[0].categoryId === 'rain_storm',
@@ -293,7 +295,9 @@ async function main(): Promise<void> {
         atmosphereFxOverride: 'none',
         atmosphereFxLayers: [],
       };
-      const matchedNone = matchRealSfxForScenes([suppressed], cats);
+      const matchedNone = matchRealSfxForScenes([suppressed], cats, {
+        allowAutoGuess: true,
+      });
       assert.equal(matchedNone.length, 0, 'none + boş katmanlar 0 görsel efekt kanıtı üretmeli');
 
       // animationFingerprint includes atmosphereFxLayers

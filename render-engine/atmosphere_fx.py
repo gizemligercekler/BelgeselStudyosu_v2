@@ -624,19 +624,46 @@ def get_scene_atmosphere_fx_layers(scene: dict | None) -> list[str] | None:
     return None
 
 
+def get_scene_planned_visual_fx(scene: dict | None) -> list[str]:
+    """
+    v5.2.0: Extracts explicit `plannedVisualFx` / `planned_visual_fx` profiles (max 3).
+    """
+    for d in _iter_scene_dicts(scene):
+        for key in ("plannedVisualFx", "planned_visual_fx"):
+            raw = d.get(key)
+            if isinstance(raw, (list, tuple)):
+                cleaned: list[str] = []
+                seen: set[str] = set()
+                for item in raw:
+                    if not isinstance(item, str) or not item.strip():
+                        continue
+                    norm = normalize_tr_ascii(item.strip())
+                    if norm not in VISUAL_FX_PROFILES or norm in seen:
+                        continue
+                    seen.add(norm)
+                    cleaned.append(norm)
+                    if len(cleaned) >= MAX_SCENE_VISUAL_FX_LAYERS:
+                        break
+                return cleaned
+    return []
+
+
 def resolve_scene_atmosphere_fx_profiles(
     scene: dict | None,
     intensity: str = "subtle",
+    strict_planned_only: bool = True,
 ) -> list[str]:
     """
-    v5.1.4: Resolves ALL simultaneous visual Atmosphere VFX profiles (max 3) for a scene.
-    Strict priority:
+    v5.2.0: Resolves ALL simultaneous visual Atmosphere VFX profiles (max 3) for a scene.
+    Strict priority (`strict_planned_only=True` default):
       1. Global `intensity == 'off'` -> `[]`
       2. Excluded infographic/custom HTML/brand template -> `[]`
       3. Non-empty `atmosphereFxLayers` -> deduplicated valid `VISUAL_FX_PROFILES` (max 3)
       4. `atmosphereFxOverride == 'none' | 'off'` (with no layers) -> `[]` (blocks all auto-detection)
       5. `atmosphereFxOverride` in 6 cinema profiles -> `[override]`
-      6. `'auto'` / omitted -> `[classify_scene_atmosphere(scene)]` if in `VISUAL_FX_PROFILES`, else `[]`.
+      6. Explicit `plannedVisualFx` -> deduplicated valid profiles (max 3)
+      7. If `strict_planned_only` is True -> `[]` (never guess from prompt/narration/theme!)
+      8. Otherwise (opt-in `strict_planned_only=False`) -> `[classify_scene_atmosphere(scene)]`.
     """
     if normalize_fx_intensity(intensity) == "off":
         return []
@@ -655,6 +682,13 @@ def resolve_scene_atmosphere_fx_profiles(
     if override in VALID_FX_OVERRIDE_PROFILES:
         return [override]
 
+    planned = get_scene_planned_visual_fx(scene)
+    if planned:
+        return planned
+
+    if strict_planned_only:
+        return []
+
     prof = classify_scene_atmosphere(scene)
     return [prof] if prof in VISUAL_FX_PROFILES else []
 
@@ -662,12 +696,17 @@ def resolve_scene_atmosphere_fx_profiles(
 def resolve_scene_atmosphere_fx_profile(
     scene: dict | None,
     global_mode: str = "subtle",
+    strict_planned_only: bool = True,
 ) -> str | None:
     """
-    v5.0.9 + v5.1.4 backward-compatible primary visual Atmosphere VFX profile resolver.
+    v5.0.9 + v5.2.0 backward-compatible primary visual Atmosphere VFX profile resolver.
     Returns the primary (first) profile from `resolve_scene_atmosphere_fx_profiles`, or `None`.
     """
-    profiles = resolve_scene_atmosphere_fx_profiles(scene, intensity=global_mode)
+    profiles = resolve_scene_atmosphere_fx_profiles(
+        scene,
+        intensity=global_mode,
+        strict_planned_only=strict_planned_only,
+    )
     return profiles[0] if profiles else None
 
 

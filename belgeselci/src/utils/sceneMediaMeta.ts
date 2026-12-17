@@ -440,6 +440,48 @@ export function buildHybridTimelineFromScenePlan(
       ...(typeof item.startSegIdx === 'number' ? { startSegIdx: item.startSegIdx } : {}),
       ...(typeof item.endSegIdx === 'number' ? { endSegIdx: item.endSegIdx } : {}),
       ...(snippet ? { transcriptSnippet: snippet } : {}),
+      ...(Array.isArray(item.plannedVisualFx) ? { plannedVisualFx: item.plannedVisualFx } : {}),
+      ...(Array.isArray(item.plannedSfx) ? { plannedSfx: item.plannedSfx } : {}),
+      ...(Array.isArray((item as unknown as Record<string, unknown>).atmosphereFxLayers)
+        ? {
+            atmosphereFxLayers: (item as unknown as Record<string, unknown>)
+              .atmosphereFxLayers as TimelineScene['atmosphereFxLayers'],
+          }
+        : {}),
+      ...(typeof (item as unknown as Record<string, unknown>).atmosphereFxOverride === 'string'
+        ? {
+            atmosphereFxOverride: (item as unknown as Record<string, unknown>)
+              .atmosphereFxOverride as TimelineScene['atmosphereFxOverride'],
+          }
+        : {}),
+      ...((item as unknown as Record<string, unknown>).customSfx !== undefined
+        ? {
+            customSfx: (item as unknown as Record<string, unknown>)
+              .customSfx as TimelineScene['customSfx'],
+          }
+        : {}),
+      ...(Array.isArray((item as unknown as Record<string, unknown>).extraSfx)
+        ? {
+            extraSfx: (item as unknown as Record<string, unknown>)
+              .extraSfx as TimelineScene['extraSfx'],
+          }
+        : {}),
+      ...((item as unknown as Record<string, unknown>).sfxVolumeDb !== undefined
+        ? {
+            sfxVolumeDb: (item as unknown as Record<string, unknown>)
+              .sfxVolumeDb as TimelineScene['sfxVolumeDb'],
+          }
+        : {}),
+      ...(typeof (item as unknown as Record<string, unknown>).muteAutoSfx === 'boolean'
+        ? {
+            muteAutoSfx: (item as unknown as Record<string, unknown>).muteAutoSfx as boolean,
+          }
+        : {}),
+      ...(typeof (item as unknown as Record<string, unknown>).sfxLocked === 'boolean'
+        ? {
+            sfxLocked: (item as unknown as Record<string, unknown>).sfxLocked as boolean,
+          }
+        : {}),
       status: 'pending',
     };
   });

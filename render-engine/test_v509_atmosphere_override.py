@@ -89,7 +89,9 @@ class TestV509AtmosphereOverride(unittest.TestCase):
             }
             self.assertEqual(atmosphere_fx.classify_scene_atmosphere(auto_storm), "lightning")
             self.assertEqual(
-                atmosphere_fx.resolve_scene_atmosphere_fx_profile(auto_storm, "subtle"),
+                atmosphere_fx.resolve_scene_atmosphere_fx_profile(
+                    auto_storm, "subtle", strict_planned_only=False
+                ),
                 "lightning",
             )
 

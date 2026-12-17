@@ -635,6 +635,8 @@ export interface GeneratedScenePlanItem extends TimingPlanEntry {
   cameraMotion?: CameraMotionType;
   stockQueries?: string[];
   motionSpec?: SceneMotionSpec;
+  plannedVisualFx?: AtmosphereFxProfile[];
+  plannedSfx?: string[];
   startSegIdx?: number;
   endSegIdx?: number;
   transcriptSnippet?: string;
@@ -780,6 +782,10 @@ export interface TimelineScene {
   atmosphereFxOverride?: AtmosphereFxOverride;
   /** v5.1.4: Aynı sahnede eşzamanlı üst üste bindirilebilen çoklu görsel efekt katmanları (maks. 3) */
   atmosphereFxLayers?: AtmosphereFxProfile[];
+  /** v5.2.0: Sahne planlayıcısı/küratörün açıkça planladığı görsel efektler */
+  plannedVisualFx?: AtmosphereFxProfile[];
+  /** v5.2.0: Sahne planlayıcısı/küratörün açıkça planladığı gerçek ses efektleri */
+  plannedSfx?: string[];
   /** Canonical image path synced with `filename` for ai_image / stock_image scenes */
   imagePath?: string;
   /** Legacy/secondary path aliases explicitly cleared on media replacement to prevent ghost images */
@@ -1303,7 +1309,11 @@ export type DirectorAction =
   | { type: 'open_modal'; value: 'script_architect' | 'quality_audit' | 'youtube_packager' }
   | { type: 'set_sfx_default_db'; path: string; volumeDb: number; labelTr?: string }
   | { type: 'batch_scene_sfx_db'; target: string; volumeDb: number; labelTr?: string }
-  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string };
+  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string }
+  | { type: 'batch_scene_sfx_remove'; target: string; labelTr?: string }
+  | { type: 'batch_scene_vfx_remove'; profile: AtmosphereFxProfile; labelTr?: string }
+  | { type: 'clear_all_project_sfx' }
+  | { type: 'clear_all_project_vfx' };
 
 export type PacingRadarAlertCode = 'hook_slow' | 'long_static_scene' | 'monotone_streak';
 

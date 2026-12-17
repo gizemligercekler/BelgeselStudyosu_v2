@@ -18,6 +18,10 @@ import {
   detectSceneSfxVisualMismatch,
   inferPhysicalConceptFromSfxName,
 } from '../src/utils/sfxMatcher.ts';
+import {
+  applyPlannedEffectsToScene,
+  normalizePlannedVisualFxList,
+} from '../src/utils/plannedEffects.ts';
 import { sanitizeSceneTurkishTextFields } from './turkishProperNounSanitizer.ts';
 
 export const PREFLIGHT_MIN_SCENE_DURATION_SEC = 2.5;
@@ -56,6 +60,10 @@ export interface PreFlightSceneInput {
   stockQueries?: string[];
   atmosphereTag?: string;
   atmosphereFx?: string;
+  atmosphereFxOverride?: string;
+  atmosphereFxLayers?: string[];
+  plannedVisualFx?: string[];
+  plannedSfx?: string[];
   sfx?: string;
   muteAutoSfx?: boolean;
   sfxLocked?: boolean;
@@ -64,6 +72,12 @@ export interface PreFlightSceneInput {
     label?: string;
     volumeDb?: number;
   } | null;
+  extraSfx?: Array<{
+    path?: string;
+    label?: string;
+    volumeDb?: number;
+  }>;
+  sfxVolumeDb?: number | null;
   motionSpec?: {
     template?: string;
     renderedPath?: string;
@@ -125,6 +139,12 @@ export interface PreFlightPlanOptions {
   stockConfidenceThreshold?: number;
   monotonyStreakThreshold?: number;
   projectContext?: string;
+  /** v5.2.0: sfx-library/ içi doğrulanabilir göreli SFX yolları */
+  availableSfxRelPaths?: ReadonlyArray<string>;
+  /** v5.2.0: sfx-library/user_sfx_defaults.json haritası */
+  userDefaults?: Record<string, number> | null;
+  /** v5.2.0: varsayılan true — planlanmamış hiçbir sahneye kelime tahmininden otomatik SFX/VFX atamaz */
+  strictPlannedOnly?: boolean;
 }
 
 export interface PreFlightPlanResult<T extends PreFlightSceneInput> {
@@ -677,12 +697,46 @@ export function scoreAndNormalizeScenePlan<T extends PreFlightSceneInput>(
     }
     lastCameraMotion = String(sc.cameraMotion || currentCam).trim().toLowerCase();
 
-    // 5) audioVisualSfxRisk (atomic atmosphereFx + sfx alignment, honoring sfxLocked)
+    // 5) audioVisualSfxRisk (v5.2.0 plan-first hydration & strict zero-surprise seal)
     // v5.0.7: Deterministic 0-LLM Turkish proper noun / spelling guard on plan titles & motionSpec data
     sanitizeSceneTurkishTextFields(sc, { mutate: true });
 
+    const strictPlannedOnly = options?.strictPlannedOnly !== false;
     let audioVisualSfxRisk = 0;
-    if (sc.sfxLocked !== true) {
+
+    if (strictPlannedOnly) {
+      // Hydrate plannedVisualFx -> atmosphereFxLayers / atmosphereFxOverride and
+      // plannedSfx -> customSfx / extraSfx / sfxLocked / muteAutoSfx (0 guessing!)
+      const hasExplicitLibrary = Array.isArray(options?.availableSfxRelPaths);
+      if (hasExplicitLibrary) {
+        const hydrated = applyPlannedEffectsToScene(sc as Record<string, unknown>, {
+          availableSfxRelPaths: options!.availableSfxRelPaths!,
+          userDefaults: options?.userDefaults ?? null,
+        });
+        Object.assign(sc, hydrated);
+      } else {
+        const mediaTypeNorm = String(sc.mediaType || '').trim().toLowerCase();
+        const isMotion = mediaTypeNorm === 'motion_graphic';
+        const layers = isMotion
+          ? []
+          : normalizePlannedVisualFxList(
+              Array.isArray(sc.plannedVisualFx)
+                ? sc.plannedVisualFx
+                : sc.atmosphereFxLayers
+            );
+        sc.plannedVisualFx = layers;
+        sc.atmosphereFxLayers = layers;
+        sc.atmosphereFxOverride = layers.length > 0 ? layers[0] : 'none';
+        if (sc.sfxLocked !== true && !(sc.customSfx && sc.customSfx.path)) {
+          sc.plannedSfx = [];
+          sc.customSfx = null;
+          sc.extraSfx = [];
+          sc.sfxVolumeDb = null;
+          sc.muteAutoSfx = true;
+          sc.sfxLocked = true;
+        }
+      }
+    } else if (sc.sfxLocked !== true) {
       const promptOnlyText = foldAscii(
         [sc.imagePrompt, sc.visualPrompt, sc.visualDescription]
           .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)

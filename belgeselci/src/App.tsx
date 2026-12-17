@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ATMOSPHERE_FX_PROFILES,
+  AtmosphereFxOverride,
+  AtmosphereFxProfile,
   BrandPackagingConfig,
   CameraMotionType,
   ChapterPauseSec,
@@ -79,7 +82,13 @@ import {
   sanitizeSlugClient,
 } from './utils/sceneMediaMeta';
 import { applySfxPatchToMatchingScenes, generateAutoSfxTrack } from './utils/sfxPlanner';
-import { autoSyncSingleSceneSfx, matchRealSfxForScenes } from './utils/sfxMatcher';
+import { matchRealSfxForScenes } from './utils/sfxMatcher';
+import {
+  clearAllSfxAcrossProject,
+  clearAllVfxAcrossProject,
+  removeSfxFromAllScenes,
+  removeVfxFromAllScenes,
+} from './utils/bulkEffectsManager';
 import { notifyError, notifySuccess } from './utils/soundNotifier';
 import {
   isServerReachable,
@@ -426,6 +435,44 @@ function hydrateTimelineScenesFromDisk(
           : {}),
         ...(typeof raw.atmosphereTag === 'string' && raw.atmosphereTag.trim()
           ? { atmosphereTag: raw.atmosphereTag.trim() }
+          : {}),
+        ...(typeof raw.atmosphereFxOverride === 'string' && raw.atmosphereFxOverride.trim()
+          ? {
+              atmosphereFxOverride: raw.atmosphereFxOverride
+                .trim()
+                .toLowerCase() as AtmosphereFxOverride,
+            }
+          : {}),
+        ...(Array.isArray(raw.atmosphereFxLayers)
+          ? {
+              atmosphereFxLayers: raw.atmosphereFxLayers
+                .map((p) => (typeof p === 'string' ? p.trim().toLowerCase() : ''))
+                .filter((p): p is AtmosphereFxProfile =>
+                  (ATMOSPHERE_FX_PROFILES as readonly string[]).includes(p)
+                )
+                .slice(0, 3),
+            }
+          : {}),
+        ...(Array.isArray(raw.plannedVisualFx)
+          ? {
+              plannedVisualFx: raw.plannedVisualFx
+                .map((p) => (typeof p === 'string' ? p.trim().toLowerCase() : ''))
+                .filter((p): p is AtmosphereFxProfile =>
+                  (ATMOSPHERE_FX_PROFILES as readonly string[]).includes(p)
+                )
+                .slice(0, 3),
+            }
+          : {}),
+        ...(Array.isArray(raw.plannedSfx)
+          ? {
+              plannedSfx: raw.plannedSfx
+                .map((p) => (typeof p === 'string' ? p.trim() : ''))
+                .filter(Boolean)
+                .slice(0, 4),
+            }
+          : {}),
+        ...(typeof raw.lightingMood === 'string' && raw.lightingMood.trim()
+          ? { lightingMood: raw.lightingMood.trim() as TimelineScene['lightingMood'] }
           : {}),
         ...(raw.muteAutoSfx === true ? { muteAutoSfx: true } : {}),
         ...(raw.sfxLocked === true ? { sfxLocked: true } : {}),
@@ -2024,30 +2071,8 @@ export default function App() {
   };
 
   const handleUpdateScene = (sceneIndex: number, patch: Partial<TimelineScene>) => {
-    const isExplicitSfxPatch =
-      'customSfx' in patch ||
-      'extraSfx' in patch ||
-      'muteAutoSfx' in patch ||
-      'sfxLocked' in patch ||
-      'sfxVolumeDb' in patch;
-    const isVisualOrAtmoPatch =
-      'filename' in patch ||
-      'imagePath' in patch ||
-      'atmosphereTag' in patch ||
-      'imagePrompt' in patch ||
-      'mediaType' in patch ||
-      'videoClips' in patch ||
-      'motionSpec' in patch;
-
     setScenes((prev) =>
-      prev.map((sc, idx) => {
-        if (idx !== sceneIndex) return sc;
-        const merged: TimelineScene = { ...sc, ...patch };
-        if (isVisualOrAtmoPatch && !isExplicitSfxPatch && merged.sfxLocked !== true) {
-          return autoSyncSingleSceneSfx(merged).scene;
-        }
-        return merged;
-      })
+      prev.map((sc, idx) => (idx === sceneIndex ? { ...sc, ...patch } : sc))
     );
   };
 
@@ -3678,6 +3703,36 @@ export default function App() {
                 ? updatedScene.sfxVolumeDb
                 : null;
           }
+          if (typeof updatedScene.atmosphereFxOverride === 'string' && updatedScene.atmosphereFxOverride.trim()) {
+            next.atmosphereFxOverride = updatedScene.atmosphereFxOverride
+              .trim()
+              .toLowerCase() as AtmosphereFxOverride;
+          }
+          if (Array.isArray(updatedScene.atmosphereFxLayers)) {
+            next.atmosphereFxLayers = updatedScene.atmosphereFxLayers
+              .map((p) => (typeof p === 'string' ? p.trim().toLowerCase() : ''))
+              .filter((p): p is AtmosphereFxProfile =>
+                (ATMOSPHERE_FX_PROFILES as readonly string[]).includes(p)
+              )
+              .slice(0, 3);
+          }
+          if (Array.isArray(updatedScene.plannedVisualFx)) {
+            next.plannedVisualFx = updatedScene.plannedVisualFx
+              .map((p) => (typeof p === 'string' ? p.trim().toLowerCase() : ''))
+              .filter((p): p is AtmosphereFxProfile =>
+                (ATMOSPHERE_FX_PROFILES as readonly string[]).includes(p)
+              )
+              .slice(0, 3);
+          }
+          if (Array.isArray(updatedScene.plannedSfx)) {
+            next.plannedSfx = updatedScene.plannedSfx
+              .map((p) => (typeof p === 'string' ? p.trim() : ''))
+              .filter(Boolean)
+              .slice(0, 4);
+          }
+          if (typeof updatedScene.lightingMood === 'string' && updatedScene.lightingMood.trim()) {
+            next.lightingMood = updatedScene.lightingMood.trim() as TimelineScene['lightingMood'];
+          }
           return next;
         })
       );
@@ -3720,7 +3775,13 @@ export default function App() {
       let scenesMutated = false;
 
       const needsSceneBatch = actions.some(
-        (a) => a.type === 'batch_scene_sfx_db' || a.type === 'batch_scene_sfx_mute'
+        (a) =>
+          a.type === 'batch_scene_sfx_db' ||
+          a.type === 'batch_scene_sfx_mute' ||
+          a.type === 'batch_scene_sfx_remove' ||
+          a.type === 'batch_scene_vfx_remove' ||
+          a.type === 'clear_all_project_sfx' ||
+          a.type === 'clear_all_project_vfx'
       );
       let cachedAutoMatchByKey: Record<string, import('./types/editor').AutoSfxPlanPreviewItem> | null =
         null;
@@ -3740,6 +3801,7 @@ export default function App() {
         if (sfxLibStatus && Array.isArray(sfxLibStatus.categories)) {
           cachedMatchedRealEvents = matchRealSfxForScenes(workingScenes, sfxLibStatus.categories, {
             userDefaults: sfxLibStatus.userDefaults,
+            strictPlannedOnly: true,
           });
           // Enrich autoMatchByKey with matched real SFX so batch commands hit realSfxConfig scenes too
           for (const ev of cachedMatchedRealEvents) {
@@ -3955,6 +4017,75 @@ export default function App() {
             }
             break;
           }
+          case 'batch_scene_sfx_remove': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için ses kaldırılamadı');
+              break;
+            }
+            const matchedRealByIdx = new Map<number, import('./types/editor').RealSfxEvent>();
+            for (const ev of cachedMatchedRealEvents) {
+              if (typeof ev.sceneIndex === 'number') matchedRealByIdx.set(ev.sceneIndex, ev);
+            }
+            const rmRes = removeSfxFromAllScenes(workingScenes, action.target, {
+              matchedRealSfxBySceneIndex: matchedRealByIdx,
+              autoMatchByKey: cachedAutoMatchByKey || {},
+            });
+            if (rmRes.removedFromCount > 0) {
+              workingScenes = rmRes.scenes;
+              scenesMutated = true;
+              summaries.push(
+                `${rmRes.removedFromCount} sahneden "${action.target}" sesi kaldırıldı`
+              );
+            } else {
+              summaries.push(`Aktif projede "${action.target}" ile eşleşen sahne sesi bulunamadı`);
+            }
+            break;
+          }
+          case 'batch_scene_vfx_remove': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için görsel efekt kaldırılamadı');
+              break;
+            }
+            const vfxRes = removeVfxFromAllScenes(workingScenes, action.profile);
+            if (vfxRes.removedFromCount > 0) {
+              workingScenes = vfxRes.scenes;
+              scenesMutated = true;
+              summaries.push(
+                `${vfxRes.removedFromCount} sahneden "${action.labelTr || action.profile}" görsel efekti kaldırıldı`
+              );
+            } else {
+              summaries.push(
+                `Aktif projede "${action.labelTr || action.profile}" görsel efekti bulunamadı`
+              );
+            }
+            break;
+          }
+          case 'clear_all_project_sfx': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için sesler temizlenemedi');
+              break;
+            }
+            const clearSfxRes = clearAllSfxAcrossProject(workingScenes);
+            workingScenes = clearSfxRes.scenes;
+            if (clearSfxRes.clearedSceneCount > 0) scenesMutated = true;
+            summaries.push(
+              `Projedeki ${clearSfxRes.clearedSceneCount} sahnenin tüm ses efektleri temizlendi`
+            );
+            break;
+          }
+          case 'clear_all_project_vfx': {
+            if (workingScenes.length === 0) {
+              summaries.push('Aktif projede sahne bulunmadığı için görsel efektler temizlenemedi');
+              break;
+            }
+            const clearVfxRes = clearAllVfxAcrossProject(workingScenes);
+            workingScenes = clearVfxRes.scenes;
+            if (clearVfxRes.clearedSceneCount > 0) scenesMutated = true;
+            summaries.push(
+              `Projedeki ${clearVfxRes.clearedSceneCount} sahnenin tüm görsel efektleri temizlendi`
+            );
+            break;
+          }
           case 'navigate_step': {
             const allowed =
               action.value === 1 ||
@@ -3997,6 +4128,35 @@ export default function App() {
 
       if (scenesMutated) {
         setScenes(workingScenes);
+        const activeSlug = projectSlug.trim();
+        if (activeSlug) {
+          const updatedPayload = buildTimelineJson(
+            audioFileName || 'anlatim.mp3',
+            totalAudioDuration,
+            zoomSpeedPerSec,
+            workingScenes,
+            burnSubtitles,
+            subtitleStyle,
+            burnChapterTitles && chapterTitles.length > 0,
+            chapterTitles,
+            chapterTitleStyle,
+            sfxTrack,
+            studioFlow,
+            kineticSubtitleMode,
+            kineticSubtitleMode !== 'off',
+            undefined,
+            undefined,
+            true,
+            studioDefaults.atmosphereFxMode ?? 'subtle',
+            studioDefaults.ambienceAudioEnabled !== false,
+            studioDefaults.enableMicroSfx !== false,
+            motionThemeId,
+            visualMoodPreset,
+            culturalMotif,
+            subtitleSyncOffsetSec
+          );
+          void saveProjectTimeline(activeSlug, { timeline: updatedPayload }).catch(() => undefined);
+        }
       }
 
       if (Object.keys(defaultsPatch).length > 0) {
@@ -4012,6 +4172,35 @@ export default function App() {
           }
           if (scenesMutated) {
             setScenes(prevScenesSnapshot);
+            const activeSlug = projectSlug.trim();
+            if (activeSlug) {
+              const restoredPayload = buildTimelineJson(
+                audioFileName || 'anlatim.mp3',
+                totalAudioDuration,
+                zoomSpeedPerSec,
+                prevScenesSnapshot,
+                burnSubtitles,
+                subtitleStyle,
+                burnChapterTitles && chapterTitles.length > 0,
+                chapterTitles,
+                chapterTitleStyle,
+                sfxTrack,
+                studioFlow,
+                kineticSubtitleMode,
+                kineticSubtitleMode !== 'off',
+                undefined,
+                undefined,
+                true,
+                studioDefaults.atmosphereFxMode ?? 'subtle',
+                studioDefaults.ambienceAudioEnabled !== false,
+                studioDefaults.enableMicroSfx !== false,
+                motionThemeId,
+                visualMoodPreset,
+                culturalMotif,
+                subtitleSyncOffsetSec
+              );
+              void saveProjectTimeline(activeSlug, { timeline: restoredPayload }).catch(() => undefined);
+            }
           }
           for (const rb of savedSfxDefaultRollbacks) {
             void saveUserSfxDefault(rb.path, rb.prevDb)

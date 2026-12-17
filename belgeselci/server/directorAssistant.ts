@@ -4,6 +4,14 @@ export type IntroPlacementValue = 'start' | 'after_hook';
 export type NavigateStepValue = 1 | 2 | 3;
 export type OpenModalValue = 'script_architect' | 'quality_audit' | 'youtube_packager';
 
+export type DirectorVfxProfile =
+  | 'lightning'
+  | 'rain'
+  | 'smoke'
+  | 'embers'
+  | 'mist_wind'
+  | 'god_rays';
+
 export type DirectorAction =
   | { type: 'set_chapter_pause'; value: ChapterPauseValue }
   | { type: 'set_atmosphere_fx'; value: AtmosphereFxValue }
@@ -14,7 +22,11 @@ export type DirectorAction =
   | { type: 'open_modal'; value: OpenModalValue }
   | { type: 'set_sfx_default_db'; path: string; volumeDb: number; labelTr?: string }
   | { type: 'batch_scene_sfx_db'; target: string; volumeDb: number; labelTr?: string }
-  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string };
+  | { type: 'batch_scene_sfx_mute'; target: string; mute: boolean; labelTr?: string }
+  | { type: 'batch_scene_sfx_remove'; target: string; labelTr?: string }
+  | { type: 'batch_scene_vfx_remove'; profile: DirectorVfxProfile; labelTr?: string }
+  | { type: 'clear_all_project_sfx' }
+  | { type: 'clear_all_project_vfx' };
 
 export type DirectorInterpretSource = 'local' | 'llm' | 'blocked';
 
@@ -406,6 +418,12 @@ const DESTRUCTIVE_VERB_RE =
 const DESTRUCTIVE_TARGET_RE =
   /\b(proje|projeyi|projeleri|medya|medyayi|medyalari|medyalar|dosya|dosyayi|dosyalari|sahne|sahneleri|plan|plani|timeline|zaman\s+cizelgesi|kutuphane|kutuphaneyi|arsiv|arsivi|klasor|klasoru|verileri|kayitlari|hepsini|tumunu|her\s+seyi|tum\s+medya|tum\s+dosya|tum\s+sahne)\b/;
 
+const NON_EFFECT_DANGEROUS_TARGET_RE =
+  /\b(proje|projeyi|projeleri|medya|medyayi|medyalari|medyalar|dosya|dosyayi|dosyalari|plan|plani|timeline|zaman\s+cizelgesi|kutuphane|kutuphaneyi|arsiv|arsivi|klasor|klasoru|verileri|kayitlari|sahneleri\s+sil|tum\s+sahne(?:yi|leri)\s+(?:sil|kaldir|temizle))\b/;
+
+const EFFECT_SAFE_TARGET_RE =
+  /\b(sfx\w*|ses\w*|gorsel\s+efekt\w*|gorsel\w*\s+efekt\w*|vfx\w*|efekt\w*|atmosfer\w*|simsek\w*|yagmur\w*|duman\w*|koz\w*|kivilcim\w*|sis\w*|ruzgar\w*|gunes\s+huzme\w*|temple\w*|tapinak\w*)\b/;
+
 const UNCONFIRMED_RENDER_START_RE =
   /\b((renderi?|render|disa\s+aktarimi|exportu?|final\s+videoyu|videoyu)\s+(baslat|baslasin|et|al|uret|cikar|yap|calistir)|(baslat|calistir)\s+(renderi?|render|exportu?)|hemen\s+render|otomatik\s+render)\b/;
 
@@ -416,12 +434,20 @@ export function detectBlockedDirectorCommand(command: string): BlockedCommandChe
   const norm = normalizeTurkish(command);
   if (!norm) return { blocked: false };
 
-  // Safe setting phrases that use "sifirla" / "kaldir" / "kapat" exclusively for chapter pause or FX
+  // Safe setting phrases that use "sifirla" / "kaldir" / "kapat" exclusively for chapter pause or effects
   const isPureChapterPauseZero =
     /\b(bolum\s+duraklama\w*|duraklama\w*|nefes\s+duraklama\w*)\b/.test(norm) &&
     !DESTRUCTIVE_TARGET_RE.test(norm);
 
-  if (!isPureChapterPauseZero && DESTRUCTIVE_VERB_RE.test(norm) && DESTRUCTIVE_TARGET_RE.test(norm)) {
+  const isPureEffectsRemoval =
+    EFFECT_SAFE_TARGET_RE.test(norm) && !NON_EFFECT_DANGEROUS_TARGET_RE.test(norm);
+
+  if (
+    !isPureChapterPauseZero &&
+    !isPureEffectsRemoval &&
+    DESTRUCTIVE_VERB_RE.test(norm) &&
+    DESTRUCTIVE_TARGET_RE.test(norm)
+  ) {
     return {
       blocked: true,
       reasonTr:
@@ -599,7 +625,57 @@ interface ResolvedSfxTarget {
   path: string;
   targetKey: string;
   labelTr: string;
+  matchedFromDisk?: boolean;
+  aliasId?: string;
 }
+
+interface VfxAliasSpec {
+  profile: DirectorVfxProfile;
+  labelTr: string;
+  matchTokens: string[];
+}
+
+const VALID_DIRECTOR_VFX_PROFILES = new Set<string>([
+  'lightning',
+  'rain',
+  'smoke',
+  'embers',
+  'mist_wind',
+  'god_rays',
+]);
+
+const VFX_ALIAS_CATALOG: VfxAliasSpec[] = [
+  {
+    profile: 'lightning',
+    labelTr: 'Şimşek',
+    matchTokens: ['simsek', 'yildirim', 'lightning'],
+  },
+  {
+    profile: 'rain',
+    labelTr: 'Yağmur',
+    matchTokens: ['yagmur', 'saganak', 'rain', 'rainfall'],
+  },
+  {
+    profile: 'smoke',
+    labelTr: 'Duman',
+    matchTokens: ['duman', 'buhur', 'tutsu', 'smoke', 'incense'],
+  },
+  {
+    profile: 'embers',
+    labelTr: 'Köz / Kıvılcım',
+    matchTokens: ['kivilcim', 'koz', 'embers', 'ember', 'spark', 'cinder'],
+  },
+  {
+    profile: 'mist_wind',
+    labelTr: 'Sis & Rüzgar',
+    matchTokens: ['sis ruzgar', 'sis', 'mist wind', 'mist', 'fog', 'puslu'],
+  },
+  {
+    profile: 'god_rays',
+    labelTr: 'Güneş Hüzmesi',
+    matchTokens: ['gunes huzme', 'gok isig', 'isik huzme', 'god rays', 'god_rays', 'sunbeams'],
+  },
+];
 
 function extractDbNumberFromClause(clause: string): { found: boolean; value: number | null; outOfRange?: number } {
   // Match negative numbers like "-18", "-18'e", "-18 db", "-18dB", "-25.0", or explicit "+5 dB" / "5 db"
@@ -726,6 +802,7 @@ function resolveSfxTargetFromClause(
         path: bestFile.raw,
         targetKey: bestFile.raw,
         labelTr: bestFile.raw,
+        matchedFromDisk: true,
       };
     }
   }
@@ -755,9 +832,79 @@ function resolveSfxTargetFromClause(
     const resolvedPath = matchedDisk || bestSpec.spec.defaultPath;
     return {
       path: resolvedPath,
-      targetKey: resolvedPath,
+      targetKey: matchedDisk || bestSpec.spec.id,
       labelTr: matchedDisk ? `${bestSpec.spec.labelTr.split('(')[0].trim()} (${matchedDisk})` : bestSpec.spec.labelTr,
+      matchedFromDisk: Boolean(matchedDisk),
+      aliasId: bestSpec.spec.id,
     };
+  }
+
+  return null;
+}
+
+function resolveVfxTargetFromClause(clause: string): VfxAliasSpec | null {
+  const cleanClause = clause
+    .replace(/['’]/g, ' ')
+    .replace(/[_/\\-]+/g, ' ')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let best: { spec: VfxAliasSpec; score: number } | null = null;
+  for (const spec of VFX_ALIAS_CATALOG) {
+    for (const token of spec.matchTokens) {
+      const re = new RegExp(`(?:^|\\s)${escapeRegExp(token)}(?:\\w*)(?=$|\\s)`);
+      if (re.test(cleanClause)) {
+        const score = token.includes(' ') ? 20 + token.length : 6 + token.length;
+        if (!best || score > best.score) {
+          best = { spec, score };
+        }
+      }
+    }
+  }
+  return best?.spec ?? null;
+}
+
+function extractBulkEffectsCommand(
+  clause: string,
+  availableSfxFiles?: readonly string[],
+): DirectorAction | null {
+  const wantsRemove =
+    /\b(kaldir\w*|sil\w*|temizle\w*|cikar\w*|bosalt\w*|sifirla\w*|remove|clear|delete)\b/.test(clause);
+  if (!wantsRemove) return null;
+
+  const mentionsVfx =
+    /\b(gorsel\s+efekt\w*|gorsel\w*\s+efekt\w*|vfx\w*|atmosfer\s+efekt\w*)\b/.test(clause);
+  const mentionsSfx =
+    /\b(ses\s+efekt\w*|sesler\w*|sesi\w*|sfx\w*|audio|\.(?:mp3|wav|ogg|m4a|flac|aac))\b/.test(clause);
+  const mentionsGenericEffects = /\befekt\w*\b/.test(clause);
+  const dbInfo = extractDbNumberFromClause(clause);
+  if (dbInfo.found) return null;
+
+  const vfxSpec = resolveVfxTargetFromClause(clause);
+  if (vfxSpec && (mentionsVfx || (!mentionsSfx && mentionsGenericEffects && ['lightning', 'smoke', 'embers', 'mist_wind', 'god_rays'].includes(vfxSpec.profile)))) {
+    return {
+      type: 'batch_scene_vfx_remove',
+      profile: vfxSpec.profile,
+      labelTr: vfxSpec.labelTr,
+    };
+  }
+
+  const sfxTarget = resolveSfxTargetFromClause(clause, availableSfxFiles);
+  if (sfxTarget && !mentionsVfx) {
+    return {
+      type: 'batch_scene_sfx_remove',
+      target: sfxTarget.matchedFromDisk ? sfxTarget.path : sfxTarget.targetKey || sfxTarget.path,
+      labelTr: sfxTarget.labelTr,
+    };
+  }
+
+  if (mentionsVfx && !vfxSpec) {
+    return { type: 'clear_all_project_vfx' };
+  }
+
+  if (mentionsSfx && !sfxTarget) {
+    return { type: 'clear_all_project_sfx' };
   }
 
   return null;
@@ -824,7 +971,25 @@ function extractSfxCommand(
     };
   }
 
-  // Case B: Batch scene SFX mute / unmute (e.g. "tüm nehir/su seslerini sustur", "ateş seslerini sustur")
+  const wantsRemove =
+    /\b(kaldir\w*|sil\w*|temizle\w*|cikar\w*|remove|clear|delete)\b/.test(clause);
+  const mentionsVfx =
+    /\b(gorsel\s+efekt\w*|vfx\w*|atmosfer\s+efekt\w*)\b/.test(clause);
+  if (mentionsVfx && !mentionsSfxOrSound) {
+    return { recognizedSfxIntent: false };
+  }
+
+  if (wantsRemove && !dbInfo.found) {
+    return {
+      recognizedSfxIntent: true,
+      action: {
+        type: 'batch_scene_sfx_remove',
+        target: target.matchedFromDisk ? target.path : target.targetKey || target.path,
+        labelTr: target.labelTr,
+      },
+    };
+  }
+
   if ((wantsMute || wantsUnmute) && !dbInfo.found) {
     return {
       recognizedSfxIntent: true,
@@ -909,6 +1074,14 @@ export function describeDirectorActionTr(action: DirectorAction): string {
       return action.mute
         ? `Projedeki eşleşen sahne SFX sesleri (${action.target}) susturuldu`
         : `Projedeki eşleşen sahne SFX sesleri (${action.target}) açıldı`;
+    case 'batch_scene_sfx_remove':
+      return `Projedeki eşleşen sahne sesleri (${action.target}) tüm sahnelerden kaldırıldı`;
+    case 'batch_scene_vfx_remove':
+      return `Projedeki görsel efekt (${action.labelTr || action.profile}) tüm sahnelerden kaldırıldı`;
+    case 'clear_all_project_sfx':
+      return 'Projedeki tüm ses efektleri temizlendi';
+    case 'clear_all_project_vfx':
+      return 'Projedeki tüm görsel efektler temizlendi';
   }
 }
 
@@ -951,6 +1124,18 @@ export function parseDirectorCommandLocal(
   let sfxBlocked = false;
 
   const scanClause = (clause: string) => {
+    const bulkAct = extractBulkEffectsCommand(clause, options?.availableSfxFiles);
+    if (bulkAct) {
+      const bulkKey =
+        bulkAct.type === 'batch_scene_sfx_remove'
+          ? `batch_scene_sfx_remove:${bulkAct.target}`
+          : bulkAct.type === 'batch_scene_vfx_remove'
+            ? `batch_scene_vfx_remove:${bulkAct.profile}`
+            : bulkAct.type;
+      byKey.set(bulkKey, bulkAct);
+      return;
+    }
+
     const sfxRes = extractSfxCommand(clause, options?.availableSfxFiles);
     if (sfxRes.blocked) {
       sfxBlocked = true;
@@ -1191,6 +1376,43 @@ export function sanitizeDirectorActions(rawActions: unknown): {
       continue;
     }
 
+    if (type === 'batch_scene_sfx_remove') {
+      const target = isSafeSfxTargetToken(obj.target);
+      if (target) {
+        byKey.set(`batch_scene_sfx_remove:${target}`, {
+          type: 'batch_scene_sfx_remove',
+          target,
+          ...(typeof obj.labelTr === 'string' && obj.labelTr.trim()
+            ? { labelTr: obj.labelTr.trim().slice(0, 120) }
+            : {}),
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
+    if (type === 'batch_scene_vfx_remove') {
+      const prof = typeof obj.profile === 'string' ? obj.profile.trim().toLowerCase() : '';
+      if (VALID_DIRECTOR_VFX_PROFILES.has(prof)) {
+        byKey.set(`batch_scene_vfx_remove:${prof}`, {
+          type: 'batch_scene_vfx_remove',
+          profile: prof as DirectorVfxProfile,
+          ...(typeof obj.labelTr === 'string' && obj.labelTr.trim()
+            ? { labelTr: obj.labelTr.trim().slice(0, 120) }
+            : {}),
+        });
+      } else {
+        rejectedCount += 1;
+      }
+      continue;
+    }
+
+    if (type === 'clear_all_project_sfx' || type === 'clear_all_project_vfx') {
+      byKey.set(type, { type });
+      continue;
+    }
+
     rejectedCount += 1;
   }
 
@@ -1261,6 +1483,10 @@ export function buildDirectorAssistantLlmPrompt(
     '8. {"type":"set_sfx_default_db","path":"ambience/sea.mp3","volumeDb":-18}',
     '9. {"type":"batch_scene_sfx_db","target":"ambience/fire.mp3","volumeDb":-20}',
     '10. {"type":"batch_scene_sfx_mute","target":"ambience/river.mp3","mute":true}',
+    '11. {"type":"batch_scene_sfx_remove","target":"ambience/temple.mp3"}',
+    '12. {"type":"batch_scene_vfx_remove","profile":"lightning"|"rain"|"smoke"|"embers"|"mist_wind"|"god_rays"}',
+    '13. {"type":"clear_all_project_sfx"}',
+    '14. {"type":"clear_all_project_vfx"}',
     'SADECE geçerli JSON döndür: {"actions":[...],"warningTr":"opsiyonel kısa Türkçe uyarı"}',
     'Uygun aksiyon yoksa {"actions":[],"warningTr":"kısa açıklama"} döndür.',
   ].join('\n');

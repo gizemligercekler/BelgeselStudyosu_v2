@@ -676,6 +676,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     () =>
       matchRealSfxForScenes(scenes, sfxLibraryStatus?.categories || [], {
         userDefaults: sfxLibraryStatus?.userDefaults,
+        strictPlannedOnly: true,
       }),
     [scenes, sfxLibraryStatus]
   );
@@ -1867,6 +1868,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         if (latestSfxStatus && latestSfxStatus.readyCategories > 0) {
           const freshEvents = matchRealSfxForScenes(scenes, latestSfxStatus.categories, {
             userDefaults: latestSfxStatus.userDefaults,
+            strictPlannedOnly: true,
           });
           if (freshEvents.length > 0) {
             effectiveRealSfxConfig = {

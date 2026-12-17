@@ -2634,6 +2634,15 @@ export interface AutoFillStockResultItem {
     | 'converted_living_photo_budget';
   curatorScore?: number;
   curatorReason?: string;
+  atmosphereFxLayers?: string[];
+  atmosphereFxOverride?: string;
+  customSfx?: { path: string; label: string; volumeDb?: number } | null;
+  extraSfx?: Array<{ path: string; label: string; volumeDb?: number }>;
+  sfxVolumeDb?: number | null;
+  muteAutoSfx?: boolean;
+  sfxLocked?: boolean;
+  plannedVisualFx?: string[];
+  plannedSfx?: string[];
   error?: string;
 }
 
