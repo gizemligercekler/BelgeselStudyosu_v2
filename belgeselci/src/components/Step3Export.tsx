@@ -94,6 +94,7 @@ import {
   matchRealSfxForScenes,
   summarizeRealSfxEvents,
 } from '../utils/sfxMatcher';
+import { pickFirstRealCtaChannelName } from '../utils/youtubeCtaCatalog';
 import {
   analyzePacingRadarApi,
   buildProjectAudioUrl,
@@ -1173,9 +1174,15 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             }
           }
 
+          const resolvedBrandChannel = pickFirstRealCtaChannelName(
+            status.channelName,
+            status.defaults.channelName,
+            studioDefaults?.channelName
+          );
           const nextResolved: BrandPackagingConfig = {
             ...DEFAULT_BRAND_PACKAGING,
             ...status.defaults,
+            ...(resolvedBrandChannel ? { channelName: resolvedBrandChannel } : {}),
             introPlacement:
               status.defaults.introPlacement === 'start' ? 'start' : 'after_hook',
             chapterPauseSec:
@@ -1186,6 +1193,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             musicTracks: resolvedMusicTracks,
             musicEnabled: resolvedMusicEnabled,
           };
+          if (!resolvedBrandChannel) {
+            delete nextResolved.channelName;
+          }
           setBrandConfig(nextResolved);
           onProjectBrandConfigChange?.(nextResolved);
 
@@ -1826,7 +1836,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const wantsIntro = brandConfig.introEnabled;
       const wantsOutro = brandConfig.outroEnabled;
       const wantsMusic = brandConfig.musicEnabled && activeBrandMusicNames.length > 0;
-      const effectiveChannelName = (brandConfig.channelName || studioDefaults?.channelName || '').trim();
+      const effectiveChannelName = pickFirstRealCtaChannelName(
+        brandConfig.channelName,
+        studioDefaults?.channelName
+      );
 
       if (wantsIntro || wantsOutro || wantsMusic || effectiveChannelName) {
         let introVideoPath: string | null = null;

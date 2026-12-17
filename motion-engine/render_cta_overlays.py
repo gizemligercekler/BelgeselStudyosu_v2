@@ -73,6 +73,8 @@ CUSTOM_CHANNEL_BRANDED_VARIANTS: frozenset[str] = frozenset({
 })
 GENERIC_CTA_CHANNEL_PLACEHOLDERS: frozenset[str] = frozenset({
     "belgesel kanali",
+    "belgesel studyosu",
+    "belgesel studyosu v2",
     "kanal adi",
     "youtube kanali",
     "kanal",
@@ -83,6 +85,24 @@ GENERIC_CTA_CHANNEL_PLACEHOLDERS: frozenset[str] = frozenset({
     "youtube channel",
     "your channel",
 })
+BRAND_CHANNEL_NAME_KEYS: tuple[str, ...] = (
+    "channelName",
+    "channel_name",
+    "brandName",
+    "brand_name",
+    "channelTitle",
+    "introTitle",
+    "name",
+    "title",
+)
+BRAND_CHANNEL_NAME_STRICT_KEYS: tuple[str, ...] = (
+    "channelName",
+    "channel_name",
+    "brandName",
+    "brand_name",
+    "channelTitle",
+    "introTitle",
+)
 DEFAULT_BRAND_DIR = REPO_ROOT / "brand-assets"
 DEFAULT_CTA_CACHE_DIR = DEFAULT_BRAND_DIR / "cta-cache"
 DEFAULT_STUDIO_DEFAULTS_PATH = REPO_ROOT / "belgeselci" / "studio-defaults.json"
@@ -169,6 +189,40 @@ def _file_fingerprint(path: Path | None) -> dict[str, Any]:
         return {"sha256": "none", "size": 0, "mtimeNs": 0}
 
 
+def _extract_channel_name_from_dict(
+    data: dict[str, Any] | None,
+    *,
+    include_title_name: bool = True,
+) -> str:
+    if not isinstance(data, dict):
+        return ""
+    keys = BRAND_CHANNEL_NAME_KEYS if include_title_name else BRAND_CHANNEL_NAME_STRICT_KEYS
+    for key in keys:
+        val = data.get(key)
+        if isinstance(val, str):
+            clean = val.strip()[:80]
+            if clean and not is_generic_cta_channel_placeholder(clean):
+                return clean
+    for nested_key in ("brandPackaging", "brand", "settings"):
+        nested = data.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_channel_name_from_dict(nested, include_title_name=False)
+            if found:
+                return found
+    return ""
+
+
+def _read_dir_brand_channel_name(target_dir: Path | None) -> str:
+    if target_dir is None:
+        return ""
+    for fname in ("brand_config.json", "brand.json", "brand_settings.json"):
+        cfg = _read_json_safe(target_dir / fname)
+        found = _extract_channel_name_from_dict(cfg, include_title_name=True)
+        if found:
+            return found
+    return ""
+
+
 def resolve_brand_cta_settings(
     *,
     project_dir: Path | str | None = None,
@@ -179,9 +233,14 @@ def resolve_brand_cta_settings(
     farewell_text_override: str | None = None,
 ) -> dict[str, Any]:
     """
-    v5.2.6: Dynamically resolves project-isolated channelName, channel logo path, and farewellText
-    from `projects/<slug>/brand_config.json` -> `brand-assets/brand_config.json` ->
-    `belgeselci/studio-defaults.json` with 100% universal, zero-hardcode defaults.
+    v5.2.6-hotfix: Dynamically resolves project-isolated channelName, channel logo path,
+    and farewellText with 1:1 parity against TypeScript `projectBrandStore.ts`:
+      1. Explicit non-placeholder `channel_name_override`
+      2. Project brand files (`brand_config.json`, `brand.json`, `brand_settings.json`)
+      3. Global brand files (`brand-assets/brand_config.json`, `brand.json`, `brand_settings.json`)
+      4. `belgeselci/studio-defaults.json`
+      5. Project `timeline.json` (`brandPackaging` / root channel keys)
+      6. Last-resort fallback `DEFAULT_CHANNEL_NAME` ("Belgesel Kanalı")
     """
     eff_project_dir = Path(project_dir).resolve() if project_dir else None
     eff_brand_dir = Path(brand_dir).resolve() if brand_dir else DEFAULT_BRAND_DIR
@@ -196,14 +255,20 @@ def resolve_brand_cta_settings(
         if eff_project_dir is not None
         else {}
     )
+    proj_timeline_cfg = (
+        _read_json_safe(eff_project_dir / "timeline.json")
+        if eff_project_dir is not None
+        else {}
+    )
     brand_cfg = _read_json_safe(eff_brand_dir / "brand_config.json")
     studio_defaults = _read_json_safe(eff_defaults_path)
 
     channel_candidates = (
         channel_name_override,
-        proj_brand_cfg.get("channelName"),
-        brand_cfg.get("channelName"),
-        studio_defaults.get("channelName"),
+        _read_dir_brand_channel_name(eff_project_dir),
+        _read_dir_brand_channel_name(eff_brand_dir),
+        _extract_channel_name_from_dict(studio_defaults, include_title_name=False),
+        _extract_channel_name_from_dict(proj_timeline_cfg, include_title_name=False),
     )
     channel_name = DEFAULT_CHANNEL_NAME
     for cand in channel_candidates:

@@ -210,6 +210,8 @@ export function getYoutubeCtaAnchorLabel(anchor?: string | null): string {
  */
 export const GENERIC_CTA_CHANNEL_PLACEHOLDERS: ReadonlySet<string> = new Set([
   'belgesel kanali',
+  'belgesel studyosu',
+  'belgesel studyosu v2',
   'kanal adi',
   'youtube kanali',
   'kanal',
@@ -268,6 +270,22 @@ export function resolveYoutubeCtaChannelName(
     return clean;
   }
   return fallback;
+}
+
+/**
+ * v5.2.6-hotfix: Picks the first non-empty, non-placeholder channel name across
+ * multiple inheritance layers (project brand -> global brand -> studio defaults -> timeline).
+ */
+export function pickFirstRealCtaChannelName(
+  ...candidates: Array<string | null | undefined>
+): string {
+  for (const cand of candidates) {
+    const clean = String(cand || '').trim();
+    if (clean && !isGenericCtaChannelPlaceholder(clean)) {
+      return clean;
+    }
+  }
+  return '';
 }
 
 /**

@@ -17,6 +17,7 @@ import { spawnSync } from 'node:child_process';
 import {
   YOUTUBE_CTA_VARIANTS,
   isGenericCtaChannelPlaceholder,
+  pickFirstRealCtaChannelName,
   resolveYoutubeCtaChannelName,
   resolveYoutubeCtaDisplayTitle,
   getYoutubeCtaChannelInitials,
@@ -26,6 +27,7 @@ import {
   type BrandStoreContext,
   getProjectBrandStatus,
   findProjectOrSharedBrandLogo,
+  writeGlobalBrandConfig,
   writeProjectBrandConfig,
   normalizePersistedBrandConfig,
 } from '../server/projectBrandStore.ts';
@@ -175,6 +177,88 @@ async function main() {
       assert.equal(statusBeta.hasLogo, false, 'Logo-less project must report hasLogo: false');
       assert.equal(statusBeta.logoUrl, null, 'Logo-less project must not leak broken logoUrl');
       assert.equal(await findProjectOrSharedBrandLogo(ctx, 'proj-beta'), null);
+
+      // v5.2.6-hotfix regression: project has valid logo + legacy placeholder "Belgesel Kanalı" (or empty),
+      // while global brand_config.json has real channelName "Örnek Tarih Kanalı" -> MUST inherit global!
+      await writeGlobalBrandConfig(
+        ctx,
+        normalizePersistedBrandConfig({ channelName: 'Örnek Tarih Kanalı' })
+      );
+      const projLegacyPlaceholder = path.join(projectsRootDir, 'proj-legacy-ph');
+      fs.mkdirSync(path.join(projLegacyPlaceholder, 'brand'), { recursive: true });
+      fs.writeFileSync(
+        path.join(projLegacyPlaceholder, 'brand', 'channel_logo.png'),
+        Buffer.from(SAMPLE_PNG_BASE64, 'base64')
+      );
+      fs.writeFileSync(
+        path.join(projLegacyPlaceholder, 'brand_config.json'),
+        JSON.stringify({ channelName: 'Belgesel Kanalı', introEnabled: true }),
+        'utf8'
+      );
+      const statusLegacyPh = await getProjectBrandStatus(ctx, 'proj-legacy-ph');
+      assert.equal(statusLegacyPh.hasLogo, true);
+      assert.equal(
+        statusLegacyPh.channelName,
+        'Örnek Tarih Kanalı',
+        'Legacy "Belgesel Kanalı" in project brand_config MUST NOT mask global channelName'
+      );
+      assert.equal(statusLegacyPh.defaults.channelName, 'Örnek Tarih Kanalı');
+
+      // Empty channelName in project brand_config also inherits global channelName
+      const projEmptyName = path.join(projectsRootDir, 'proj-empty-name');
+      fs.mkdirSync(projEmptyName, { recursive: true });
+      fs.writeFileSync(
+        path.join(projEmptyName, 'brand_config.json'),
+        JSON.stringify({ channelName: '', introEnabled: true }),
+        'utf8'
+      );
+      const statusEmptyName = await getProjectBrandStatus(ctx, 'proj-empty-name');
+      assert.equal(statusEmptyName.channelName, 'Örnek Tarih Kanalı');
+      assert.equal(statusEmptyName.defaults.channelName, 'Örnek Tarih Kanalı');
+
+      // Key alias support (`brandName` in project brand_config.json)
+      const projAliasKey = path.join(projectsRootDir, 'proj-alias-key');
+      fs.mkdirSync(projAliasKey, { recursive: true });
+      fs.writeFileSync(
+        path.join(projAliasKey, 'brand_config.json'),
+        JSON.stringify({ brandName: 'Arşiv Belgesel', introEnabled: true }),
+        'utf8'
+      );
+      const statusAliasKey = await getProjectBrandStatus(ctx, 'proj-alias-key');
+      assert.equal(statusAliasKey.channelName, 'Arşiv Belgesel');
+      assert.equal(statusAliasKey.defaults.channelName, 'Arşiv Belgesel');
+
+      // timeline.json brandPackaging fallback when neither project nor global brand_config has a real channelName
+      const isolatedCtx: BrandStoreContext = {
+        projectsRootDir: path.join(tmpRoot, 'iso-projects'),
+        brandAssetsDir: path.join(tmpRoot, 'iso-brand'),
+        brandMusicDir: path.join(tmpRoot, 'iso-brand', 'music'),
+        brandCacheDir: path.join(tmpRoot, 'iso-brand', 'cache'),
+        globalBrandConfigFile: path.join(tmpRoot, 'iso-brand', 'brand_config.json'),
+      };
+      const projTimelineFallback = path.join(isolatedCtx.projectsRootDir, 'proj-timeline-fb');
+      fs.mkdirSync(projTimelineFallback, { recursive: true });
+      fs.writeFileSync(
+        path.join(projTimelineFallback, 'timeline.json'),
+        JSON.stringify({
+          title: 'Bölüm Başlığı Asla Kanal Adı Olmamalı',
+          brandPackaging: { brandName: 'Timeline Marka Kanalı' },
+        }),
+        'utf8'
+      );
+      const statusTimelineFb = await getProjectBrandStatus(isolatedCtx, 'proj-timeline-fb');
+      assert.equal(statusTimelineFb.channelName, 'Timeline Marka Kanalı');
+      assert.equal(statusTimelineFb.defaults.channelName, 'Timeline Marka Kanalı');
+
+      // Frontend helper pickFirstRealCtaChannelName skips legacy placeholders
+      assert.equal(
+        pickFirstRealCtaChannelName('Belgesel Kanalı', 'Kanal Adı', 'Örnek Tarih Kanalı'),
+        'Örnek Tarih Kanalı'
+      );
+      assert.equal(
+        pickFirstRealCtaChannelName('Belgesel Stüdyosu', 'Documentary Channel'),
+        ''
+      );
 
       // Verify UI components wire logoUrl & channelName with broken-img-free onError fallback and 0 hardcoded channel
       const modalSrc = fs.readFileSync(

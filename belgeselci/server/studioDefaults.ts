@@ -262,7 +262,10 @@ export function sanitizeStudioDefaultsPatch(
   if (outroTitle !== undefined) out.brandOutroTitle = outroTitle;
   const outroSubtitle = sanitizeOptionalString(obj.brandOutroSubtitle, 160);
   if (outroSubtitle !== undefined) out.brandOutroSubtitle = outroSubtitle;
-  const channelName = sanitizeOptionalString(obj.channelName, 80);
+  const channelName = sanitizeOptionalString(
+    obj.channelName ?? obj.channel_name ?? obj.brandName ?? obj.brand_name ?? obj.channelTitle,
+    80
+  );
   if (channelName !== undefined) out.channelName = channelName;
   const ctaFarewellText = sanitizeOptionalString(obj.ctaFarewellText, 120);
   if (ctaFarewellText !== undefined) out.ctaFarewellText = ctaFarewellText;

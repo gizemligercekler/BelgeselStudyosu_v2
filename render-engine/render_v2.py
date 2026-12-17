@@ -12577,9 +12577,47 @@ def _run_render_main(args: argparse.Namespace) -> None:
     cta_sfx_events: list[dict] = []
     cta_sfx_silent_notice_needed = False
     if planned_cta_overlays:
-        cta_channel_override = str(
-            data.get("channelName") or brand_cfg.get("channelName") or ""
-        ).strip() or None
+        _cta_generic_placeholders = {
+            "belgesel kanali",
+            "belgesel studyosu",
+            "belgesel studyosu v2",
+            "kanal adi",
+            "youtube kanali",
+            "kanal",
+            "kanalim",
+            "belgesel",
+            "channel name",
+            "documentary channel",
+            "youtube channel",
+            "your channel",
+        }
+
+        def _norm_cta_ph(val: str) -> str:
+            s = str(val or "").strip().lower()
+            for a, b in (("ı", "i"), ("İ", "i"), ("ğ", "g"), ("ü", "u"), ("ş", "s"), ("ö", "o"), ("ç", "c")):
+                s = s.replace(a, b)
+            return " ".join(s.replace("_", " ").replace("-", " ").split())
+
+        def _pick_real_cta_channel(*vals: object) -> str | None:
+            for v in vals:
+                if not isinstance(v, str):
+                    continue
+                clean = v.strip()
+                if clean and _norm_cta_ph(clean) not in _cta_generic_placeholders:
+                    return clean
+            return None
+
+        cta_channel_override = _pick_real_cta_channel(
+            data.get("channelName"),
+            data.get("channel_name"),
+            data.get("brandName"),
+            data.get("brand_name"),
+            brand_cfg.get("channelName"),
+            brand_cfg.get("channel_name"),
+            brand_cfg.get("brandName"),
+            brand_cfg.get("brand_name"),
+            brand_cfg.get("channelTitle"),
+        )
         cta_farewell_override = str(
             data.get("ctaFarewellText") or brand_cfg.get("ctaFarewellText") or ""
         ).strip() or None

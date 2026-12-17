@@ -132,6 +132,7 @@ import {
   BRAND_LOGO_EXT_BY_MIME,
   BRAND_MUSIC_MIME_BY_EXT,
   applyBrandConfigPatch,
+  BRAND_CHANNEL_NAME_KEYS,
   deleteProjectMusicTrack,
   ensureSharedBrandDirs,
   findProjectOrSharedBrandLogo,
@@ -140,6 +141,7 @@ import {
   isLegacyGobeklitepeSlug,
   isSafeBrandProjectSlug,
   patchProjectBrandConfig,
+  pickFirstRealBrandChannelName,
   readGlobalBrandConfig,
   readProjectBrandConfig,
   resolveProjectMusicTrackPath,
@@ -33159,15 +33161,54 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
   app.post('/api/brand/config', async (req: Request, res: Response) => {
     try {
-      const body = (req.body || {}) as Partial<PersistedBrandConfig> & { projectSlug?: string };
+      const body = (req.body || {}) as Partial<PersistedBrandConfig> &
+        Record<string, unknown> & { projectSlug?: string };
       const projectSlug = extractBrandProjectSlug(req);
+      const hasChannelPatch = BRAND_CHANNEL_NAME_KEYS.some((k) => typeof body[k] === 'string');
+
       if (projectSlug) {
         if (!isSafeBrandProjectSlug(projectSlug)) {
           res.status(400).json({ error: 'Geçersiz projectSlug.' });
           return;
         }
         const next = await patchProjectBrandConfig(BRAND_STORE_CTX, projectSlug, body);
-        res.json({ ok: true, projectSlug, defaults: next });
+        const realSavedChannel = pickFirstRealBrandChannelName(next.channelName);
+
+        // Mirror shared logo behavior: if global brand config / studio-defaults does not yet have
+        // a real (non-placeholder) channelName, seed it once so newly opened or legacy projects
+        // also inherit the channel identity instead of falling back to "Belgesel Kanalı"
+        // (while every project still keeps full per-project override isolation).
+        if (hasChannelPatch && realSavedChannel) {
+          const [globalRes, studioDefaultsRes] = await Promise.all([
+            readGlobalBrandConfig(BRAND_STORE_CTX),
+            readStudioDefaults(STUDIO_DEFAULTS_FILE).catch(() => null),
+          ]);
+          const existingGlobalChannel = pickFirstRealBrandChannelName(globalRes.config.channelName);
+          if (!existingGlobalChannel) {
+            await writeGlobalBrandConfig(BRAND_STORE_CTX, {
+              ...globalRes.config,
+              channelName: realSavedChannel,
+            }).catch(() => undefined);
+          }
+          const existingStudioChannel = pickFirstRealBrandChannelName(
+            typeof studioDefaultsRes?.rawOverrides?.channelName === 'string'
+              ? studioDefaultsRes.rawOverrides.channelName
+              : undefined,
+            studioDefaultsRes?.defaults?.channelName
+          );
+          if (!existingStudioChannel) {
+            await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
+              channelName: realSavedChannel,
+            }).catch(() => undefined);
+          }
+        }
+
+        res.json({
+          ok: true,
+          projectSlug,
+          channelName: realSavedChannel || null,
+          defaults: next,
+        });
         return;
       }
 
@@ -33180,7 +33221,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
       await writeGlobalBrandConfig(BRAND_STORE_CTX, next);
       await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
-        ...(typeof body.channelName === 'string' ? { channelName: next.channelName || '' } : {}),
+        ...(hasChannelPatch ? { channelName: next.channelName || '' } : {}),
         ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
         ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'
@@ -33193,7 +33234,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         ...(typeof body.outroSec === 'number' ? { brandOutroSec: next.outroSec } : {}),
         ...(typeof body.musicDuckDb === 'number' ? { brandMusicDuckDb: next.musicDuckDb } : {}),
       }).catch(() => undefined);
-      res.json({ ok: true, defaults: next });
+      res.json({
+        ok: true,
+        channelName: pickFirstRealBrandChannelName(next.channelName) || null,
+        defaults: next,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Marka ayarları kaydedilemedi.';
       res.status(500).json({ error: msg });

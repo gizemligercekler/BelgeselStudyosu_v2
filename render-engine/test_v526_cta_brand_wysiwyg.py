@@ -168,7 +168,81 @@ def main() -> None:
         )
         assert key_diff_bytes != key_diff_mtime, "Cache key must change when logo mtime changes"
 
-    print("PASS [2/4]: Project-isolated brand settings, placeholder inheritance, base64 logo & cache fingerprint verified")
+        # v5.2.6-hotfix real-world regression:
+        # Project dir has a valid logo + legacy placeholder "Belgesel Kanalı" (or empty) in brand_config.json,
+        # while global brand_dir/brand_config.json has real channelName "Örnek Tarih Kanalı".
+        global_brand_dir = tmp_path / "global_brand_assets"
+        global_brand_dir.mkdir(parents=True)
+        (global_brand_dir / "brand_config.json").write_text(
+            json.dumps({"channelName": "Örnek Tarih Kanalı"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        empty_defaults = tmp_path / "empty_studio_defaults.json"
+        empty_defaults.write_text("{}", encoding="utf-8")
+
+        proj_legacy_ph = tmp_path / "proj_legacy_ph"
+        (proj_legacy_ph / "brand").mkdir(parents=True)
+        legacy_logo = proj_legacy_ph / "brand" / "channel_logo.png"
+        legacy_logo.write_bytes(SAMPLE_PNG_A)
+        (proj_legacy_ph / "brand_config.json").write_text(
+            json.dumps({"channelName": "Belgesel Kanalı"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        settings_legacy = rco.resolve_brand_cta_settings(
+            project_dir=proj_legacy_ph,
+            brand_dir=global_brand_dir,
+            studio_defaults_path=empty_defaults,
+        )
+        assert settings_legacy["channelName"] == "Örnek Tarih Kanalı", (
+            f"Legacy 'Belgesel Kanalı' must inherit global channelName, got: {settings_legacy}"
+        )
+        assert settings_legacy["logoPath"] is not None and Path(settings_legacy["logoPath"]).resolve() == legacy_logo.resolve()
+        payload_legacy = rco.build_custom_cta_payload(
+            plan=legacy_placement,
+            channel_name=settings_legacy["channelName"],
+            logo_path=settings_legacy["logoPath"],
+        )
+        assert payload_legacy["channelName"] == "Örnek Tarih Kanalı"
+        assert payload_legacy["customTitle"] == ""
+        assert payload_legacy["logoDataUri"].startswith("data:image/png;base64,")
+
+        # Alias key (`brandName`) in project brand_config.json takes precedence over global
+        proj_alias = tmp_path / "proj_alias"
+        proj_alias.mkdir(parents=True)
+        (proj_alias / "brand_config.json").write_text(
+            json.dumps({"brandName": "Arşiv Belgesel"}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        settings_alias = rco.resolve_brand_cta_settings(
+            project_dir=proj_alias,
+            brand_dir=global_brand_dir,
+            studio_defaults_path=empty_defaults,
+        )
+        assert settings_alias["channelName"] == "Arşiv Belgesel", f"Got: {settings_alias}"
+
+        # timeline.json brandPackaging fallback when project & global configs have no real channelName
+        empty_global_dir = tmp_path / "empty_global_brand"
+        empty_global_dir.mkdir(parents=True)
+        proj_timeline_fb = tmp_path / "proj_timeline_fb"
+        proj_timeline_fb.mkdir(parents=True)
+        (proj_timeline_fb / "timeline.json").write_text(
+            json.dumps(
+                {
+                    "title": "Bölüm Başlığı Asla Kanal Adı Olmamalı",
+                    "brandPackaging": {"brand_name": "Timeline Marka Kanalı"},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        settings_tl = rco.resolve_brand_cta_settings(
+            project_dir=proj_timeline_fb,
+            brand_dir=empty_global_dir,
+            studio_defaults_path=empty_defaults,
+        )
+        assert settings_tl["channelName"] == "Timeline Marka Kanalı", f"Got: {settings_tl}"
+
+    print("PASS [2/4]: Project-isolated brand settings, placeholder inheritance, alias keys, timeline fallback, base64 logo & cache fingerprint verified")
     passed += 1
 
     # -------------------------------------------------------------------------

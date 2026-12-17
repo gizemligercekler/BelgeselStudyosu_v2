@@ -60,7 +60,10 @@ import {
   TimelineHistoryState,
   undoHistory,
 } from './utils/timelineHistory';
-import { normalizeYoutubeCtaPlacements } from './utils/youtubeCtaCatalog';
+import {
+  normalizeYoutubeCtaPlacements,
+  pickFirstRealCtaChannelName,
+} from './utils/youtubeCtaCatalog';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
   normalizeVisualMoodPresetOrUndefined,
@@ -129,6 +132,7 @@ import {
   PendingMediaIntakeResponse,
   resetProjectPlanMedia,
   RetryNotice,
+  saveBrandConfig,
   saveProjectAudio,
   saveProjectTimeline,
   saveProjectCulturalMotifApi,
@@ -1146,24 +1150,92 @@ export default function App() {
     };
   }, [projectSlug, globalRenderJob?.status]);
 
-  // Hydrate project-isolated brand config & logo whenever active projectSlug changes (v4.9.1 / v5.2.6)
+  // Hydrate project-isolated brand config & logo whenever active projectSlug changes or CTA modal opens (v4.9.1 / v5.2.6-hotfix)
+  const lastBrandSlugRef = useRef<string>('');
+  const channelNameSaveTimerRef = useRef<number | null>(null);
   useEffect(() => {
-    setActiveProjectBrandConfig(null);
-    if (!projectSlug.trim()) return;
+    const cleanSlug = projectSlug.trim();
+    if (lastBrandSlugRef.current !== cleanSlug) {
+      lastBrandSlugRef.current = cleanSlug;
+      setActiveProjectBrandConfig(null);
+    }
     let brandActive = true;
-    void fetchBrandStatus(projectSlug.trim())
+    void fetchBrandStatus(cleanSlug || undefined)
       .then((res) => {
         if (!brandActive || !res) return;
+        const resolvedName = pickFirstRealCtaChannelName(
+          res.channelName,
+          res.defaults?.channelName
+        );
         if (res.defaults) {
-          setActiveProjectBrandConfig(res.defaults);
+          const hydratedConfig: BrandPackagingConfig = {
+            ...res.defaults,
+            ...(resolvedName ? { channelName: resolvedName } : {}),
+          };
+          if (!resolvedName) {
+            delete hydratedConfig.channelName;
+          }
+          setActiveProjectBrandConfig(hydratedConfig);
         }
         setActiveProjectBrandLogoUrl(res.hasLogo ? res.logoUrl : null);
+        if (resolvedName) {
+          setStudioDefaults((prev) =>
+            pickFirstRealCtaChannelName(prev.channelName)
+              ? prev
+              : { ...prev, channelName: resolvedName }
+          );
+        }
       })
       .catch(() => undefined);
     return () => {
       brandActive = false;
     };
-  }, [projectSlug]);
+  }, [projectSlug, youtubeCtaModalOpen]);
+
+  const handleSaveProjectChannelName = useCallback(
+    (rawChannelName: string) => {
+      const cleanName = rawChannelName.slice(0, 80);
+      const trimmedReal = pickFirstRealCtaChannelName(cleanName);
+      setActiveProjectBrandConfig((prev) => {
+        const base: BrandPackagingConfig = prev ?? {
+          introEnabled: true,
+          introSec: studioDefaults.brandIntroSec ?? 5,
+          introPlacement: studioDefaults.brandIntroPlacement ?? 'after_hook',
+          chapterPauseSec: studioDefaults.chapterPauseSec ?? 3,
+          outroEnabled: true,
+          outroSec: studioDefaults.brandOutroSec ?? 10,
+          outroTitle: studioDefaults.brandOutroTitle || 'İzlediğiniz için teşekkürler',
+          outroSubtitle:
+            studioDefaults.brandOutroSubtitle || 'Yeni bölümler için abone olmayı unutmayın',
+          musicEnabled: false,
+          musicTracks: [],
+          musicDuckDb: studioDefaults.brandMusicDuckDb ?? -24,
+        };
+        const next: BrandPackagingConfig = { ...base };
+        if (cleanName.trim()) {
+          next.channelName = cleanName;
+        } else {
+          delete next.channelName;
+        }
+        return next;
+      });
+      if (trimmedReal) {
+        setStudioDefaults((prev) => ({
+          ...prev,
+          channelName: trimmedReal,
+        }));
+      }
+      if (channelNameSaveTimerRef.current !== null) {
+        window.clearTimeout(channelNameSaveTimerRef.current);
+      }
+      const slugToSave = projectSlug.trim() || undefined;
+      channelNameSaveTimerRef.current = window.setTimeout(() => {
+        channelNameSaveTimerRef.current = null;
+        void saveBrandConfig({ channelName: cleanName.trim() }, slugToSave).catch(() => undefined);
+      }, 320);
+    },
+    [projectSlug, studioDefaults]
+  );
 
   // Check server health once on mount & hydrate persistent server studio-defaults + brand status
   useEffect(() => {
@@ -1183,19 +1255,27 @@ export default function App() {
       if (brandRes) {
         setActiveProjectBrandLogoUrl((prev) => prev ?? (brandRes.hasLogo ? brandRes.logoUrl : null));
       }
+      const hydratedGlobalChannel = pickFirstRealCtaChannelName(
+        brandRes?.channelName,
+        brandRes?.defaults?.channelName,
+        defaultsRes?.defaults?.channelName
+      );
       const mergedDefaults: StudioDefaults = {
         ...DEFAULT_STUDIO_DEFAULTS,
         ...(defaultsRes?.defaults || {}),
         ...(brandRes?.defaults
           ? {
-              ...(brandRes.defaults.channelName ? { channelName: brandRes.defaults.channelName } : {}),
               brandIntroSec: brandRes.defaults.introSec ?? DEFAULT_STUDIO_DEFAULTS.brandIntroSec,
               brandOutroSec: brandRes.defaults.outroSec ?? DEFAULT_STUDIO_DEFAULTS.brandOutroSec,
               brandMusicDuckDb:
                 brandRes.defaults.musicDuckDb ?? DEFAULT_STUDIO_DEFAULTS.brandMusicDuckDb,
             }
           : {}),
+        ...(hydratedGlobalChannel ? { channelName: hydratedGlobalChannel } : {}),
       };
+      if (!hydratedGlobalChannel && !pickFirstRealCtaChannelName(mergedDefaults.channelName)) {
+        delete mergedDefaults.channelName;
+      }
       setStudioDefaults(mergedDefaults);
 
       // Apply server-persisted studio-defaults.json (or smart defaults when no local prefs exist)
@@ -4844,8 +4924,10 @@ export default function App() {
             seekPlayerRequest={seekPlayerRequest}
             onCurrentPlaybackSecChange={setCurrentPlaybackSec}
             channelName={
-              (activeProjectBrandConfig?.channelName || studioDefaults.channelName || '').trim() ||
-              undefined
+              pickFirstRealCtaChannelName(
+                activeProjectBrandConfig?.channelName,
+                studioDefaults.channelName
+              ) || undefined
             }
             brandLogoUrl={activeProjectBrandLogoUrl}
           />
@@ -4919,7 +5001,17 @@ export default function App() {
             youtubeCtaPlacements={youtubeCtaPlacements}
             onOpenYoutubeCtaModal={() => setYoutubeCtaModalOpen(true)}
             qaAuditRefreshNonce={qaAuditRefreshNonce}
-            onProjectBrandConfigChange={setActiveProjectBrandConfig}
+            onProjectBrandConfigChange={(nextBrand) => {
+              setActiveProjectBrandConfig(nextBrand);
+              const realBrandName = pickFirstRealCtaChannelName(nextBrand?.channelName);
+              if (realBrandName) {
+                setStudioDefaults((prev) =>
+                  pickFirstRealCtaChannelName(prev.channelName)
+                    ? prev
+                    : { ...prev, channelName: realBrandName }
+                );
+              }
+            }}
             onProjectBrandLogoUrlChange={setActiveProjectBrandLogoUrl}
             onRenderJobStateChange={(job) => {
               if (job && (job.status === 'running' || job.status === 'paused')) {
@@ -5034,10 +5126,13 @@ export default function App() {
         currentPlaybackSec={currentPlaybackSec}
         totalDurationSec={totalAudioDuration}
         channelName={
-          (activeProjectBrandConfig?.channelName || studioDefaults.channelName || '').trim() ||
-          undefined
+          pickFirstRealCtaChannelName(
+            activeProjectBrandConfig?.channelName,
+            studioDefaults.channelName
+          ) || undefined
         }
         logoUrl={activeProjectBrandLogoUrl}
+        onSaveProjectChannelName={handleSaveProjectChannelName}
         onChangePlacements={handleChangeYoutubeCtaPlacements}
         onChangeYoutubeCtaEnabled={(enabled) =>
           scheduleSaveStudioDefaults({ youtubeCtaEnabled: enabled })

@@ -4155,6 +4155,7 @@ export interface BrandStatusResponse {
   hasLogo: boolean;
   logoUrl: string | null;
   logoFilename: string | null;
+  channelName?: string | null;
   musicTracks: BrandMusicTrackInfo[];
   defaults: BrandPackagingConfig;
 }

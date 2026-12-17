@@ -132,6 +132,7 @@ export interface ProjectBrandStatusResult {
   hasLogo: boolean;
   logoUrl: string | null;
   logoFilename: string | null;
+  channelName?: string | null;
   musicTracks: ProjectBrandMusicTrack[];
   defaults: PersistedBrandConfig;
 }
@@ -201,12 +202,139 @@ export function resolveProjectBrandPaths(
   };
 }
 
+export const GENERIC_BRAND_CHANNEL_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  'belgesel kanali',
+  'belgesel studyosu',
+  'belgesel studyosu v2',
+  'kanal adi',
+  'youtube kanali',
+  'kanal',
+  'kanalim',
+  'belgesel',
+  'channel name',
+  'documentary channel',
+  'youtube channel',
+  'your channel',
+]);
+
+export const BRAND_CHANNEL_NAME_KEYS = [
+  'channelName',
+  'channel_name',
+  'brandName',
+  'brand_name',
+  'channelTitle',
+  'introTitle',
+  'name',
+  'title',
+] as const;
+
+function normalizeBrandPlaceholderKey(value: string): string {
+  return value
+    .trim()
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/İ/g, 'i')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[\s_-]+/g, ' ')
+    .trim();
+}
+
+export function isGenericBrandChannelPlaceholder(value?: string | null): boolean {
+  const raw = String(value || '').trim();
+  if (!raw) return false;
+  return GENERIC_BRAND_CHANNEL_PLACEHOLDERS.has(normalizeBrandPlaceholderKey(raw));
+}
+
+export function pickFirstRealBrandChannelName(
+  ...candidates: Array<string | null | undefined>
+): string | undefined {
+  for (const cand of candidates) {
+    const clean = String(cand || '').trim().slice(0, 80);
+    if (clean && !isGenericBrandChannelPlaceholder(clean)) {
+      return clean;
+    }
+  }
+  return undefined;
+}
+
+export function extractRawChannelNameFromRecord(
+  obj: unknown,
+  opts?: { includeTitleName?: boolean }
+): string {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return '';
+  const rec = obj as Record<string, unknown>;
+  const keys =
+    opts?.includeTitleName === false
+      ? (['channelName', 'channel_name', 'brandName', 'brand_name', 'channelTitle', 'introTitle'] as const)
+      : BRAND_CHANNEL_NAME_KEYS;
+  let firstPlaceholder = '';
+  for (const key of keys) {
+    const val = rec[key];
+    if (typeof val === 'string') {
+      const clean = val.trim().slice(0, 80);
+      if (!clean) continue;
+      if (!isGenericBrandChannelPlaceholder(clean)) {
+        return clean;
+      }
+      if (!firstPlaceholder) firstPlaceholder = clean;
+    }
+  }
+  // Also inspect nested brandPackaging / brand / settings sub-objects when present
+  for (const nestedKey of ['brandPackaging', 'brand', 'settings'] as const) {
+    const nested = rec[nestedKey];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedVal = extractRawChannelNameFromRecord(nested, { includeTitleName: false });
+      if (nestedVal && !isGenericBrandChannelPlaceholder(nestedVal)) {
+        return nestedVal;
+      }
+    }
+  }
+  return firstPlaceholder;
+}
+
+export function extractRealChannelNameFromRecord(
+  obj: unknown,
+  opts?: { includeTitleName?: boolean }
+): string | undefined {
+  const raw = extractRawChannelNameFromRecord(obj, opts);
+  return pickFirstRealBrandChannelName(raw);
+}
+
+async function readAlternateBrandChannelName(dir: string): Promise<string | undefined> {
+  for (const filename of ['brand.json', 'brand_settings.json'] as const) {
+    try {
+      const raw = await fsp.readFile(path.join(dir, filename), 'utf-8');
+      const parsed = JSON.parse(raw) as unknown;
+      const found = extractRealChannelNameFromRecord(parsed);
+      if (found) return found;
+    } catch {
+      // Optional legacy/alternate brand file — ignore if absent or malformed
+    }
+  }
+  return undefined;
+}
+
+async function readProjectTimelineChannelName(projectDir: string): Promise<string | undefined> {
+  try {
+    const raw = await fsp.readFile(path.join(projectDir, 'timeline.json'), 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    // Do NOT read top-level timeline `title` (that is the documentary episode title, not channel name!)
+    return extractRealChannelNameFromRecord(parsed, { includeTitleName: false });
+  } catch {
+    return undefined;
+  }
+}
+
 export function normalizePersistedBrandConfig(
-  parsed?: Partial<PersistedBrandConfig> | null
+  parsed?: Partial<PersistedBrandConfig> | Record<string, unknown> | null
 ): PersistedBrandConfig {
-  const src = parsed && typeof parsed === 'object' ? parsed : {};
-  const normalizedChannelName =
-    typeof src.channelName === 'string' ? src.channelName.trim().slice(0, 80) : '';
+  const src = (parsed && typeof parsed === 'object' ? parsed : {}) as Partial<PersistedBrandConfig> &
+    Record<string, unknown>;
+  const normalizedChannelName = extractRawChannelNameFromRecord(src);
   const out: PersistedBrandConfig = {
     ...DEFAULT_PERSISTED_BRAND_CONFIG,
     ...src,
@@ -339,8 +467,12 @@ export function applyBrandConfigPatch(
       return normalizedMotif ? { culturalMotif: normalizedMotif } : {};
     })(),
   };
-  if (typeof patch.channelName === 'string') {
-    const cleanChannel = patch.channelName.trim().slice(0, 80);
+  const patchRecord = patch as Record<string, unknown>;
+  const hasExplicitChannelPatch = BRAND_CHANNEL_NAME_KEYS.some(
+    (k) => typeof patchRecord[k] === 'string'
+  );
+  if (hasExplicitChannelPatch) {
+    const cleanChannel = extractRawChannelNameFromRecord(patchRecord);
     if (cleanChannel) {
       next.channelName = cleanChannel;
     } else {
@@ -772,15 +904,16 @@ export async function getProjectBrandStatus(
   const cleanSlug = String(projectSlug || '').trim();
   const sd = opts?.studioDefaults?.defaults;
   const sdOverrides = opts?.studioDefaults?.rawOverrides || {};
-  const studioDefaultChannelName =
-    (typeof sdOverrides.channelName === 'string' && sdOverrides.channelName.trim()) ||
-    (typeof sd?.channelName === 'string' && sd.channelName.trim()) ||
-    '';
+  const studioDefaultChannelName = pickFirstRealBrandChannelName(
+    typeof sdOverrides.channelName === 'string' ? sdOverrides.channelName : undefined,
+    typeof sd?.channelName === 'string' ? sd.channelName : undefined
+  );
 
   // Global status (no projectSlug): ONLY shared logo + channel intro/outro defaults, 0 music tracks!
   if (!cleanSlug) {
-    const [globalRes, logo] = await Promise.all([
+    const [globalRes, globalAltChannel, logo] = await Promise.all([
       readGlobalBrandConfig(ctx),
+      readAlternateBrandChannelName(ctx.brandAssetsDir),
       findSharedBrandLogo(ctx),
     ]);
     const prefIntro =
@@ -795,8 +928,17 @@ export async function getProjectBrandStatus(
         : globalRes.exists
           ? globalRes.config.outroEnabled
           : (sd?.brandOutroEnabled ?? true);
-    const resolvedGlobalChannel =
-      (globalRes.config.channelName || '').trim() || studioDefaultChannelName || undefined;
+    const resolvedGlobalChannel = pickFirstRealBrandChannelName(
+      globalRes.config.channelName,
+      globalAltChannel,
+      studioDefaultChannelName
+    );
+    const cleanGlobalDefaults: PersistedBrandConfig = { ...globalRes.config };
+    if (resolvedGlobalChannel) {
+      cleanGlobalDefaults.channelName = resolvedGlobalChannel;
+    } else if (isGenericBrandChannelPlaceholder(cleanGlobalDefaults.channelName)) {
+      delete cleanGlobalDefaults.channelName;
+    }
 
     return {
       ok: true,
@@ -804,10 +946,10 @@ export async function getProjectBrandStatus(
       hasLogo: Boolean(logo),
       logoUrl: logo ? `/api/brand/logo?v=${Math.round(logo.mtimeMs)}` : null,
       logoFilename: logo?.filename || null,
+      channelName: resolvedGlobalChannel || null,
       musicTracks: [],
       defaults: {
-        ...globalRes.config,
-        ...(resolvedGlobalChannel ? { channelName: resolvedGlobalChannel } : {}),
+        ...cleanGlobalDefaults,
         introEnabled: Boolean(logo) ? prefIntro : false,
         introSec:
           typeof sdOverrides.brandIntroSec === 'number'
@@ -844,11 +986,16 @@ export async function getProjectBrandStatus(
     throw new Error('Geçersiz projectSlug.');
   }
 
-  const [musicTracks, projConfigRes, globalRes] = await Promise.all([
-    listProjectMusicTracks(ctx, cleanSlug, opts?.probeDuration),
-    readProjectBrandConfig(ctx, cleanSlug),
-    readGlobalBrandConfig(ctx),
-  ]);
+  const paths = resolveProjectBrandPaths(ctx, cleanSlug);
+  const [musicTracks, projConfigRes, globalRes, projAltChannel, globalAltChannel, timelineChannel] =
+    await Promise.all([
+      listProjectMusicTracks(ctx, cleanSlug, opts?.probeDuration),
+      readProjectBrandConfig(ctx, cleanSlug),
+      readGlobalBrandConfig(ctx),
+      paths ? readAlternateBrandChannelName(paths.projectDir) : Promise.resolve(undefined),
+      readAlternateBrandChannelName(ctx.brandAssetsDir),
+      paths ? readProjectTimelineChannelName(paths.projectDir) : Promise.resolve(undefined),
+    ]);
 
   const cfg = projConfigRes.config;
   const logo = await findProjectOrSharedBrandLogo(ctx, cleanSlug, cfg.logoFilename);
@@ -856,11 +1003,20 @@ export async function getProjectBrandStatus(
   const cleanSelectedTracks = cfg.musicTracks.filter((name) =>
     availableNames.has(path.basename(name))
   );
-  const resolvedChannelName =
-    (cfg.channelName || '').trim() ||
-    (globalRes.config.channelName || '').trim() ||
-    studioDefaultChannelName ||
-    undefined;
+  const resolvedChannelName = pickFirstRealBrandChannelName(
+    cfg.channelName,
+    projAltChannel,
+    globalRes.config.channelName,
+    globalAltChannel,
+    studioDefaultChannelName,
+    timelineChannel
+  );
+  const cleanProjDefaults: PersistedBrandConfig = { ...cfg };
+  if (resolvedChannelName) {
+    cleanProjDefaults.channelName = resolvedChannelName;
+  } else if (isGenericBrandChannelPlaceholder(cleanProjDefaults.channelName)) {
+    delete cleanProjDefaults.channelName;
+  }
 
   return {
     ok: true,
@@ -871,10 +1027,10 @@ export async function getProjectBrandStatus(
       ? `/api/brand/logo?projectSlug=${encodeURIComponent(cleanSlug)}&v=${Math.round(logo.mtimeMs)}`
       : null,
     logoFilename: logo?.filename || null,
+    channelName: resolvedChannelName || null,
     musicTracks,
     defaults: {
-      ...cfg,
-      ...(resolvedChannelName ? { channelName: resolvedChannelName } : {}),
+      ...cleanProjDefaults,
       introEnabled: Boolean(logo) ? cfg.introEnabled : false,
       outroEnabled: Boolean(logo) ? cfg.outroEnabled : false,
       musicEnabled: musicTracks.length > 0 ? cfg.musicEnabled : false,

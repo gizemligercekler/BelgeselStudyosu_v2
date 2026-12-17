@@ -472,6 +472,7 @@ interface YoutubeCtaManagerModalProps {
   totalDurationSec?: number;
   channelName?: string;
   logoUrl?: string | null;
+  onSaveProjectChannelName?: (nextChannelName: string) => void;
   onChangePlacements: (next: YoutubeCtaPlacement[]) => void;
   onChangeYoutubeCtaEnabled?: (enabled: boolean) => void;
   onPreviewAtTime?: (sec: number) => void;
@@ -486,6 +487,7 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
   totalDurationSec = 0,
   channelName,
   logoUrl,
+  onSaveProjectChannelName,
   onChangePlacements,
   onChangeYoutubeCtaEnabled,
   onPreviewAtTime,
@@ -493,6 +495,16 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
 }) => {
   const [timeDrafts, setTimeDrafts] = useState<Record<string, string>>({});
   const activeChannelBrand = resolveYoutubeCtaChannelName(channelName, '');
+  const [channelDraft, setChannelDraft] = useState<string>(activeChannelBrand);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setChannelDraft((prev) => {
+      if (activeChannelBrand) return activeChannelBrand;
+      // Preserve mid-keystroke prefix while user is typing (e.g. "Kanal" -> "Kanal Tarih")
+      return isGenericCtaChannelPlaceholder(prev) ? prev : '';
+    });
+  }, [isOpen, activeChannelBrand]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -622,26 +634,46 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
           </div>
         </div>
 
-        {/* Fallback Mode Info Banner */}
+        {/* Fallback Mode Info Banner + Active Project Channel Brand */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] bg-[#131A27] px-5 py-2.5 text-xs">
-          {placements.length > 0 ? (
-            <span className="text-emerald-300">
-              ✓ Özel zamanlı yerleşimler aktif ({placements.length} kart). Final render ve canlı önizlemede tam seçtiğiniz saniye ve konumda görünür.
-            </span>
-          ) : (
-            <span className="text-[#94A3B8]">
-              Henüz özel yerleşim eklenmedi. Boşken mevcut otomatik YouTube CTA ayarı ({youtubeCtaEnabled ? 'Açık' : 'Kapalı'}) korunur.
-            </span>
-          )}
-          {onChangeYoutubeCtaEnabled && placements.length === 0 && (
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1]">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {placements.length > 0 ? (
+              <span className="text-emerald-300">
+                ✓ Özel zamanlı yerleşimler aktif ({placements.length} kart).
+              </span>
+            ) : (
+              <span className="text-[#94A3B8]">
+                Henüz özel yerleşim eklenmedi. Otomatik CTA: {youtubeCtaEnabled ? 'Açık' : 'Kapalı'}.
+              </span>
+            )}
+            {onChangeYoutubeCtaEnabled && placements.length === 0 && (
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[#CBD5E1]">
+                <input
+                  type="checkbox"
+                  checked={youtubeCtaEnabled}
+                  onChange={(e) => onChangeYoutubeCtaEnabled(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#D99B26]"
+                />
+                <span>Otomatik CTA</span>
+              </label>
+            )}
+          </div>
+          {onSaveProjectChannelName && (
+            <label className="flex items-center gap-2">
+              <span className="whitespace-nowrap text-[11px] font-medium text-[#94A3B8]">
+                Proje Kanal Adı:
+              </span>
               <input
-                type="checkbox"
-                checked={youtubeCtaEnabled}
-                onChange={(e) => onChangeYoutubeCtaEnabled(e.target.checked)}
-                className="h-3.5 w-3.5 accent-[#D99B26]"
+                type="text"
+                value={channelDraft}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setChannelDraft(val);
+                  onSaveProjectChannelName(val);
+                }}
+                placeholder="Kanal adınızı yazın"
+                className="w-44 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D99B26]/65 focus:outline-none sm:w-52"
               />
-              <span>Otomatik CTA (yedek)</span>
             </label>
           )}
         </div>
