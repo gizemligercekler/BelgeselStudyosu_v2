@@ -86,6 +86,7 @@ export interface ActiveSceneEffectsDockProps {
   onPreviewAnimation?: (sceneId: string, focusActorLabel?: string | null) => void;
   onCommitBatchScenes: (nextScenes: TimelineScene[], toastMessageTr: string) => void;
   onScrollToSceneCard: (sceneId: string) => void;
+  onStepScene?: (direction: 'prev' | 'next') => void;
   canUndoEffects?: boolean;
   lastUndoMessageTr?: string | null;
   onUndoLastEffectsAction?: () => void;
@@ -143,6 +144,7 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
   onPreviewAnimation,
   onCommitBatchScenes,
   onScrollToSceneCard,
+  onStepScene,
   canUndoEffects = false,
   lastUndoMessageTr = null,
   onUndoLastEffectsAction,
@@ -402,7 +404,39 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
     >
       {/* Başlık Şeridi */}
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {onStepScene && (
+            <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-white/[0.1] bg-white/[0.04] p-0.5">
+              <button
+                type="button"
+                data-testid="dock-prev-scene-btn"
+                disabled={activeIdx <= 0}
+                title="Önceki sahne"
+                aria-label="Önceki sahne"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStepScene('prev');
+                }}
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[10px] text-[#CBD5E1] transition-colors hover:bg-white/[0.12] hover:text-[#F8FAFC] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span aria-hidden="true">◀</span>
+              </button>
+              <button
+                type="button"
+                data-testid="dock-next-scene-btn"
+                disabled={activeIdx < 0 || activeIdx >= scenes.length - 1}
+                title="Sonraki sahne"
+                aria-label="Sonraki sahne"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStepScene('next');
+                }}
+                className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[10px] text-[#CBD5E1] transition-colors hover:bg-white/[0.12] hover:text-[#F8FAFC] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span aria-hidden="true">▶</span>
+              </button>
+            </div>
+          )}
           <span className="truncate text-[11.5px] font-semibold text-[#F1F5F9]">
             🎛️ Sahne #{activeScene.orderNumber} · {activeScene.cleanTitle || `Sahne ${activeScene.orderNumber}`}
           </span>

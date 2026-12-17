@@ -208,6 +208,8 @@ import { OmniVideoDirectorModal } from './OmniVideoDirectorModal';
 import { useLiveStudioAudio } from './useLiveStudioAudio';
 import {
   loadLiveLayers,
+  resolveAdjacentSceneJumpTarget,
+  resolveSceneJumpByIndex,
   saveLiveLayers,
   toggleLiveLayer,
   type LiveLayerKey,
@@ -1793,13 +1795,47 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     return evalChapterTitleAtTime(chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs);
   }, [liveLayers.chapters, burnChapterTitles, chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs]);
 
+  const [hudScenePickerOpen, setHudScenePickerOpen] = useState(false);
+  const hudScenePickerRef = useRef<HTMLDivElement | null>(null);
+  const hudSceneActiveOptionRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!hudScenePickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (hudScenePickerRef.current && !hudScenePickerRef.current.contains(e.target as Node)) {
+        setHudScenePickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [hudScenePickerOpen]);
+
+  useEffect(() => {
+    if (!hudScenePickerOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      hudSceneActiveOptionRef.current?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [hudScenePickerOpen]);
+
   const handleStepScene = useCallback(
     (delta: number) => {
       if (scenes.length === 0) return;
-      const nextIdx = clamp((activeIdx < 0 ? 0 : activeIdx) + delta, 0, scenes.length - 1);
-      seekTo(scenes[nextIdx].startSec, isPlaying);
+      const baseIdx = activeIdx < 0 ? 0 : activeIdx;
+      const target = resolveAdjacentSceneJumpTarget(scenes, baseIdx, delta < 0 ? 'prev' : 'next');
+      if (!target) return;
+      seekTo(target.seekSec, isPlaying);
     },
     [scenes, activeIdx, seekTo, isPlaying]
+  );
+
+  const handleJumpToSceneIndex = useCallback(
+    (targetIdx: number) => {
+      const target = resolveSceneJumpByIndex(scenes, targetIdx);
+      if (!target) return;
+      seekTo(target.seekSec, isPlaying);
+    },
+    [scenes, seekTo, isPlaying]
   );
 
   // v4.8.1: Studio ergonomic keyboard shortcuts (normal + fullscreen)
@@ -1814,6 +1850,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (hudScenePickerOpen && e.key === 'Escape') {
+        e.preventDefault();
+        setHudScenePickerOpen(false);
+        return;
+      }
+
       if (isFullscreen && e.key === 'Escape') {
         e.preventDefault();
         void exitFullscreen();
@@ -1861,7 +1903,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreen, exitFullscreen, togglePlayPause, handleStepScene]);
+  }, [hudScenePickerOpen, isFullscreen, exitFullscreen, togglePlayPause, handleStepScene]);
 
   const handleDownloadSrt = () => {
     if (transcriptSegments.length === 0) return;
@@ -5068,7 +5110,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           </div>
         </div>
 
-        {/* 4 Clean Hero Studio Actions — v5.1.1 zero-overlap flex-wrap bar */}
+        {/* 4 Clean Hero Studio Actions — v5.2.1 zero-truncation flex-wrap bar */}
         <div
           data-testid="studio-hero-actions"
           className="flex flex-wrap items-start gap-2.5"
@@ -5080,11 +5122,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               disabled={isStoppingAiBot}
               onClick={() => void handleStopAiBotAutopilot()}
               title={aiBotJob?.currentStage || 'YZ Bot çalışıyor — durdurmak için tıklayın'}
-              className="flex min-w-[165px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-rose-400/50 bg-rose-500/15 px-3.5 py-2.5 text-left text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+              className="flex shrink-0 items-center justify-between gap-2.5 whitespace-nowrap rounded-lg border border-rose-400/50 bg-rose-500/15 px-3.5 py-2.5 text-left text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
             >
-              <span className="flex min-w-0 items-center gap-2">
+              <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                 <Loader2 className="h-4 w-4 shrink-0 animate-spin text-rose-300" />
-                <span className="truncate">
+                <span className="whitespace-nowrap">
                   {isStoppingAiBot ? 'Durduruluyor...' : 'Otopilot · Durdur'}
                 </span>
               </span>
@@ -5110,19 +5152,19 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   ? resolvedAutopilotPlan.summaryHeadline
                   : 'Otonom Stüdyo Otopilotunu aç'
               }
-              className={`flex min-w-[165px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+              className={`flex shrink-0 items-center justify-between gap-2.5 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
                 isEverythingReadyForExport
                   ? 'border-emerald-500/40 bg-emerald-500/12 text-emerald-100 hover:bg-emerald-500/20'
                   : 'border-[#D99B26]/50 bg-[#D99B26]/14 text-[#FDE68A] hover:bg-[#D99B26]/22'
               }`}
             >
-              <span className="flex min-w-0 items-center gap-2">
+              <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                 <Sparkles
                   className={`h-4 w-4 shrink-0 ${
                     isEverythingReadyForExport ? 'text-emerald-300' : 'text-[#D99B26]'
                   }`}
                 />
-                <span className="truncate">✨ Otopilot</span>
+                <span className="whitespace-nowrap">✨ Otopilot</span>
               </span>
               {isEverythingReadyForExport ? (
                 <span className="shrink-0 rounded-full border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
@@ -5183,11 +5225,11 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleStopAllMotionRender()}
-                  className="flex min-w-[230px] flex-[1.5_1_auto] items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-violet-400/55 bg-violet-500/20 px-3.5 py-2.5 text-left text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
+                  className="flex shrink-0 items-center justify-between gap-2 whitespace-nowrap rounded-lg border border-violet-400/55 bg-violet-500/20 px-3.5 py-2.5 text-left text-xs font-semibold text-violet-100 transition-colors hover:bg-violet-500/30"
                 >
-                  <span className="flex min-w-0 items-center gap-2">
+                  <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                     <Loader2 className="h-4 w-4 shrink-0 animate-spin text-violet-300" />
-                    <span className="truncate">
+                    <span className="whitespace-nowrap">
                       {motionRenderProgress?.counterLabel || 'Render Ediliyor...'}
                     </span>
                   </span>
@@ -5199,7 +5241,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
             }
 
             return (
-              <div className="flex min-w-0 max-w-full flex-[1.8_1_auto] flex-col gap-1">
+              <div className="flex max-w-full flex-col gap-1">
                 <div className="flex flex-wrap items-stretch gap-1.5">
                   <button
                     type="button"
@@ -5222,7 +5264,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                         });
                       }
                     }}
-                    className={`flex min-w-0 flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`flex shrink-0 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3 py-2.5 text-left text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                       hasChanges
                         ? 'border-violet-400/50 bg-violet-500/15 text-violet-100 hover:border-violet-300/70 hover:bg-violet-500/25'
                         : allMotionReady
@@ -5271,7 +5313,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
                 {fpChangedScenes.length > 0 && (
                   <p
-                    className="truncate px-0.5 text-[10px] text-amber-200/85"
+                    className="max-w-[420px] truncate px-0.5 text-[10px] text-amber-200/85"
                     title={hoverTooltip}
                   >
                     {reasonSummary}
@@ -5286,7 +5328,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           <button
             type="button"
             onClick={() => setForensicAuditOpen(true)}
-            className={`flex min-w-[175px] flex-1 items-center justify-between gap-2 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
+            className={`flex shrink-0 items-center justify-between gap-2.5 whitespace-nowrap rounded-lg border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors ${
               forensicCriticalCount > 0
                 ? 'border-rose-400/45 bg-rose-950/35 text-rose-100 hover:bg-rose-900/40'
                 : forensicAuditReport && forensicCriticalCount === 0
@@ -5294,7 +5336,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   : 'border-white/[0.12] bg-[#0B0F17] text-[#E2E8F0] hover:border-[#D99B26]/45 hover:bg-[#1A2230]'
             }`}
           >
-            <span className="flex min-w-0 items-center gap-2">
+            <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
               <ShieldCheck
                 className={`h-4 w-4 shrink-0 ${
                   forensicCriticalCount > 0
@@ -5304,7 +5346,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                       : 'text-[#D99B26]'
                 }`}
               />
-              <span className="truncate">🕵️ YZ Son Kontrol</span>
+              <span className="whitespace-nowrap">🕵️ YZ Son Kontrol</span>
             </span>
             {forensicCriticalCount > 0 ? (
               <span className="shrink-0 rounded-full bg-rose-500/25 px-2 py-0.5 font-mono text-[10px] font-bold text-rose-200">
@@ -5321,9 +5363,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           <button
             type="button"
             onClick={onProceedToExport}
-            className="flex min-w-[130px] flex-[0.8_1_auto] items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E5AA38]"
+            className="flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#D99B26] px-4 py-2.5 text-xs font-bold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E5AA38]"
           >
-            <span>Dışa Aktar</span>
+            <span className="whitespace-nowrap">Dışa Aktar</span>
             <ArrowRight className="h-4 w-4 shrink-0" />
           </button>
         </div>
@@ -6051,48 +6093,184 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 />
               )}
 
-              {/* v4.7.7: Clickable Top-Left Scene HUD -> smoothly scrolls to scene card with ~1.8s gold highlight */}
+              {/* v5.2.1: Top-Left Scene HUD with instant ◀ / #N/Total / ▶ stepper, quick scene jump selector & scroll-to-card */}
               {activeScene && (
-                <button
-                  type="button"
+                <div
+                  ref={hudScenePickerRef}
                   data-testid="preview-active-scene-badge"
-                  title="Sahne planında bu sahneye git"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    scrollToTimelineSceneCard(activeScene.id, 1800);
-                  }}
+                  onClick={(e) => e.stopPropagation()}
                   onDoubleClick={(e) => e.stopPropagation()}
-                  className="absolute left-3 top-3 flex cursor-pointer flex-wrap items-center gap-2 rounded bg-black/65 px-2.5 py-1 text-left backdrop-blur-sm transition-all hover:bg-black/85 hover:ring-1 hover:ring-[#D99B26]/65 focus:outline-none focus:ring-1 focus:ring-[#D99B26]/75"
+                  className="absolute left-3 top-3 z-30 flex max-w-[calc(100%-128px)] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-black/70 px-1.5 py-1 shadow-lg backdrop-blur-md"
                 >
-                  <span className="font-mono text-[11px] font-semibold tabular-nums text-[#D99B26]">
-                    #{activeScene.orderNumber}
-                  </span>
-                  <span
-                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${SCENE_MEDIA_TYPE_META[activeMediaType].badgeClass}`}
+                  {/* Tactile Prev / #N/Total Picker / Next */}
+                  <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-white/[0.06] p-0.5">
+                    <button
+                      type="button"
+                      data-testid="hud-prev-scene-btn"
+                      disabled={activeIdx <= 0}
+                      title="Önceki sahne"
+                      aria-label="Önceki sahne"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHudScenePickerOpen(false);
+                        handleStepScene(-1);
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[10px] text-[#E2E8F0] transition-colors hover:bg-white/[0.14] hover:text-white active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <span aria-hidden="true">◀</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="hud-scene-picker-trigger"
+                      title="Sahne seç ve atla"
+                      aria-label={`Sahne seçici (${activeScene.orderNumber} / ${scenes.length})`}
+                      aria-expanded={hudScenePickerOpen}
+                      aria-haspopup="listbox"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHudScenePickerOpen((open) => !open);
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded px-1.5 font-mono text-[11px] font-semibold tabular-nums transition-colors hover:bg-white/[0.12] active:scale-[0.97]"
+                    >
+                      <span className="text-[#D99B26]">#{activeScene.orderNumber}</span>
+                      <span className="text-[10px] font-normal text-[#94A3B8]">
+                        /{scenes.length}
+                      </span>
+                      <ChevronDown
+                        className={`h-3 w-3 text-[#94A3B8] transition-transform ${
+                          hudScenePickerOpen ? 'rotate-180 text-[#D99B26]' : ''
+                        }`}
+                      />
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="hud-next-scene-btn"
+                      disabled={activeIdx < 0 || activeIdx >= scenes.length - 1}
+                      title="Sonraki sahne"
+                      aria-label="Sonraki sahne"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setHudScenePickerOpen(false);
+                        handleStepScene(1);
+                      }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded text-[10px] text-[#E2E8F0] transition-colors hover:bg-white/[0.14] hover:text-white active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      <span aria-hidden="true">▶</span>
+                    </button>
+                  </div>
+
+                  <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-white/[0.12]" />
+
+                  {/* Clickable Scene Type & Title -> smoothly scrolls to scene card */}
+                  <button
+                    type="button"
+                    data-testid="hud-scroll-to-scene-btn"
+                    title="Sahne planında bu sahneye git"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHudScenePickerOpen(false);
+                      scrollToTimelineSceneCard(activeScene.id, 1800);
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-white/[0.08] focus:outline-none focus:ring-1 focus:ring-[#D99B26]/75"
                   >
-                    {SCENE_MEDIA_TYPE_META[activeMediaType].shortLabel}
-                  </span>
-                  <span className="max-w-[180px] truncate font-mono text-[11px] text-[#F1F5F9] sm:max-w-[280px]">
-                    {activeScene.cleanTitle || activeScene.filename}
-                  </span>
-                  {isStaticSceneMediaType(activeMediaType) ? (
-                    <span className="hidden font-mono text-[11px] tabular-nums text-[#94A3B8] sm:inline">
-                      · {CAMERA_MOTION_LABEL_MAP[activeCameraMotion]} {formatPct(activeMotionEval.scale)}
+                    <span
+                      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${SCENE_MEDIA_TYPE_META[activeMediaType].badgeClass}`}
+                    >
+                      {SCENE_MEDIA_TYPE_META[activeMediaType].shortLabel}
                     </span>
-                  ) : activeVideoTarget ? (
-                    <span className="hidden font-mono text-[11px] tabular-nums text-emerald-300 sm:inline">
-                      · Klip {activeVideoTarget.clipIndex + 1}/{activeVideoTarget.clipCount}
-                      {activeVideoTarget.isHoldZoom
-                        ? ' · Hold Zoom'
-                        : activeVideoTarget.playbackRate < 0.98
-                          ? ` · ${activeVideoTarget.playbackRate.toFixed(2)}x`
-                          : ''}
+                    <span className="max-w-[140px] truncate font-mono text-[11px] text-[#F1F5F9] sm:max-w-[240px]">
+                      {activeScene.cleanTitle || activeScene.filename}
                     </span>
-                  ) : null}
-                  {isInDissolve && (
-                    <span className="font-mono text-[11px] text-[#D99B26]">· Dissolve</span>
+                    {isStaticSceneMediaType(activeMediaType) ? (
+                      <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[#94A3B8] md:inline">
+                        · {CAMERA_MOTION_LABEL_MAP[activeCameraMotion]} {formatPct(activeMotionEval.scale)}
+                      </span>
+                    ) : activeVideoTarget ? (
+                      <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-emerald-300 md:inline">
+                        · Klip {activeVideoTarget.clipIndex + 1}/{activeVideoTarget.clipCount}
+                        {activeVideoTarget.isHoldZoom
+                          ? ' · Hold Zoom'
+                          : activeVideoTarget.playbackRate < 0.98
+                            ? ` · ${activeVideoTarget.playbackRate.toFixed(2)}x`
+                            : ''}
+                      </span>
+                    ) : null}
+                    {isInDissolve && (
+                      <span className="shrink-0 font-mono text-[11px] text-[#D99B26]">· Dissolve</span>
+                    )}
+                  </button>
+
+                  {/* Quick Scene Jump Selector Popover (works in both Normal & Fullscreen) */}
+                  {hudScenePickerOpen && (
+                    <div
+                      data-testid="hud-scene-picker-menu"
+                      role="listbox"
+                      aria-label="Sahneye hızlı atla"
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="absolute left-0 top-full z-40 mt-1.5 w-[270px] overflow-hidden rounded-xl border border-white/[0.15] bg-[#0B0F17]/95 shadow-2xl backdrop-blur-md sm:w-[320px]"
+                    >
+                      <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-1.5 text-[10.5px] font-medium text-[#94A3B8]">
+                        <span>Sahneye Atla</span>
+                        <span className="font-mono tabular-nums text-[#CBD5E1]">
+                          {scenes.length} sahne
+                        </span>
+                      </div>
+                      <div
+                        className={`overflow-y-auto p-1 ${
+                          isFullscreen ? 'max-h-[55vh]' : 'max-h-[210px] sm:max-h-[260px]'
+                        }`}
+                      >
+                        {scenes.map((sc, idx) => {
+                          const isCurrent = idx === activeIdx;
+                          const scMediaType = resolveSceneMediaType(sc);
+                          return (
+                            <button
+                              key={sc.id}
+                              ref={isCurrent ? hudSceneActiveOptionRef : undefined}
+                              type="button"
+                              role="option"
+                              aria-selected={isCurrent}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHudScenePickerOpen(false);
+                                handleJumpToSceneIndex(idx);
+                              }}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                                isCurrent
+                                  ? 'bg-[#D99B26]/20 text-[#FDE68A] ring-1 ring-[#D99B26]/45'
+                                  : 'text-[#E2E8F0] hover:bg-white/[0.08]'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span className="w-8 shrink-0 font-mono text-[10.5px] font-semibold tabular-nums text-[#D99B26]">
+                                  #{sc.orderNumber}
+                                </span>
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${SCENE_MEDIA_TYPE_META[scMediaType].dotClass}`}
+                                  title={SCENE_MEDIA_TYPE_META[scMediaType].shortLabel}
+                                />
+                                <span className="truncate">
+                                  {sc.cleanTitle || sc.filename || `Sahne ${sc.orderNumber}`}
+                                </span>
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#94A3B8]">
+                                {formatMMSS(sc.startSec)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
-                </button>
+                </div>
               )}
 
               {/* Top-Right Quick Full Screen Button */}
@@ -6608,6 +6786,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 }
                 onCommitBatchScenes={handleCommitDockBatchScenes}
                 onScrollToSceneCard={(sceneId) => scrollToTimelineSceneCard(sceneId)}
+                onStepScene={(dir) => handleStepScene(dir === 'prev' ? -1 : 1)}
                 canUndoEffects={effectsUndoStackRef.current.length > 0}
                 lastUndoMessageTr={effectsUndoStackRef.current[effectsUndoStackRef.current.length - 1]?.labelTr ?? null}
                 onUndoLastEffectsAction={handleUndoLastEffectsAction}

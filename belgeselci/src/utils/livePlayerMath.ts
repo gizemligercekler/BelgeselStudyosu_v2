@@ -34,6 +34,13 @@ export interface ActiveSceneSnapshot {
   dissolveAlpha: number;
 }
 
+export interface SceneJumpTarget {
+  targetIndex: number;
+  orderNumber: number;
+  seekSec: number;
+  scene: TimelineScene;
+}
+
 export interface EffectiveLiveSfxPlan {
   active: boolean;
   source: 'custom' | 'auto' | 'muted' | 'none';
@@ -220,6 +227,66 @@ export function findActiveSceneAtTime(
     nextScene,
     dissolveAlpha,
   };
+}
+
+/**
+ * v5.2.1: Resolves a safe jump target (`targetIndex`, `orderNumber`, `seekSec`, `scene`) for any scene index.
+ * Adds `+0.02s` inside the scene start so boundary floating-point rounding never snaps back to the previous scene,
+ * while guaranteeing `seekSec` never exceeds the scene's `endSec` (even on ultra-short scenes).
+ */
+export function resolveSceneJumpByIndex(
+  scenes: TimelineScene[],
+  targetIndex: number
+): SceneJumpTarget | null {
+  if (!Array.isArray(scenes) || scenes.length === 0) return null;
+  if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= scenes.length) return null;
+  const targetScene = scenes[targetIndex];
+  if (!targetScene) return null;
+
+  const rawStart = Number.isFinite(targetScene.startSec) ? Math.max(0, targetScene.startSec) : 0;
+  const rawEnd =
+    Number.isFinite(targetScene.endSec) && targetScene.endSec > rawStart
+      ? targetScene.endSec
+      : Number.isFinite(targetScene.durationSec) && targetScene.durationSec > 0
+        ? rawStart + targetScene.durationSec
+        : rawStart;
+  const span = Math.max(0, rawEnd - rawStart);
+  const desired = Math.max(0, rawStart + 0.02);
+  const seekSec =
+    rawEnd > rawStart
+      ? desired < rawEnd
+        ? desired
+        : Math.max(rawStart, rawStart + span * 0.5)
+      : rawStart;
+
+  const orderNumber =
+    typeof targetScene.orderNumber === 'number' && Number.isFinite(targetScene.orderNumber)
+      ? targetScene.orderNumber
+      : targetIndex + 1;
+
+  return {
+    targetIndex,
+    orderNumber,
+    seekSec,
+    scene: targetScene,
+  };
+}
+
+/**
+ * v5.2.1: Resolves the previous or next scene jump target from `currentIndex`.
+ * Returns `null` at boundaries (first scene + `prev`, last scene + `next`) or on empty timelines.
+ */
+export function resolveAdjacentSceneJumpTarget(
+  scenes: TimelineScene[],
+  currentIndex: number,
+  direction: 'prev' | 'next'
+): SceneJumpTarget | null {
+  if (!Array.isArray(scenes) || scenes.length === 0) return null;
+  if (!Number.isInteger(currentIndex)) return null;
+  if (direction === 'prev' && currentIndex <= 0) return null;
+  if (direction === 'next' && currentIndex >= scenes.length - 1) return null;
+  const nextIndex = direction === 'prev' ? currentIndex - 1 : currentIndex + 1;
+  return resolveSceneJumpByIndex(scenes, nextIndex);
 }
 
 /**
