@@ -1198,11 +1198,15 @@ function scoreCategoryForScene(
 
   if (
     category.id === 'page_turn' &&
-    (sig.template === 'highlighter_doc' || sig.template === 'route_map')
+    (sig.template === 'highlighter_doc' ||
+      sig.template === 'route_map' ||
+      sig.template === 'empire_map')
   ) {
     score += 9.5;
     reasons.push(
-      sig.template === 'route_map' ? 'Harita rota şablonu' : 'Tarihi belge şablonu'
+      sig.template === 'route_map' || sig.template === 'empire_map'
+        ? 'Tarihsel harita şablonu'
+        : 'Tarihi belge şablonu'
     );
   }
 

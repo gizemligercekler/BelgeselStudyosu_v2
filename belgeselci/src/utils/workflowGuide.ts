@@ -171,9 +171,56 @@ export function createOmniVideoAutopilotTask(
   };
 }
 
+export interface AutopilotOmniPolicy {
+  aiVideoRatioPct: number;
+  allowed: boolean;
+  effectiveIncludeOmni: boolean;
+  recommendedMaxClips: number;
+  blockedReason: string | null;
+}
+
 /**
- * v4.9.0 Zero-Waste LLM-First Autopilot Plan Builder:
- * When Omni AI Video is enabled and `video_jobs.json` does not yet exist with pending jobs,
+ * v5.2.5 Strict %0 Omni AI Video Shield:
+ * When `sceneRatios.ai_video <= 0`, Autopilot MUST NEVER auto-enable, prepare, or download
+ * Omni 1.2 Flash videos — even if an old toggle state or stale `video_jobs.json` exists.
+ * When `ai_video > 0`, computes a proportional recommended clip target (clamped to 1..10).
+ */
+export function resolveAutopilotOmniPolicy(
+  sceneRatios: Partial<Record<string, number>> | null | undefined,
+  sceneCount: number,
+  requestedIncludeOmni?: boolean
+): AutopilotOmniPolicy {
+  const rawVal = sceneRatios && typeof sceneRatios.ai_video === 'number'
+    ? sceneRatios.ai_video
+    : 10;
+  const aiVideoRatioPct = Number.isFinite(rawVal) ? Math.max(0, Math.round(rawVal)) : 10;
+  if (aiVideoRatioPct <= 0) {
+    return {
+      aiVideoRatioPct: 0,
+      allowed: false,
+      effectiveIncludeOmni: false,
+      recommendedMaxClips: 0,
+      blockedReason:
+        "Ayarlar'da YZ Video %0 seçili — Otopilot otomatik Omni 1.2 Flash videosu üretmez ve indirmez.",
+    };
+  }
+  const safeCount = Math.max(0, Math.floor(Number(sceneCount) || 0));
+  const recommendedMaxClips =
+    safeCount > 0
+      ? Math.max(1, Math.min(10, Math.round((safeCount * aiVideoRatioPct) / 100)))
+      : 6;
+  return {
+    aiVideoRatioPct,
+    allowed: true,
+    effectiveIncludeOmni: requestedIncludeOmni !== undefined ? Boolean(requestedIncludeOmni) : true,
+    recommendedMaxClips,
+    blockedReason: null,
+  };
+}
+
+/**
+ * v4.9.0 Zero-Waste LLM-First Autopilot Plan Builder + v5.2.5 Strict %0 Shield:
+ * When Omni AI Video is enabled (AND `aiVideoRatioPct` is not 0) and `video_jobs.json` does not yet exist with pending jobs,
  * inserts `prepare_omni_video_jobs` at Step 1 (index 0, BEFORE any image/media downloads)
  * so Colab/Hydrogen finishes all LLM work in ~20s and can be shut down immediately,
  * while `generate_omni_videos` runs at the end with 0-LLM (`needsLlm: false`).
@@ -185,10 +232,14 @@ export function buildAutopilotPlanWithOmni(
     sceneCount: number;
     maxClips: number;
     durationSec: number;
+    aiVideoRatioPct?: number;
     hasReadyJobsFile?: boolean;
     pendingExistingCount?: number;
   }
 ): AutopilotPlan {
+  if (typeof options.aiVideoRatioPct === 'number' && options.aiVideoRatioPct <= 0) {
+    return basePlan;
+  }
   if (!options.includeOmniVideo || options.sceneCount <= 0) {
     return basePlan;
   }

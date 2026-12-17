@@ -26,6 +26,7 @@ import {
   buildActiveFlatVfxList,
   normalizeAtmosphereFxLayers,
   serializeFlatVfxListToScenePatch,
+  syncEmbeddedMotionAtmosphereForVfxChange,
 } from './vfxFlatList';
 
 export const VFX_PROFILE_META_TR: Record<
@@ -393,12 +394,16 @@ export function removeVfxFromScene(
   }
 
   const patch = serializeFlatVfxListToScenePatch(remainingProfiles);
+  const syncedMotionSpec = syncEmbeddedMotionAtmosphereForVfxChange(scene, remainingProfiles);
   return {
     scene: {
       ...scene,
       atmosphereFxLayers: patch.atmosphereFxLayers ?? [],
       atmosphereFxOverride: remainingProfiles.length > 0 ? patch.atmosphereFxOverride : 'none',
       ...(remainingPlanned !== null ? { plannedVisualFx: remainingPlanned } : {}),
+      ...(syncedMotionSpec
+        ? { motionSpec: syncedMotionSpec, staleMotionBackdrop: true }
+        : {}),
     },
     removed: true,
   };
@@ -463,6 +468,13 @@ export function clearAllEffectsFromScene(scene: TimelineScene): TimelineScene {
     }
   }
 
+  const baseMotionScene: TimelineScene =
+    nextMotionSpec !== scene.motionSpec ? { ...scene, motionSpec: nextMotionSpec } : scene;
+  const clearedAtmoSpec = syncEmbeddedMotionAtmosphereForVfxChange(baseMotionScene, []);
+  if (clearedAtmoSpec) {
+    nextMotionSpec = clearedAtmoSpec;
+  }
+
   return {
     ...scene,
     customSfx: null,
@@ -474,7 +486,9 @@ export function clearAllEffectsFromScene(scene: TimelineScene): TimelineScene {
     atmosphereFxOverride: 'none',
     ...(Array.isArray(scene.plannedSfx) ? { plannedSfx: [] } : {}),
     ...(Array.isArray(scene.plannedVisualFx) ? { plannedVisualFx: [] } : {}),
-    ...(nextMotionSpec !== scene.motionSpec ? { motionSpec: nextMotionSpec } : {}),
+    ...(nextMotionSpec !== scene.motionSpec
+      ? { motionSpec: nextMotionSpec, staleMotionBackdrop: true }
+      : {}),
   };
 }
 

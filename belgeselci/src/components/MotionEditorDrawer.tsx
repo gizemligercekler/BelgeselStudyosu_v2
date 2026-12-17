@@ -60,6 +60,7 @@ type MotionTemplateChoice =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
+  | 'empire_map'
   | 'custom_html';
 
 const CINEMA_ACTOR_PRESETS: ReadonlyArray<{
@@ -238,6 +239,12 @@ const TEMPLATE_OPTIONS: ReadonlyArray<{
     desc: 'Zengin topografik harita üzerinde kamera takipli rota ve duraklar',
   },
   {
+    value: 'empire_map',
+    label: '🗺️ Büyük Çizimli Tarihsel Harita',
+    desc: 'Tam ekran (~%94) kabartma harita: yavaş çizilen sınırlar, bölgeler ve rotalar',
+    badge: 'v5.2.5',
+  },
+  {
     value: 'custom_html',
     label: 'AI Özel İnteraktif (HTML)',
     desc: 'window.setTime(t, duration) uyumlu sıfırdan interaktif HTML/SVG/Canvas',
@@ -292,6 +299,7 @@ function getInitialTemplate(spec?: SceneMotionSpec): MotionTemplateChoice {
     t === 'data_chart' ||
     t === 'timeline_bar' ||
     t === 'route_map' ||
+    t === 'empire_map' ||
     t === 'highlighter_doc' ||
     t === 'cinematic_scene'
   ) {
@@ -587,6 +595,11 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
     typeof rawData.region === 'string' && rawData.region
       ? rawData.region
       : scene.era || 'Tarihsel Coğrafya'
+  );
+  const [empirePreset, setEmpirePreset] = useState<string>(
+    typeof rawData.preset === 'string' && rawData.preset
+      ? rawData.preset
+      : 'eastern_mediterranean'
   );
   const [mapStops, setMapStops] = useState<RouteMapStop[]>(() => {
     const arr = Array.isArray(rawData.stops)
@@ -995,21 +1008,49 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
       };
     }
 
-    if (template === 'route_map') {
+    if (template === 'route_map' || template === 'empire_map') {
+      const cleanedStops = mapStops
+        .map((st) => ({
+          name: st.name.trim(),
+          ...(st.year?.trim() ? { year: st.year.trim() } : {}),
+          x: Math.max(0, Math.min(100, Number(st.x) || 50)),
+          y: Math.max(0, Math.min(100, Number(st.y) || 50)),
+        }))
+        .filter((st) => st.name.length > 0);
+      if (template === 'empire_map') {
+        const preservedRegions = Array.isArray(rawData.regions) ? rawData.regions : undefined;
+        const preservedBorders = Array.isArray(rawData.borders) ? rawData.borders : undefined;
+        const preservedRoutes = Array.isArray(rawData.routes) ? rawData.routes : undefined;
+        const preservedSeaLabels = Array.isArray(rawData.seaLabels) ? rawData.seaLabels : undefined;
+        return {
+          template: 'empire_map',
+          ...(existingRendered ? { renderedPath: existingRendered } : {}),
+          data: attachSharedBackdropFields({
+            title: mapTitle.trim() || scene.cleanTitle,
+            era: mapRegion.trim() || scene.era || 'ANTİK DOĞU AKDENİZ',
+            region: mapRegion.trim() || 'Doğu Akdeniz',
+            preset: empirePreset || 'eastern_mediterranean',
+            ...(preservedRegions ? { regions: preservedRegions } : {}),
+            ...(preservedBorders ? { borders: preservedBorders } : {}),
+            ...(preservedRoutes ? { routes: preservedRoutes } : {}),
+            ...(preservedSeaLabels ? { seaLabels: preservedSeaLabels } : {}),
+            markers: cleanedStops.map((st) => ({
+              name: st.name,
+              ...(st.year ? { subtitle: st.year } : {}),
+              x: st.x,
+              y: st.y,
+            })),
+            stops: cleanedStops,
+          }),
+        };
+      }
       return {
         template: 'route_map',
         ...(existingRendered ? { renderedPath: existingRendered } : {}),
         data: attachSharedBackdropFields({
           title: mapTitle.trim() || scene.cleanTitle,
           region: mapRegion.trim() || 'Tarihsel Coğrafya',
-          stops: mapStops
-            .map((st) => ({
-              name: st.name.trim(),
-              ...(st.year?.trim() ? { year: st.year.trim() } : {}),
-              x: Math.max(0, Math.min(100, Number(st.x) || 50)),
-              y: Math.max(0, Math.min(100, Number(st.y) || 50)),
-            }))
-            .filter((st) => st.name.length > 0),
+          stops: cleanedStops,
         }),
       };
     }
@@ -2741,8 +2782,22 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
           </>
         )}
 
-        {template === 'route_map' && (
+        {(template === 'route_map' || template === 'empire_map') && (
           <>
+            {template === 'empire_map' && (
+              <div className="rounded border border-amber-400/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-100">
+                <div className="mb-1.5 font-semibold">🗺️ Tam Ekran Çizimli Tarihsel Harita Bölge Hazır Kalıbı</div>
+                <select
+                  value={empirePreset}
+                  onChange={(e) => setEmpirePreset(e.target.value)}
+                  className="w-full rounded border border-white/[0.12] bg-[#131924] px-2.5 py-1.5 text-xs text-[#F1F5F9] focus:border-amber-400/60 focus:outline-none"
+                >
+                  <option value="eastern_mediterranean">Doğu Akdeniz · Mısır · Kenan · Suriye · Mezopotamya</option>
+                  <option value="anatolia">Anadolu · Bereketli Hilal · Yukarı Mezopotamya</option>
+                  <option value="generic_world">Evrensel Tarihsel Atlas (Özel Koordinatlar)</option>
+                </select>
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
@@ -2757,7 +2812,7 @@ export const MotionEditorDrawer: React.FC<MotionEditorDrawerProps> = ({
               </div>
               <div>
                 <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
-                  Bölge Etiketi
+                  {template === 'empire_map' ? 'Dönem / Bölge Üst Etiketi' : 'Bölge Etiketi'}
                 </label>
                 <input
                   type="text"

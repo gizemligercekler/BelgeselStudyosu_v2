@@ -121,6 +121,7 @@ export const MOTION_TEMPLATE_LABELS: Record<string, string> = {
   data_chart: 'Veri & İstatistik Grafiği',
   timeline_bar: 'Tarihsel Zaman Çizelgesi',
   route_map: 'Rota & Harita Animasyonu',
+  empire_map: 'Büyük Çizimli Tarihsel Harita',
   cinematic_scene: 'Atmosferik Sahne',
   annotated_photo: 'İşaretçili Fotoğraf',
   parallax_stage: '2.5D Paralaks Sahne',

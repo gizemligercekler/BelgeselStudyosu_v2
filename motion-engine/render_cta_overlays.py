@@ -48,7 +48,9 @@ import render_motion  # noqa: E402
 
 CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
-CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.3"
+CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.5"
+CTA_CUSTOM_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
+CTA_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CUSTOM_CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_custom.html"
 CUSTOM_CTA_VARIANTS: tuple[str, ...] = (
     "subscribe_bell",
@@ -57,6 +59,10 @@ CUSTOM_CTA_VARIANTS: tuple[str, ...] = (
     "triple_engage",
     "archive_series",
     "minimal_badge",
+    "subscribe_like_pair",
+    "like_comment_pair",
+    "hype_subscribe_bar",
+    "share_save_card",
 )
 DEFAULT_BRAND_DIR = REPO_ROOT / "brand-assets"
 DEFAULT_CTA_CACHE_DIR = DEFAULT_BRAND_DIR / "cta-cache"

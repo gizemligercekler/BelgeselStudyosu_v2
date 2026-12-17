@@ -15,7 +15,7 @@ export const CINEMA_VFX_PREVIEW_PROFILES: readonly CinemaVfxPreviewProfile[] = A
 const PREVIEW_OPACITY_MAP: Record<CinemaVfxPreviewProfile, { subtle: number; vivid: number }> = {
   lightning: { subtle: 0.56, vivid: 0.78 },
   rain: { subtle: 0.44, vivid: 0.64 },
-  smoke: { subtle: 0.36, vivid: 0.54 },
+  smoke: { subtle: 0.44, vivid: 0.65 },
   embers: { subtle: 0.44, vivid: 0.64 },
   mist_wind: { subtle: 0.34, vivid: 0.52 },
   god_rays: { subtle: 0.38, vivid: 0.56 },
@@ -457,7 +457,8 @@ function drawSinglePreviewVfxLayer(
   }
 
   if (profile === 'smoke') {
-    const count = vivid ? 24 : 18;
+    // v5.2.5: +20% smoke visibility matching Python 0.38 (subtle) / 0.56 (vivid) 1:1
+    const count = vivid ? 28 : 22;
     const u = (t % 6.0) / 6.0;
     for (let i = 0; i < count; i++) {
       const bx = qrand(i, 61.3) * w;
@@ -470,10 +471,10 @@ function drawSinglePreviewVfxLayer(
           (w + 120) -
         60;
       const cy = (1.06 - prog * 0.94) * h;
-      const rx = (46 + qrand(i, 68.1) * 62) * (0.78 + prog * 0.55);
+      const rx = (48 + qrand(i, 68.1) * 64) * (0.78 + prog * 0.56);
       const ry = rx * (0.52 + 0.18 * Math.sin(phase + prog * 3));
-      const fade = Math.pow(Math.sin(Math.PI * prog), 1.3);
-      const alpha = (vivid ? 0.14 : 0.1) * fade * (0.55 + 0.45 * qrand(i, 67.3));
+      const fade = Math.pow(Math.sin(Math.PI * prog), 1.25);
+      const alpha = (vivid ? 0.17 : 0.125) * fade * (0.58 + 0.42 * qrand(i, 67.3));
       if (alpha <= 0.008) continue;
 
       // Multi-lobe organic curling smoke tuft (no hard circular edge)
@@ -486,8 +487,8 @@ function drawSinglePreviewVfxLayer(
         ctx.translate(lx, ly);
         ctx.scale(1, lry / lrx);
         const g = ctx.createRadialGradient(0, -lrx * 0.1, lrx * 0.06, 0, 0, lrx);
-        g.addColorStop(0, `rgba(218, 198, 172, ${(alpha * 0.92).toFixed(3)})`);
-        g.addColorStop(0.5, `rgba(182, 168, 152, ${(alpha * 0.44).toFixed(3)})`);
+        g.addColorStop(0, `rgba(222, 204, 180, ${(alpha * 0.96).toFixed(3)})`);
+        g.addColorStop(0.5, `rgba(188, 174, 158, ${(alpha * 0.50).toFixed(3)})`);
         g.addColorStop(1, 'rgba(160, 150, 140, 0)');
         ctx.fillStyle = g;
         ctx.beginPath();

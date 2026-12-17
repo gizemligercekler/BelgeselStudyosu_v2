@@ -113,32 +113,44 @@ const MEDIA_RATIO_FIELDS: Array<{
 ];
 
 const MEDIA_RATIO_PRESETS: Array<{
-  id: 'no_ai_video' | 'full_hybrid';
+  id: 'full_hybrid_omni' | 'cinematic_omni_20' | 'no_ai_video';
   label: string;
   summary: string;
   ratios: SceneMediaRatios;
 }> = [
   {
-    id: 'no_ai_video',
-    label: '🎬 Resim + Animasyon + Stok (YZ Videosuz · Önerilen)',
-    summary: 'Animasyon %45 · YZ Resim %30 · Doğal Video %15 · Doğal Resim %10 · YZ Video %0',
+    id: 'full_hybrid_omni',
+    label: '🎬 Tam Hibrit (Omni 1.2 Flash Dahil · Önerilen)',
+    summary: 'Animasyon %35 · YZ Resim %30 · YZ Video %10 · Doğal Video %15 · Doğal Resim %10',
     ratios: {
-      motion_graphic: 45,
-      ai_video: 0,
+      motion_graphic: 35,
+      ai_video: 10,
       stock_video: 15,
       ai_image: 30,
       stock_image: 10,
     },
   },
   {
-    id: 'full_hybrid',
-    label: '🎥 Tam Hibrit (Flow Video Dahil)',
-    summary: 'Animasyon %35 · YZ Video %20 · Doğal Video %20 · YZ Resim %15 · Doğal Resim %10',
+    id: 'cinematic_omni_20',
+    label: '🎥 Yoğun Sinematik Video (Omni %20)',
+    summary: 'Animasyon %30 · YZ Resim %25 · YZ Video %20 · Doğal Video %15 · Doğal Resim %10',
     ratios: {
-      motion_graphic: 35,
+      motion_graphic: 30,
       ai_video: 20,
-      stock_video: 20,
-      ai_image: 15,
+      stock_video: 15,
+      ai_image: 25,
+      stock_image: 10,
+    },
+  },
+  {
+    id: 'no_ai_video',
+    label: '⚡ Hızlı Üretim (YZ Videosuz · %0)',
+    summary: 'Animasyon %45 · YZ Resim %30 · YZ Video %0 · Doğal Video %15 · Doğal Resim %10',
+    ratios: {
+      motion_graphic: 45,
+      ai_video: 0,
+      stock_video: 15,
+      ai_image: 30,
       stock_image: 10,
     },
   },
@@ -149,7 +161,7 @@ const CUSTOM_HTML_RATIO_OPTIONS: ReadonlyArray<{
   label: string;
   note: string;
 }> = [
-  { value: 0, label: '%0', note: 'Sadece Yerleşik 8 Şablon' },
+  { value: 0, label: '%0', note: 'Sadece Yerleşik Şablonlar' },
   { value: 20, label: '%20', note: 'Dengeli · Önerilen' },
   { value: 40, label: '%40', note: 'Zengin' },
   { value: 70, label: '%70', note: 'AI-Ağırlıklı' },
@@ -1038,7 +1050,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       onClick={handleResetRatios}
-                      title="Varsayılan dağılıma dön (25/20/25/15/15)"
+                      title="Varsayılan dağılıma dön (35/30/10/15/10)"
                       className="rounded border border-white/[0.08] bg-[#0B0F17] p-1 text-[#94A3B8] transition-colors hover:border-white/[0.16] hover:text-[#F1F5F9]"
                     >
                       <RotateCcw className="h-3 w-3" />
@@ -1049,7 +1061,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {/* One-Click Preset Profiles */}
                 <div className="space-y-1.5">
                   <p className="text-[11px] font-medium text-[#CBD5E1]">Tek-Tık Hazır Profiller</p>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     {MEDIA_RATIO_PRESETS.map((preset) => {
                       const isActive = isSameRatios(sceneRatios, preset.ratios);
                       return (
@@ -1089,8 +1101,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })}
                   </div>
                   {(Number(sceneRatios.ai_video) || 0) === 0 && (
-                    <p className="rounded border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-1.5 text-[11px] text-emerald-200/90">
-                      YZ Video %0 seçili: Sahne planlayıcı hiçbir sahneye <span className="font-mono">ai_video</span> atamaz; isterseniz Otopilot veya Omni Video penceresinden yalnızca 5–10 altın sahneyi AI videosuna çevirebilirsiniz.
+                    <p className="rounded border border-emerald-500/30 bg-emerald-950/25 px-2.5 py-1.5 text-[11px] text-emerald-200">
+                      🛡️ YZ Video %0 seçili: Ne Sahne Planlayıcı ne Otopilot hiçbir sahneye otomatik <span className="font-mono">ai_video</span> atamaz ve Omni 1.2 Flash videosu indirmez.
                     </p>
                   )}
                 </div>

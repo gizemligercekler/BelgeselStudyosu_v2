@@ -4115,6 +4115,10 @@ YOUTUBE_CTA_V523_VARIANTS: tuple[str, ...] = (
     "triple_engage",
     "archive_series",
     "minimal_badge",
+    "subscribe_like_pair",
+    "like_comment_pair",
+    "hype_subscribe_bar",
+    "share_save_card",
 )
 
 YOUTUBE_CTA_ANCHORS: tuple[str, ...] = (
@@ -4579,6 +4583,28 @@ def plan_youtube_cta_sfx_events(
         ],
         "minimal_badge": [
             ("click",  0.80, CTA_SFX_CLICK_DB,  0.45, 0.02, 0.12),
+        ],
+        # v5.2.5 4 new red-white animated CTA templates
+        "subscribe_like_pair": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.25, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("click",  2.55, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "like_comment_pair": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.20, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("click",  2.50, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "hype_subscribe_bar": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.15, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("click",  2.35, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("click",  3.55, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+        ],
+        "share_save_card": [
+            ("whoosh", 0.05, CTA_SFX_WHOOSH_DB, 0.8, 0.03, 0.22),
+            ("click",  1.25, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
+            ("click",  2.55, CTA_SFX_CLICK_DB,  0.5, 0.02, 0.14),
         ],
     }
 
@@ -8403,32 +8429,10 @@ def prepare_video_scene(
                 f"[vlead][vcontent_fit]concat=n=2:v=1:a=0,setpts=N/({fps}*TB),setsar=1,format=yuv420p[vfinal]"
             )
 
+        # v5.2.5: Keep prepared 1080p CFR video clips clean here — atmosphere VFX layers
+        # are applied uniformly in `render_segment_job` for ALL scene types (photo, motion_graphic,
+        # stock_video, ai_video, and chapter-start slices) so VFX is never skipped or double-baked.
         vout_map_label = "[vfinal]"
-        prep_fx_layers = normalize_atmosphere_fx_layers(
-            layers=scene_meta.get("atmosphere_fx_layers"),
-            single_path=scene_meta.get("atmosphere_fx_path"),
-            single_opacity=float(scene_meta.get("atmosphere_fx_opacity") or 0.0),
-        )
-        if prep_fx_layers:
-            filter_parts.append(f"[vfinal]settb=1/30000,setpts=N/({fps}*TB),format=yuv420p[vbase_yuv]")
-            fx_out_lbl, fx_inputs, fx_filters, in_idx = append_atmosphere_fx_filter_chain(
-                base_label="vbase_yuv",
-                fx_layers=prep_fx_layers,
-                start_input_idx=in_idx,
-                phase_frame=0,
-                num_frames=target_frames,
-                fps=fps,
-                width=1920,
-                height=1080,
-                label_prefix="vatmo",
-            )
-            input_args.extend(fx_inputs)
-            filter_parts.extend(fx_filters)
-            filter_parts.append(
-                f"[{fx_out_lbl}]setsar=1,fps={fps},format=yuv420p[vatmo_out]"
-            )
-            vout_map_label = "[vatmo_out]"
-
         fc = ";".join(filter_parts)
         cmd = [
             ffmpeg_bin,
@@ -8537,14 +8541,12 @@ def render_segment_job(
             )
             src_a = job["a_img_path"]
 
-        a_fx_layers = (
-            []
-            if job["a_is_video"]
-            else normalize_atmosphere_fx_layers(
-                layers=job.get("a_atmo_fx_layers"),
-                single_path=job.get("a_atmo_fx_path"),
-                single_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
-            )
+        # v5.2.5: Apply atmosphere VFX layers uniformly across ALL scene types
+        # (including motion_graphic, stock_video, ai_video, and chapter-start scenes).
+        a_fx_layers = normalize_atmosphere_fx_layers(
+            layers=job.get("a_atmo_fx_layers"),
+            single_path=job.get("a_atmo_fx_path"),
+            single_opacity=float(job.get("a_atmo_fx_opacity") or 0.0),
         )
         body_out_pix = "nv12" if "h264_qsv" in enc_args else "yuv420p"
         if a_fx_layers:
@@ -8705,9 +8707,11 @@ def render_segment_job(
             a_dissolve_mood = "" if a_is_pre_rendered_subpixel else a_mood_suffix
             b_dissolve_mood = "" if b_is_pre_rendered_subpixel else b_mood_suffix
 
+            # v5.2.5: Only skip when VFX was already baked into a pre-rendered subpixel photo clip;
+            # video/motion_graphic slices always composite `a_fx_layers`.
             a_fx_layers = (
                 []
-                if (job["a_is_video"] or a_is_pre_rendered_subpixel)
+                if a_is_pre_rendered_subpixel
                 else normalize_atmosphere_fx_layers(
                     layers=job.get("a_atmo_fx_layers"),
                     single_path=job.get("a_atmo_fx_path"),
@@ -8741,9 +8745,11 @@ def render_segment_job(
                     f"{a_dissolve_mood},settb=1/30000,fps={fps},format=yuv420p[va]"
                 )
 
+            # v5.2.5: Only skip when VFX was already baked into a pre-rendered subpixel photo clip;
+            # video/motion_graphic slices always composite `b_fx_layers`.
             b_fx_layers = (
                 []
-                if (job["b_is_video"] or b_is_pre_rendered_subpixel)
+                if b_is_pre_rendered_subpixel
                 else normalize_atmosphere_fx_layers(
                     layers=job.get("b_atmo_fx_layers"),
                     single_path=job.get("b_atmo_fx_path"),

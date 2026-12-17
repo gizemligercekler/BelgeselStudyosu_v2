@@ -76,6 +76,7 @@ import {
   AutopilotTask,
   AutopilotTaskId,
   buildAutopilotPlanWithOmni,
+  resolveAutopilotOmniPolicy,
   computeAutopilotPlan,
   computeWorkflowSteps,
   createOmniVideoAutopilotTask,
@@ -356,21 +357,45 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const [flashApprovalState, setFlashApprovalState] = useState<FlashApprovalPauseState | null>(null);
   const [selectedImagePlatform, setSelectedImagePlatform] =
     useState<AiStudioBotImagePlatform>('aistudio');
+  const aiVideoRatioPct = Math.max(0, Math.round(Number(studioFlow?.sceneRatios?.ai_video ?? 10) || 0));
+  const initialOmniPolicy = resolveAutopilotOmniPolicy(studioFlow?.sceneRatios, scenes.length, false);
   const [includeOmniVideo, setIncludeOmniVideo] = useState<boolean>(false);
   const [showOmniSettings, setShowOmniSettings] = useState<boolean>(false);
-  const [omniMaxClips, setOmniMaxClips] = useState<number>(8);
+  const [omniMaxClips, setOmniMaxClips] = useState<number>(
+    initialOmniPolicy.allowed ? Math.max(5, initialOmniPolicy.recommendedMaxClips) : 6
+  );
   const [omniDurationSec, setOmniDurationSec] = useState<number>(8);
   const [existingVideoJobs, setExistingVideoJobs] =
     useState<ProjectVideoJobsStatusResponse | null>(null);
 
+  const effectiveOmniPolicy = resolveAutopilotOmniPolicy(
+    studioFlow?.sceneRatios,
+    scenes.length,
+    includeOmniVideo
+  );
   const selectedImagePlatformRef = useRef<AiStudioBotImagePlatform>('aistudio');
   selectedImagePlatformRef.current = selectedImagePlatform;
+  const aiVideoRatioPctRef = useRef<number>(aiVideoRatioPct);
+  aiVideoRatioPctRef.current = aiVideoRatioPct;
   const includeOmniVideoRef = useRef<boolean>(false);
-  includeOmniVideoRef.current = includeOmniVideo;
-  const omniMaxClipsRef = useRef<number>(8);
+  includeOmniVideoRef.current = effectiveOmniPolicy.effectiveIncludeOmni;
+  const omniMaxClipsRef = useRef<number>(omniMaxClips);
   omniMaxClipsRef.current = omniMaxClips;
   const omniDurationSecRef = useRef<number>(8);
   omniDurationSecRef.current = omniDurationSec;
+
+  // Strict v5.2.5 %0 Shield: whenever Settings sets ai_video === 0, immediately lock Omni off!
+  useEffect(() => {
+    if (aiVideoRatioPct <= 0) {
+      setIncludeOmniVideo(false);
+      setShowOmniSettings(false);
+    } else if (scenes.length > 0) {
+      const target = resolveAutopilotOmniPolicy(studioFlow?.sceneRatios, scenes.length).recommendedMaxClips;
+      if (target >= 1 && target <= 10) {
+        setOmniMaxClips(Math.max(1, target));
+      }
+    }
+  }, [aiVideoRatioPct, scenes.length, studioFlow?.sceneRatios]);
   const existingVideoJobsRef = useRef<ProjectVideoJobsStatusResponse | null>(null);
   existingVideoJobsRef.current = existingVideoJobs;
   const latestScenesRef = useRef<TimelineScene[]>(scenes);
@@ -951,11 +976,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         try {
           // STEP 0 (v4.9.0 LLM-First): Prepare Omni video_jobs.json BEFORE image/media downloads so Colab can close in ~20s!
           if (task.id === 'prepare_omni_video_jobs') {
-            if (!includeOmniVideoRef.current) {
+            if (!includeOmniVideoRef.current || aiVideoRatioPctRef.current <= 0) {
               updateStepState(
                 task.id,
                 'skipped',
-                'Omni AI video seçeneği kapatıldığı için prompt hazırlığı atlandı.'
+                aiVideoRatioPctRef.current <= 0
+                  ? "Ayarlar'da YZ Video %0 seçili olduğu için Omni prompt hazırlığı engellendi."
+                  : 'Omni AI video seçeneği kapatıldığı için prompt hazırlığı atlandı.'
               );
               continue;
             }
@@ -1643,11 +1670,13 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
               }
             }
           } else if (task.id === 'generate_omni_videos') {
-            if (!includeOmniVideoRef.current) {
+            if (!includeOmniVideoRef.current || aiVideoRatioPctRef.current <= 0) {
               updateStepState(
                 task.id,
                 'skipped',
-                'Omni AI video seçeneği kapatıldığı için bu adım atlandı.'
+                aiVideoRatioPctRef.current <= 0
+                  ? "Ayarlar'da YZ Video %0 seçili olduğu için Omni video üretimi engellendi."
+                  : 'Omni AI video seçeneği kapatıldığı için bu adım atlandı.'
               );
               continue;
             }
@@ -2032,6 +2061,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
         if (
           pendingTasks.length === 0 &&
           !stopRequestedRef.current &&
+          aiVideoRatioPctRef.current > 0 &&
           includeOmniVideoRef.current &&
           !executedIds.has('generate_omni_videos') &&
           latestScenesRef.current.length > 0
@@ -2208,6 +2238,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
   const attachOptionalOmniTask = useCallback((basePlan: AutopilotPlan): AutopilotPlan => {
     return buildAutopilotPlanWithOmni(basePlan, {
       includeOmniVideo: includeOmniVideoRef.current,
+      aiVideoRatioPct: aiVideoRatioPctRef.current,
       sceneCount: latestScenesRef.current.length,
       maxClips: omniMaxClipsRef.current,
       durationSec: omniDurationSecRef.current,
@@ -2657,58 +2688,69 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
             </div>
           )}
 
-          {/* Apple-Clean Single-Row Optional Omni 1.2 Flash AI Video Toggle */}
+          {/* Apple-Clean Single-Row Optional Omni 1.2 Flash AI Video Toggle (Strict v5.2.5 %0 Shield) */}
           {scenes.length > 0 && (
             <div className="rounded-lg border border-white/[0.09] bg-[#131924] px-3 py-2">
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex min-w-0 cursor-pointer items-center gap-2 text-[11.5px] text-[#E2E8F0]">
-                  <input
-                    type="checkbox"
-                    checked={includeOmniVideo}
-                    disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
-                    onChange={(e) => setIncludeOmniVideo(e.target.checked)}
-                    className="h-3.5 w-3.5 shrink-0 rounded border-white/20 accent-violet-400"
-                  />
-                  <span className="truncate font-medium">
-                    🎬 Altın Sahneleri AI Videosuna Çevir
+              {aiVideoRatioPct <= 0 ? (
+                <div className="flex items-center justify-between gap-2 text-[11.5px] text-emerald-200">
+                  <span className="font-medium">
+                    🛡️ Ayarlar&apos;da YZ Video %0 — Omni 1.2 Flash videosu kapalı (Otopilot video indirmez)
                   </span>
-                  <span className="shrink-0 text-[11px] font-normal text-[#94A3B8]">
-                    ({omniMaxClips} × {omniDurationSec} sn · 1080p
-                    {existingVideoJobs?.exists && existingVideoJobs.pendingCount > 0
-                      ? ` · ${existingVideoJobs.pendingCount} bekliyor`
-                      : ''}
-                    )
+                  <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                    %0 KALKANI
                   </span>
-                </label>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex min-w-0 cursor-pointer items-center gap-2 text-[11.5px] text-[#E2E8F0]">
+                      <input
+                        type="checkbox"
+                        checked={includeOmniVideo}
+                        disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                        onChange={(e) => setIncludeOmniVideo(e.target.checked)}
+                        className="h-3.5 w-3.5 shrink-0 rounded border-white/20 accent-violet-400"
+                      />
+                      <span className="truncate font-medium">
+                        🎬 Altın Sahneleri Omni 1.2 Flash AI Videosuna Çevir
+                      </span>
+                      <span className="shrink-0 text-[11px] font-normal text-[#94A3B8]">
+                        (%{aiVideoRatioPct} → {omniMaxClips} × {omniDurationSec} sn · 1080p
+                        {existingVideoJobs?.exists && existingVideoJobs.pendingCount > 0
+                          ? ` · ${existingVideoJobs.pendingCount} bekliyor`
+                          : ''}
+                        )
+                      </span>
+                    </label>
 
-                <button
-                  type="button"
-                  disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
-                  onClick={() => setShowOmniSettings((prev) => !prev)}
-                  className="shrink-0 text-[11px] font-medium text-[#94A3B8] transition-colors hover:text-[#E2E8F0] disabled:opacity-45"
-                >
-                  {showOmniSettings ? 'Gizle' : 'Ayarla'}
-                </button>
-              </div>
-
-              {showOmniSettings && (
-                <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2 pl-5 text-[11px] text-[#94A3B8]">
-                  <label className="flex items-center gap-1.5">
-                    <span>Sahne:</span>
-                    <select
-                      aria-label="Omni altın sahne sayısı"
+                    <button
+                      type="button"
                       disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
-                      value={omniMaxClips}
-                      onChange={(e) => setOmniMaxClips(Number(e.target.value))}
-                      className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                      onClick={() => setShowOmniSettings((prev) => !prev)}
+                      className="shrink-0 text-[11px] font-medium text-[#94A3B8] transition-colors hover:text-[#E2E8F0] disabled:opacity-45"
                     >
-                      {[5, 6, 7, 8, 9, 10].map((n) => (
-                        <option key={n} value={n}>
-                          {n} Sahne
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      {showOmniSettings ? 'Gizle' : 'Ayarla'}
+                    </button>
+                  </div>
+
+                  {showOmniSettings && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-2 pl-5 text-[11px] text-[#94A3B8]">
+                      <label className="flex items-center gap-1.5">
+                        <span>Sahne:</span>
+                        <select
+                          aria-label="Omni altın sahne sayısı"
+                          disabled={activeRunningStep?.task.id === 'generate_omni_videos'}
+                          value={omniMaxClips}
+                          onChange={(e) => setOmniMaxClips(Number(e.target.value))}
+                          className="rounded border border-white/[0.12] bg-[#0B0F17] px-2 py-0.5 text-[11px] text-[#F1F5F9] focus:border-violet-400/60 focus:outline-none disabled:opacity-45"
+                        >
+                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
+                            <option key={n} value={n}>
+                              {n} Sahne
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                   <label className="flex items-center gap-1.5">
                     <span>Süre:</span>
                     <select
@@ -2726,6 +2768,8 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                     </select>
                   </label>
                 </div>
+              )}
+                </>
               )}
             </div>
           )}

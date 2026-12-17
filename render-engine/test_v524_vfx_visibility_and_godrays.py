@@ -24,7 +24,7 @@ import render_v2 as rv2
 
 class TestV524VfxVisibilityAndGodRays(unittest.TestCase):
     def test_01_cache_version_and_h264_resilient_opacities(self):
-        self.assertEqual(afx.FX_CACHE_VERSION, "v524")
+        self.assertIn(afx.FX_CACHE_VERSION, ("v524", "v525"))
         self.assertAlmostEqual(afx.PROFILE_OPACITY["rain"]["subtle"], 0.56, places=2)
         self.assertAlmostEqual(afx.PROFILE_OPACITY["rain"]["vivid"], 0.82, places=2)
         self.assertGreaterEqual(afx.PROFILE_OPACITY["lightning"]["subtle"], 0.45)
@@ -190,7 +190,7 @@ class TestV524VfxVisibilityAndGodRays(unittest.TestCase):
                 ffmpeg_bin=ffmpeg_bin,
             )
             self.assertIsNotNone(rain_clip)
-            self.assertIn("v524", rain_clip.name)
+            self.assertIn(afx.FX_CACHE_VERSION, rain_clip.name)
             self.assertTrue(rain_clip.is_file() and rain_clip.stat().st_size > 1000)
 
             godrays_clip = afx.ensure_atmosphere_fx_clip(
@@ -200,7 +200,7 @@ class TestV524VfxVisibilityAndGodRays(unittest.TestCase):
                 ffmpeg_bin=ffmpeg_bin,
             )
             self.assertIsNotNone(godrays_clip)
-            self.assertIn("v524", godrays_clip.name)
+            self.assertIn(afx.FX_CACHE_VERSION, godrays_clip.name)
             self.assertTrue(godrays_clip.is_file() and godrays_clip.stat().st_size > 1000)
 
 

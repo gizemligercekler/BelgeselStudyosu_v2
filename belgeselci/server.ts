@@ -9829,6 +9829,7 @@ export type MotionTemplateServer =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
+  | 'empire_map'
   | 'cinematic_scene'
   | 'annotated_photo'
   | 'parallax_stage'
@@ -10815,11 +10816,11 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
 
   const n = scenes.length;
   const ratios: Record<SceneMediaTypeServer, number> = {
-    motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 25)),
-    ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 20)),
-    stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 25)),
-    ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 15)),
-    stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 15)),
+    motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 35)),
+    ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 10)),
+    stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 15)),
+    ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 30)),
+    stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 10)),
   };
   const enforceHookDynamicWindow = studioFlow?.enforceHookDynamicWindow !== false;
   const hookDynamicWindowSec = Math.max(0, Number(studioFlow?.hookDynamicWindowSec ?? 120));
@@ -11156,6 +11157,7 @@ export function rebalanceSceneMediaTypes<T extends RebalanceableScene>(
       sc.motionSpec &&
         (sc.motionSpec.template === 'data_chart' ||
           sc.motionSpec.template === 'route_map' ||
+          sc.motionSpec.template === 'empire_map' ||
           sc.motionSpec.template === 'timeline_bar' ||
           sc.motionSpec.template === 'cinematic_scene' ||
           sc.motionSpec.template === 'living_photo' ||
@@ -16310,6 +16312,7 @@ Tam olarak ${images.length} elemanlı JSON dizisi döndür.`;
     | 'data_chart'
     | 'timeline_bar'
     | 'route_map'
+    | 'empire_map'
     | 'cinematic_scene'
     | 'annotated_photo'
     | 'parallax_stage'
@@ -16578,6 +16581,7 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
         'data_chart',
         'timeline_bar',
         'route_map',
+        'empire_map',
         'cinematic_scene',
         'annotated_photo',
         'parallax_stage',
@@ -16610,11 +16614,11 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
 
       const flowCfg = {
         sceneRatios: {
-          motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 25)),
-          ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 20)),
-          stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 25)),
-          ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 15)),
-          stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 15)),
+          motion_graphic: Math.max(0, Number(studioFlow?.sceneRatios?.motion_graphic ?? 35)),
+          ai_video: Math.max(0, Number(studioFlow?.sceneRatios?.ai_video ?? 10)),
+          stock_video: Math.max(0, Number(studioFlow?.sceneRatios?.stock_video ?? 15)),
+          ai_image: Math.max(0, Number(studioFlow?.sceneRatios?.ai_image ?? 30)),
+          stock_image: Math.max(0, Number(studioFlow?.sceneRatios?.stock_image ?? 10)),
         } as Record<SceneMediaTypeServer, number>,
         enforceHookDynamicWindow: studioFlow?.enforceHookDynamicWindow !== false,
         hookDynamicWindowSec: Math.max(0, Number(studioFlow?.hookDynamicWindowSec ?? 120)),
@@ -16721,7 +16725,7 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                 motionSpec: {
                   type: Type.OBJECT,
                   description:
-                    'Required when mediaType is motion_graphic. Choose the most fitting of 9 built-in templates (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene) and fill its corresponding fields inside data with complete, never-truncated 100% Turkish text.',
+                    'Required when mediaType is motion_graphic. Choose the most fitting of 10 built-in templates (living_photo, annotated_photo, parallax_stage, split_compare, highlighter_doc, data_chart, timeline_bar, route_map, empire_map, cinematic_scene) and fill its corresponding fields inside data with complete, never-truncated 100% Turkish text.',
                   properties: {
                     template: {
                       type: Type.STRING,
@@ -16734,6 +16738,7 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
                         'data_chart',
                         'timeline_bar',
                         'route_map',
+                        'empire_map',
                         'cinematic_scene',
                       ],
                     },
@@ -17001,14 +17006,15 @@ HER SAHNE TİPİ İÇİN ZORUNLU ALANLAR:
    - "data_chart": YALNIZCA transkriptte gerçek sayı, oran, yıl farkı veya ölçüm kıyaslaması varsa kullan! data = { title: "Başlık (TR)", subtitle: "Alt başlık (TR)", chartType: "line" | "bar" | "counter", unit: "birim", items: [{ label: "Etiket", value: 120 }, ...] } (en az 2 gerçek veri!)
    - "timeline_bar": Kronolojik çağ, yüzyıl veya olay dizisi akışı için kullan! data = { title: "Başlık (TR)", events: [{ year: "M.Ö. 9600", label: "Kısa olay (TR)", highlight: true }, ...] } (en az 2 gerçek durak!)
    - "route_map": YALNIZCA metinde/sahne başlığında gerçekten 2+ coğrafi yer, şehir, nehir veya bölge adı geçiyorsa kullan; ASLA "Başlangıç" / "Merkez" gibi uydurma durak yazma! data = { title: "Rota başlığı (TR)", region: "Bölge (TR)", stops: [{ name: "Gerçek Yer Adı", year: "M.Ö. 9600", x: 35, y: 60 }, ...] } (x ve y kesinlikle 0–100 arası göreceli harita koordinatı!)
+   - "empire_map": TAM EKRAN (%94) ÇİZİMLİ TARİHSEL HARİTA! Metinde coğrafi yayılım, imparatorluk/bölge sınırları, sefer/göç/ticaret güzergâhı veya Mısır, Kenan, Suriye, Doğu Akdeniz, Mezopotamya, Anadolu gibi geniş coğrafyalar geçiyorsa küçük kutu yerine mutlaka "empire_map" seç! data = { title: "Harita başlığı (TR)", era: "Dönem (TR)", region: "Bölge (TR)", preset: "eastern_mediterranean" | "anatolia" | "generic_world", stops: [{ name: "Şehir / Bölge", year: "Alt etiket", x: 48, y: 55 }, ...] }
    - "cinematic_scene": KESİN SINIR — Belgesel boyunca EN FAZLA 3 SAHNE ve YALNIZCA <= 11 sn kısa geçiş sahnelerinde kullanılabilir (> 11 sn sahnelerde veya "kapanış/veda/izlediğiniz için teşekkürler/abone ol" içeren son sahnelerde ASLA kullanma — yerine görselli living_photo / ai_image seç)! Sıkıcı PowerPoint slaytı, uzun anlatı paragrafı veya kelime çipleri KESİNLİKLE YASAK; yalnızca çok kısa vurucu bir başlık + kısa dönem/yer etiketi! data = { theme: "eden_paradise" | "sacred_temple" | "cosmos_stars" | "ancient_desert" | "evolution_tree", eraLabel: "Kısa dönem etiketi (TR)", headline: "Çarpıcı kısa ana başlık (TR, 2–5 kelime)" }
-   - ŞABLON AĞIRLIK KURALI: Animasyon kotasının ana ağırlığını (%80+) mutlaka görselli/canlı/şematik şablonlara ver: living_photo, annotated_photo, parallax_stage, route_map, split_compare, data_chart, timeline_bar!
+   - ŞABLON AĞIRLIK KURALI: Animasyon kotasının ana ağırlığını (%80+) mutlaka görselli/canlı/şematik şablonlara ver: living_photo, annotated_photo, parallax_stage, empire_map, route_map, split_compare, data_chart, timeline_bar!
 
 EDİTORYAL AKIŞ KURALLARI (KESİN):
 - ${flowCfg.enforceHookDynamicWindow ? `İLK ${flowCfg.hookDynamicWindowSec} SANİYE (Kanca Penceresi): startSec < ${flowCfg.hookDynamicWindowSec} olan sahnelerde ASLA statik görsel (ai_image veya stock_image) kullanma! Sadece dinamik tipler (${dynamicTypesLabel}) seç.` : 'İlk giriş penceresi esnek.'}
 - ARDIŞIK STATİK SINIRI: En fazla ${flowCfg.maxConsecutiveStatic} statik sahne (ai_image / stock_image) art arda gelebilir; hemen ardından mutlaka dinamik bir sahne (${dynamicTypesLabel}) koy.
 - STATİK SÜRE SINIRI: Hiçbir statik sahne (ai_image / stock_image) ${flowCfg.maxStaticImageSec} saniyeyi GEÇMEMELİDİR (18.5 sn üstü ASLA statik olamaz)!
-- SÜRE-UYUMLU TİP DAĞILIMI: Kısa sahnelerde (<= 11.5 sn) "stock_video" (ve açıksa "ai_video") ile statik görselleri, orta sahnelerde (11.5–16.5 sn) statik görsel / animasyon / stok videoyu, uzun sahnelerde (> 16.5 sn) ise öncelikle "motion_graphic" (living_photo, annotated_photo, parallax_stage, split_compare, route_map, timeline_bar) seç!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): AI Studio Gemini Omni 1.2 Flash AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
+- SÜRE-UYUMLU TİP DAĞILIMI: Kısa sahnelerde (<= 11.5 sn) "stock_video" (ve açıksa "ai_video") ile statik görselleri, orta sahnelerde (11.5–16.5 sn) statik görsel / animasyon / stok videoyu, uzun sahnelerde (> 16.5 sn) ise öncelikle "motion_graphic" (living_photo, annotated_photo, parallax_stage, split_compare, empire_map, route_map, timeline_bar) seç!${allowAiVideoInPlan ? '\n- AI VİDEO SÜRE SINIRI (11 SN — LOOP YASAĞI): AI Studio Gemini Omni 1.2 Flash AI videoları ~8 sn sürdüğü için "ai_video" sahnelerini KESİNLİKLE en fazla 11 saniye (ideal 7–11 sn) planla; 11 sn\'den uzun sahnelere "ai_video" atama (ya böl ya da stock_video / motion_graphic seç)!' : '\n- YZ VİDEO KAPALI (%0): Hiçbir sahneye "ai_video" atama; dinamik sahneleri yalnızca "motion_graphic" ve "stock_video" olarak planla!'}
 - ANTİK / TARİHÎ BELGESEL STOK KURALI: "stock_video" ve "stock_image" tiplerini YALNIZCA zamansız doğa, gökyüzü, dağ, bozkır, ateş, su, nehir, bulutlar, yıldızlı gece veya gerçek bilinen coğrafya/arkeoloji sahnelerine ata; antik insan, topluluk veya ritüel canlandırmalarını ASLA stok yapma — bunları mutlaka ${allowAiVideoInPlan ? '"ai_video", "ai_image" veya "motion_graphic"' : '"ai_image" veya "motion_graphic"'} olarak planla!`
         : '';
 
@@ -17732,6 +17738,65 @@ ${isHybridMode
               ...sharedBackdropFields,
               title: sanitizeMotionTitle(d.title || cleanTitle, 72),
               events,
+            },
+          };
+        }
+
+        if (template === 'empire_map') {
+          const rawMarkers = Array.isArray(d.markers)
+            ? d.markers
+            : Array.isArray(d.stops)
+              ? d.stops
+              : [];
+          const markers = rawMarkers
+            .map((st, sIdx) => {
+              const obj = st as {
+                name?: unknown;
+                subtitle?: unknown;
+                year?: unknown;
+                x?: unknown;
+                y?: unknown;
+              };
+              const name = truncateAtCleanBoundary(String(obj?.name || '').trim(), 44);
+              if (!name) return null;
+              const rawX = Number(obj?.x);
+              const rawY = Number(obj?.y);
+              const x = Number.isFinite(rawX)
+                ? Math.max(8, Math.min(92, Math.round(rawX)))
+                : Math.min(86, 22 + sIdx * 18);
+              const y = Number.isFinite(rawY)
+                ? Math.max(12, Math.min(88, Math.round(rawY)))
+                : 52;
+              const subtitle = truncateAtCleanBoundary(
+                String(obj?.subtitle || obj?.year || '').trim(),
+                28
+              );
+              return {
+                name,
+                ...(subtitle ? { subtitle } : {}),
+                x,
+                y,
+              };
+            })
+            .filter((x): x is { name: string; subtitle?: string; x: number; y: number } => Boolean(x))
+            .slice(0, 7);
+          const preset =
+            typeof d.preset === 'string' && d.preset.trim()
+              ? d.preset.trim().slice(0, 48)
+              : 'eastern_mediterranean';
+          return {
+            template: 'empire_map',
+            data: {
+              ...sharedBackdropFields,
+              title: sanitizeMotionTitle(d.title || cleanTitle, 76),
+              era: sanitizeMotionTitle(d.era || d.region || cleanEra, 56) || 'ANTİK DOĞU AKDENİZ',
+              region: sanitizeMotionTitle(d.region || cleanEra, 56) || 'Doğu Akdeniz',
+              preset,
+              ...(Array.isArray(d.regions) && d.regions.length > 0 ? { regions: d.regions } : {}),
+              ...(Array.isArray(d.borders) && d.borders.length > 0 ? { borders: d.borders } : {}),
+              ...(Array.isArray(d.routes) && d.routes.length > 0 ? { routes: d.routes } : {}),
+              ...(Array.isArray(d.seaLabels) && d.seaLabels.length > 0 ? { seaLabels: d.seaLabels } : {}),
+              ...(markers.length > 0 ? { markers, stops: markers } : {}),
             },
           };
         }
@@ -29659,6 +29724,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         imagePlatform?: string;
         videoModel?: string;
         autoCloseChrome?: boolean;
+        aiVideoRatioPct?: number;
+        studioFlow?: { sceneRatios?: { ai_video?: number } };
         videoJobs?: VideoJobSpec[];
         videoJobsPath?: string;
         timeline?: Record<string, unknown>;
@@ -29668,6 +29735,24 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       };
 
       const botMode: 'image' | 'video' = body.mode === 'video' ? 'video' : 'image';
+      const explicitAiVideoRatio =
+        typeof body.aiVideoRatioPct === 'number'
+          ? body.aiVideoRatioPct
+          : typeof body.studioFlow?.sceneRatios?.ai_video === 'number'
+            ? body.studioFlow.sceneRatios.ai_video
+            : null;
+      if (
+        (botMode === 'video' || body.task === 'videos') &&
+        explicitAiVideoRatio !== null &&
+        explicitAiVideoRatio <= 0
+      ) {
+        res.status(400).json({
+          error:
+            "Ayarlar'da YZ Video %0 seçili — Omni 1.2 Flash video üretimi kesin %0 kalkanı ile engellendi.",
+          blockedByZeroRatio: true,
+        });
+        return;
+      }
       const task: AiStudioBotTaskServer =
         botMode === 'video'
           ? 'videos'
@@ -31270,6 +31355,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       defaultDurationSec?: unknown;
       eraAnchor?: unknown;
       focusNote?: unknown;
+      aiVideoRatioPct?: unknown;
+      studioFlow?: { sceneRatios?: { ai_video?: unknown } };
     };
     const projectSlug =
       typeof body.projectSlug === 'string' && isValidProjectSlug(body.projectSlug.trim())
@@ -31282,11 +31369,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     const scenes: VideoDirectorSceneInput[] = Array.isArray(body.scenes)
       ? (body.scenes as VideoDirectorSceneInput[])
       : [];
+    const rawRatioVal =
+      body.aiVideoRatioPct !== undefined
+        ? Number(body.aiVideoRatioPct)
+        : body.studioFlow?.sceneRatios?.ai_video !== undefined
+          ? Number(body.studioFlow.sceneRatios.ai_video)
+          : NaN;
+    const aiVideoRatioPct = Number.isFinite(rawRatioVal) ? Math.max(0, rawRatioVal) : null;
     const parsedMax = Number(body.maxClips);
     const maxClips =
-      Number.isFinite(parsedMax) && parsedMax > 0
-        ? Math.max(1, Math.min(VIDEO_DIRECTOR_MAX_CLIPS, Math.round(parsedMax)))
-        : VIDEO_DIRECTOR_DEFAULT_MAX_CLIPS;
+      aiVideoRatioPct !== null && aiVideoRatioPct <= 0
+        ? 0
+        : Number.isFinite(parsedMax) && parsedMax > 0
+          ? Math.max(1, Math.min(VIDEO_DIRECTOR_MAX_CLIPS, Math.round(parsedMax)))
+          : VIDEO_DIRECTOR_DEFAULT_MAX_CLIPS;
     const parsedDur = Number(body.defaultDurationSec);
     const defaultDurationSec =
       Number.isFinite(parsedDur) && parsedDur > 0
@@ -31308,12 +31404,23 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       defaultDurationSec,
       eraAnchor,
       focusNote,
+      aiVideoRatioPct,
     };
   };
 
   app.post('/api/video-director/select', (req: Request, res: Response) => {
     try {
       const parsed = parseVideoDirectorBody(req.body);
+      if (parsed.aiVideoRatioPct !== null && parsed.aiVideoRatioPct <= 0) {
+        res.json({
+          ok: true,
+          blockedByZeroRatio: true,
+          selectedScenes: [],
+          totalScenes: parsed.scenes.length,
+          maxClips: 0,
+        });
+        return;
+      }
       const selectedScenes = selectGoldenVideoScenes(
         parsed.scenes,
         parsed.maxClips,
@@ -31373,6 +31480,16 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
   app.post('/api/video-director/generate-jobs', async (req: Request, res: Response) => {
     try {
       const parsed = parseVideoDirectorBody(req.body);
+      if (parsed.aiVideoRatioPct !== null && parsed.aiVideoRatioPct <= 0) {
+        res.json({
+          ok: true,
+          blockedByZeroRatio: true,
+          jobs: [],
+          selectedScenes: [],
+          modelUsed: 'blocked_zero_ratio',
+        });
+        return;
+      }
       if (!parsed.projectTitle) {
         res.status(400).json({ error: 'Proje başlığı / belgesel konusu zorunludur.' });
         return;

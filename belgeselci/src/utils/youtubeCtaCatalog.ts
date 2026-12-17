@@ -8,391 +8,497 @@ export interface YoutubeCtaVariantMeta {
   id: YoutubeCtaVariantId;
   label: string;
   shortLabel: string;
-  badge: string;
-  defaultTitle: string;
-  defaultSubtitle: string;
+  description: string;
   defaultAnchor: YoutubeCtaAnchor;
   defaultDurationSec: number;
+  defaultScale: number;
+  defaultTitle: string;
+  defaultSubtitle: string;
   accentHex: string;
-  supportsEditableQuestion?: boolean;
 }
-
-export interface YoutubeCtaAnchorMeta {
-  id: YoutubeCtaAnchor;
-  label: string;
-  shortLabel: string;
-  xPercent: number;
-  yPercent: number;
-}
-
-export const YOUTUBE_CTA_MIN_DURATION_SEC = 3;
-export const YOUTUBE_CTA_MAX_DURATION_SEC = 15;
-export const YOUTUBE_CTA_DEFAULT_DURATION_SEC = 6;
-export const YOUTUBE_CTA_MIN_CUSTOM_PERCENT = 8;
-export const YOUTUBE_CTA_MAX_CUSTOM_PERCENT = 92;
-export const YOUTUBE_CTA_MIN_SCALE = 0.75;
-export const YOUTUBE_CTA_MAX_SCALE = 1.25;
-export const YOUTUBE_CTA_DEFAULT_SCALE = 1.0;
 
 export const YOUTUBE_CTA_VARIANTS: readonly YoutubeCtaVariantMeta[] = [
   {
     id: 'subscribe_bell',
-    label: '🔔 Abone Ol & Bildirim (Zarif Hap)',
-    shortLabel: 'Abone Ol & Zil',
-    badge: 'ABONE OL',
-    defaultTitle: 'Sümer Kronikleri',
-    defaultSubtitle: 'Abone Ol & Zili Aç',
+    label: '🔔 Abone Ol + Zil (Kırmızı-Beyaz Hareketli)',
+    shortLabel: 'Abone + Zil',
+    description:
+      'İmleçli kırmızı-beyaz Abone Ol tıklaması ve dalgalanan bildirim zili animasyonu.',
     defaultAnchor: 'bottom_right',
-    defaultDurationSec: 6,
-    accentHex: '#dc2626',
+    defaultDurationSec: 6.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Belgesel Kanalı',
+    defaultSubtitle: 'Yeni belgeseller için abone olun',
+    accentHex: '#FF0033',
   },
   {
     id: 'like_support',
-    label: '👍 Beğen & Destek Ol (Minimal Kart)',
-    shortLabel: 'Beğen & Destek',
-    badge: 'BEĞEN',
-    defaultTitle: 'Belgeseli Beğendiyseniz Destek Olun',
-    defaultSubtitle: 'Beğenerek yeni araştırmalara güç verin',
+    label: '👍 Beğeni & Destek Kartı',
+    shortLabel: 'Beğeni Desteği',
+    description:
+      'İmleçle tıklanan, beyazdan YouTube kırmızısına dönen zarif beğeni ve destek kartı.',
     defaultAnchor: 'bottom_left',
-    defaultDurationSec: 6,
-    accentHex: '#d97706',
+    defaultDurationSec: 5.5,
+    defaultScale: 1.0,
+    defaultTitle: 'Bu Belgeseli Beğendiniz mi?',
+    defaultSubtitle: 'Beğenerek daha fazla kişiye ulaşmasına destek olun',
+    accentHex: '#FF0033',
   },
   {
     id: 'comment_question',
-    label: '💬 Yorum / Merak Sorusu (Etkileşim Kartı)',
+    label: '💬 Yorumlarda Buluşalım (Soru Kartı)',
     shortLabel: 'Yorum Sorusu',
-    badge: 'YORUM',
-    defaultTitle: 'Sizce bu gizemin ardında ne var?',
-    defaultSubtitle: 'Düşüncenizi yorumlarda paylaşın.',
+    description:
+      'İzleyiciyi tartışmaya çağıran kırmızı-beyaz vurgulu hareketli soru ve yorum kartı.',
     defaultAnchor: 'bottom_center',
-    defaultDurationSec: 7,
-    accentHex: '#2563eb',
-    supportsEditableQuestion: true,
+    defaultDurationSec: 7.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Sizce bu olayın asıl sebebi neydi?',
+    defaultSubtitle: 'Düşüncelerinizi aşağıda yorumlarda paylaşın',
+    accentHex: '#FF0033',
   },
   {
     id: 'triple_engage',
-    label: '✨ Abone Ol + Beğen + Zil (Üçlü Bar)',
-    shortLabel: 'Üçlü Bar',
-    badge: 'DESTEK',
-    defaultTitle: 'Sümer Kronikleri',
-    defaultSubtitle: 'Beğen · Abone Ol · Bildirimleri Aç',
+    label: '✨ Üçlü Etkileşim (Beğen + Abone + Zil)',
+    shortLabel: 'Üçlü Etkileşim',
+    description:
+      'İmlecin sırayla Beğen, Abone Ol ve Zil butonlarına tıkladığı tam kırmızı-beyaz bar.',
     defaultAnchor: 'bottom_center',
     defaultDurationSec: 6.5,
-    accentHex: '#dc2626',
+    defaultScale: 1.0,
+    defaultTitle: 'Belgesel Kanalı',
+    defaultSubtitle: 'Beğen · Abone Ol · Bildirimleri Aç',
+    accentHex: '#FF0033',
   },
   {
     id: 'archive_series',
-    label: '📺 Seri & Yeni Bölümler (Belgesel Şeridi)',
-    shortLabel: 'Belgesel Şeridi',
-    badge: 'YENİ BÖLÜM',
-    defaultTitle: 'Yeni Belgeselleri Kaçırmamak İçin Abone Olun',
-    defaultSubtitle: 'Arşivden yeni keşifler her hafta yayında',
-    defaultAnchor: 'top_right',
-    defaultDurationSec: 6.5,
-    accentHex: '#b45309',
+    label: '📺 Belgesel Serisi / Arşiv Kartı',
+    shortLabel: 'Seri Kartı',
+    description:
+      'Bölüm arası veya uzun anlatım için hareketli kırmızı-beyaz seri takip ve zil kartı.',
+    defaultAnchor: 'bottom_left',
+    defaultDurationSec: 6.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Belgesel Serisinin Devamını Kaçırmayın',
+    defaultSubtitle: 'Yeni bölümler için abone olun ve bildirimleri açın',
+    accentHex: '#FF0033',
   },
   {
     id: 'minimal_badge',
-    label: '🏛️ Minimal Kanal Rozeti (Şeffaf Cam)',
+    label: '🏛️ Minimal Köşe Kanal Rozeti',
     shortLabel: 'Minimal Rozet',
-    badge: 'KANAL',
-    defaultTitle: 'Sümer Kronikleri',
-    defaultSubtitle: 'Abone Ol',
-    defaultAnchor: 'top_left',
-    defaultDurationSec: 5.5,
-    accentHex: '#f59e0b',
+    description:
+      'Sahneleri kapatmayan, tek tıklamalı kırmızı-beyaz kompakt kanal takip rozeti.',
+    defaultAnchor: 'top_right',
+    defaultDurationSec: 5.0,
+    defaultScale: 0.9,
+    defaultTitle: 'Belgesel Kanalı',
+    defaultSubtitle: 'ABONE OL',
+    accentHex: '#FF0033',
+  },
+  {
+    id: 'subscribe_like_pair',
+    label: '❤️ Abone Ol + Beğen (Kırmızı-Beyaz İkili)',
+    shortLabel: 'Abone + Beğen',
+    description:
+      'İmlecin önce Abone Ol, ardından Beğen butonuna bastığı yüksek kontrastlı ikili bar.',
+    defaultAnchor: 'bottom_right',
+    defaultDurationSec: 6.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Belgesel Kanalı',
+    defaultSubtitle: 'Destek olmak için Abone Ol ve Beğen',
+    accentHex: '#FF0033',
+  },
+  {
+    id: 'like_comment_pair',
+    label: '💬 Beğen + Yorum Yap (İkili Etkileşim)',
+    shortLabel: 'Beğen + Yorum',
+    description:
+      'Anlatım ortasında izleyiciyi beğeni ve yoruma davet eden hareketli ikili kart.',
+    defaultAnchor: 'bottom_left',
+    defaultDurationSec: 6.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Videoyu Beğenip Yorumunuzu Yazın',
+    defaultSubtitle: 'Görüşleriniz bir sonraki belgesele yön verir',
+    accentHex: '#FF0033',
+  },
+  {
+    id: 'hype_subscribe_bar',
+    label: '🔥 Hype + Abone Ol + Beğen (Algoritma Barı)',
+    shortLabel: 'Hype + Abone',
+    description:
+      'YouTube Hype parıltısı, Abone Ol ve Beğen tıklamalarını birleştiren algoritma barı.',
+    defaultAnchor: 'bottom_center',
+    defaultDurationSec: 6.5,
+    defaultScale: 1.0,
+    defaultTitle: 'Belgesel Kanalı',
+    defaultSubtitle: 'Hype · Abone Ol · Beğen',
+    accentHex: '#FF0033',
+  },
+  {
+    id: 'share_save_card',
+    label: '🔖 Paylaş & Kaydet (Arşiv Kartı)',
+    shortLabel: 'Paylaş & Kaydet',
+    description:
+      'İzleyiciye belgeseli arşivlemesi ve paylaşması için kırmızı-beyaz hareketli kart.',
+    defaultAnchor: 'bottom_right',
+    defaultDurationSec: 6.0,
+    defaultScale: 1.0,
+    defaultTitle: 'Bu Belgeseli Kaydet ve Paylaş',
+    defaultSubtitle: 'Sonra tekrar izlemek ve sevdiklerinize göndermek için',
+    accentHex: '#FF0033',
   },
 ] as const;
 
-export const YOUTUBE_CTA_VARIANT_IDS: readonly YoutubeCtaVariantId[] = YOUTUBE_CTA_VARIANTS.map(
-  (item) => item.id,
+export const YOUTUBE_CTA_VARIANT_IDS: ReadonlySet<YoutubeCtaVariantId> = new Set(
+  YOUTUBE_CTA_VARIANTS.map((v) => v.id)
 );
 
-export const YOUTUBE_CTA_GRID_ANCHORS: readonly YoutubeCtaAnchorMeta[] = [
-  { id: 'top_left', label: 'Sol Üst', shortLabel: 'Sol Üst', xPercent: 16, yPercent: 12 },
-  { id: 'top_center', label: 'Üst Orta', shortLabel: 'Üst Orta', xPercent: 50, yPercent: 12 },
-  { id: 'top_right', label: 'Sağ Üst', shortLabel: 'Sağ Üst', xPercent: 84, yPercent: 12 },
-  { id: 'middle_left', label: 'Sol Orta', shortLabel: 'Sol Orta', xPercent: 16, yPercent: 50 },
-  { id: 'center', label: 'Orta', shortLabel: 'Orta', xPercent: 50, yPercent: 50 },
-  { id: 'middle_right', label: 'Sağ Orta', shortLabel: 'Sağ Orta', xPercent: 84, yPercent: 50 },
-  { id: 'bottom_left', label: 'Sol Alt', shortLabel: 'Sol Alt', xPercent: 16, yPercent: 86 },
-  { id: 'bottom_center', label: 'Alt Orta', shortLabel: 'Alt Orta', xPercent: 50, yPercent: 86 },
-  { id: 'bottom_right', label: 'Sağ Alt', shortLabel: 'Sağ Alt', xPercent: 84, yPercent: 86 },
+export const YOUTUBE_CTA_GRID_ANCHORS: readonly {
+  anchor: Exclude<YoutubeCtaAnchor, 'custom'>;
+  label: string;
+  shortLabel: string;
+  row: 0 | 1 | 2;
+  col: 0 | 1 | 2;
+}[] = [
+  { anchor: 'top_left', label: 'Sol Üst', shortLabel: '↖ Sol Üst', row: 0, col: 0 },
+  { anchor: 'top_center', label: 'Orta Üst', shortLabel: '↑ Orta Üst', row: 0, col: 1 },
+  { anchor: 'top_right', label: 'Sağ Üst', shortLabel: '↗ Sağ Üst', row: 0, col: 2 },
+  { anchor: 'middle_left', label: 'Sol Orta', shortLabel: '← Sol Orta', row: 1, col: 0 },
+  { anchor: 'center', label: 'Tam Orta', shortLabel: '◎ Merkez', row: 1, col: 1 },
+  { anchor: 'middle_right', label: 'Sağ Orta', shortLabel: '→ Sağ Orta', row: 1, col: 2 },
+  { anchor: 'bottom_left', label: 'Sol Alt', shortLabel: '↙ Sol Alt', row: 2, col: 0 },
+  { anchor: 'bottom_center', label: 'Orta Alt', shortLabel: '↓ Orta Alt', row: 2, col: 1 },
+  { anchor: 'bottom_right', label: 'Sağ Alt', shortLabel: '↘ Sağ Alt', row: 2, col: 2 },
 ] as const;
 
-export const YOUTUBE_CTA_ANCHOR_IDS: readonly YoutubeCtaAnchor[] = [
-  ...YOUTUBE_CTA_GRID_ANCHORS.map((item) => item.id),
+export const YOUTUBE_CTA_ANCHOR_SET: ReadonlySet<YoutubeCtaAnchor> = new Set<YoutubeCtaAnchor>([
+  'top_left',
+  'top_center',
+  'top_right',
+  'middle_left',
+  'center',
+  'middle_right',
+  'bottom_left',
+  'bottom_center',
+  'bottom_right',
   'custom',
-];
+]);
 
-export function isValidYoutubeCtaVariantId(value: unknown): value is YoutubeCtaVariantId {
-  return typeof value === 'string' && (YOUTUBE_CTA_VARIANT_IDS as readonly string[]).includes(value);
+export const YOUTUBE_CTA_MIN_DURATION_SEC = 3.0;
+export const YOUTUBE_CTA_MAX_DURATION_SEC = 15.0;
+export const YOUTUBE_CTA_MIN_SCALE = 0.75;
+export const YOUTUBE_CTA_MAX_SCALE = 1.25;
+export const YOUTUBE_CTA_MIN_CUSTOM_PERCENT = 8;
+export const YOUTUBE_CTA_MAX_CUSTOM_PERCENT = 92;
+
+export function getYoutubeCtaVariantMeta(variantId?: string | null): YoutubeCtaVariantMeta {
+  const key = String(variantId || '').trim().toLowerCase();
+  const found = YOUTUBE_CTA_VARIANTS.find((v) => v.id === key);
+  return found ?? YOUTUBE_CTA_VARIANTS[0];
 }
 
-export function isValidYoutubeCtaAnchor(value: unknown): value is YoutubeCtaAnchor {
-  return typeof value === 'string' && (YOUTUBE_CTA_ANCHOR_IDS as readonly string[]).includes(value);
+export function getYoutubeCtaAnchorLabel(anchor?: string | null): string {
+  if (anchor === 'custom') return 'Özel Konum (X/Y %)';
+  const found = YOUTUBE_CTA_GRID_ANCHORS.find((a) => a.anchor === anchor);
+  return found?.label ?? 'Sağ Alt';
 }
 
-export function getYoutubeCtaVariantMeta(variantId: YoutubeCtaVariantId | string | undefined): YoutubeCtaVariantMeta {
-  if (variantId && isValidYoutubeCtaVariantId(variantId)) {
-    const found = YOUTUBE_CTA_VARIANTS.find((item) => item.id === variantId);
-    if (found) return found;
-  }
-  return YOUTUBE_CTA_VARIANTS[0];
+export function clampCtaDurationSec(value: unknown, fallback = 6.0): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(YOUTUBE_CTA_MIN_DURATION_SEC, Math.min(YOUTUBE_CTA_MAX_DURATION_SEC, n)) * 10) / 10;
 }
 
-export function getYoutubeCtaAnchorLabel(anchor: YoutubeCtaAnchor | string | undefined): string {
-  if (anchor === 'custom') return '🎯 Özel Koordinat';
-  const found = YOUTUBE_CTA_GRID_ANCHORS.find((item) => item.id === anchor);
-  return found ? found.label : 'Sağ Alt';
-}
-
-export function clampCtaDurationSec(value: unknown, fallback = YOUTUBE_CTA_DEFAULT_DURATION_SEC): number {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Number(
-    Math.min(YOUTUBE_CTA_MAX_DURATION_SEC, Math.max(YOUTUBE_CTA_MIN_DURATION_SEC, num)).toFixed(2),
-  );
+export function clampCtaScale(value: unknown, fallback = 1.0): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(Math.max(YOUTUBE_CTA_MIN_SCALE, Math.min(YOUTUBE_CTA_MAX_SCALE, n)) * 100) / 100;
 }
 
 export function clampCtaCustomPercent(value: unknown, fallback = 50): number {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Number(
-    Math.min(YOUTUBE_CTA_MAX_CUSTOM_PERCENT, Math.max(YOUTUBE_CTA_MIN_CUSTOM_PERCENT, num)).toFixed(1),
-  );
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.round(
+    Math.max(YOUTUBE_CTA_MIN_CUSTOM_PERCENT, Math.min(YOUTUBE_CTA_MAX_CUSTOM_PERCENT, n)) * 10
+  ) / 10;
 }
 
-export function clampCtaScale(value: unknown, fallback = YOUTUBE_CTA_DEFAULT_SCALE): number {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num)) return fallback;
-  return Number(Math.min(YOUTUBE_CTA_MAX_SCALE, Math.max(YOUTUBE_CTA_MIN_SCALE, num)).toFixed(2));
-}
-
-export function clampCtaStartSec(value: unknown, fallback = 0): number {
-  const num = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(num) || num < 0) return Math.max(0, fallback);
-  return Number(num.toFixed(2));
-}
-
+/**
+ * Formats seconds as MM:SS (or HH:MM:SS if >= 1 hour).
+ */
 export function formatCtaTimecode(sec: number): string {
-  const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
-  const hours = Math.floor(safe / 3600);
+  const safe = Number.isFinite(sec) ? Math.max(0, Math.round(sec)) : 0;
+  const hrs = Math.floor(safe / 3600);
   const mins = Math.floor((safe % 3600) / 60);
   const secs = safe % 60;
-  if (hours > 0) {
-    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+/**
+ * Parses flexible Turkish/broadcast timecodes into seconds:
+ * - "20:00" -> 1200
+ * - "01:02:30" -> 3750
+ * - "45" or "45.5" -> 45 / 45.5
+ * Returns null if invalid or negative.
+ */
 export function parseCtaTimecodeToSeconds(raw: string): number | null {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return null;
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-    const val = Number(trimmed);
-    return Number.isFinite(val) && val >= 0 ? Number(val.toFixed(2)) : null;
+  const text = String(raw || '').trim();
+  if (!text) return null;
+
+  if (/^\d+(?:[.,]\d+)?$/.test(text)) {
+    const val = Number(text.replace(',', '.'));
+    return Number.isFinite(val) && val >= 0 ? Math.round(val * 100) / 100 : null;
   }
-  const parts = trimmed.split(':').map((p) => p.trim());
+
+  const parts = text.split(':').map((p) => p.trim());
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  const nums = parts.map((p) => Number(p.replace(',', '.')));
+  if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+
   if (parts.length === 2) {
-    const m = Number(parts[0]);
-    const s = Number(parts[1]);
-    if (Number.isFinite(m) && Number.isFinite(s) && m >= 0 && s >= 0 && s < 60) {
-      return Number((m * 60 + s).toFixed(2));
-    }
+    const [mins, secs] = nums;
+    if (secs >= 60) return null;
+    return Math.round((mins * 60 + secs) * 100) / 100;
   }
-  if (parts.length === 3) {
-    const h = Number(parts[0]);
-    const m = Number(parts[1]);
-    const s = Number(parts[2]);
-    if (
-      Number.isFinite(h) &&
-      Number.isFinite(m) &&
-      Number.isFinite(s) &&
-      h >= 0 &&
-      m >= 0 &&
-      m < 60 &&
-      s >= 0 &&
-      s < 60
-    ) {
-      return Number((h * 3600 + m * 60 + s).toFixed(2));
-    }
-  }
-  return null;
+
+  const [hrs, mins, secs] = nums;
+  if (mins >= 60 || secs >= 60) return null;
+  return Math.round((hrs * 3600 + mins * 60 + secs) * 100) / 100;
 }
 
-export function normalizeYoutubeCtaPlacement(
+/**
+ * v5.2.5: Computes the guaranteed append-last startSec for a newly added YouTube CTA placement.
+ * - If existingPlacements is non-empty: ALWAYS returns `maxExistingStartSec + 1` (clamped safely
+ *   to `totalDurationSec - 1` when `totalDurationSec > 2`), so e.g. if the last CTA is at 25:00
+ *   (1500s), the new CTA starts at 25:01 (1501s) and lands strictly at the end of the list.
+ * - If existingPlacements is empty: uses `fallbackSec` (if finite & >= 0) or a safe default
+ *   (`Math.min(120, Math.round(totalDurationSec * 0.2))`).
+ */
+export function computeNextYoutubeCtaStartSec(
+  existingPlacements: ReadonlyArray<Pick<YoutubeCtaPlacement, 'startSec'>>,
+  totalDurationSec: number,
+  fallbackSec?: number
+): number {
+  const safeTotal =
+    Number.isFinite(totalDurationSec) && totalDurationSec > 0 ? totalDurationSec : 0;
+  const maxValidSec = safeTotal > 2 ? Math.max(0, safeTotal - 1) : Number.POSITIVE_INFINITY;
+
+  const validStarts = (Array.isArray(existingPlacements) ? existingPlacements : [])
+    .map((p) => Number(p?.startSec))
+    .filter((s) => Number.isFinite(s) && s >= 0);
+
+  if (validStarts.length > 0) {
+    const maxExistingStartSec = Math.max(...validStarts);
+    const nextStart = maxExistingStartSec + 1;
+    return Math.round(Math.min(maxValidSec, nextStart) * 100) / 100;
+  }
+
+  const base =
+    typeof fallbackSec === 'number' && Number.isFinite(fallbackSec) && fallbackSec >= 0
+      ? fallbackSec
+      : safeTotal > 0
+        ? Math.min(120, Math.round(safeTotal * 0.2))
+        : 60;
+
+  return Math.round(Math.min(maxValidSec, Math.max(0, base)) * 100) / 100;
+}
+
+export function normalizeYoutubeCtaPlacements(
   raw: unknown,
-  fallbackIndex = 0,
-): YoutubeCtaPlacement | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const obj = raw as Record<string, unknown>;
-  const variantId: YoutubeCtaVariantId = isValidYoutubeCtaVariantId(obj.variantId)
-    ? obj.variantId
-    : 'subscribe_bell';
-  const variantMeta = getYoutubeCtaVariantMeta(variantId);
-  const anchor: YoutubeCtaAnchor = isValidYoutubeCtaAnchor(obj.anchor)
-    ? obj.anchor
-    : variantMeta.defaultAnchor;
-  const id =
-    typeof obj.id === 'string' && obj.id.trim().length > 0
-      ? obj.id.trim()
-      : `cta_${Date.now()}_${fallbackIndex + 1}`;
-  const label =
-    typeof obj.label === 'string' && obj.label.trim().length > 0
-      ? obj.label.trim().slice(0, 80)
-      : undefined;
-  const customTitle =
-    typeof obj.customTitle === 'string' && obj.customTitle.trim().length > 0
-      ? obj.customTitle.trim().slice(0, 120)
-      : undefined;
-  const customSubtitle =
-    typeof obj.customSubtitle === 'string' && obj.customSubtitle.trim().length > 0
-      ? obj.customSubtitle.trim().slice(0, 140)
-      : undefined;
-
-  const normalized: YoutubeCtaPlacement = {
-    id,
-    variantId,
-    startSec: clampCtaStartSec(obj.startSec, 0),
-    durationSec: clampCtaDurationSec(obj.durationSec, variantMeta.defaultDurationSec),
-    anchor,
-    scale: clampCtaScale(obj.scale, YOUTUBE_CTA_DEFAULT_SCALE),
-    playClickSfx: obj.playClickSfx === false ? false : true,
-  };
-
-  if (label) normalized.label = label;
-  if (customTitle) normalized.customTitle = customTitle;
-  if (customSubtitle) normalized.customSubtitle = customSubtitle;
-  if (anchor === 'custom') {
-    normalized.customXPercent = clampCtaCustomPercent(obj.customXPercent, 80);
-    normalized.customYPercent = clampCtaCustomPercent(obj.customYPercent, 84);
-  }
-  return normalized;
-}
-
-export function normalizeYoutubeCtaPlacements(raw: unknown): YoutubeCtaPlacement[] {
+  maxTimelineSec?: number
+): YoutubeCtaPlacement[] {
   if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
   const out: YoutubeCtaPlacement[] = [];
-  raw.forEach((item, idx) => {
-    const normalized = normalizeYoutubeCtaPlacement(item, idx);
-    if (!normalized) return;
-    let uniqueId = normalized.id;
-    let suffix = 2;
-    while (seen.has(uniqueId)) {
-      uniqueId = `${normalized.id}_${suffix++}`;
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+
+    const rawVariant = String(obj.variantId || '').trim().toLowerCase() as YoutubeCtaVariantId;
+    const variantMeta = YOUTUBE_CTA_VARIANT_IDS.has(rawVariant)
+      ? getYoutubeCtaVariantMeta(rawVariant)
+      : YOUTUBE_CTA_VARIANTS[0];
+
+    const rawStart = Number(obj.startSec);
+    if (!Number.isFinite(rawStart) || rawStart < 0) continue;
+    let startSec = Math.round(rawStart * 100) / 100;
+    if (typeof maxTimelineSec === 'number' && Number.isFinite(maxTimelineSec) && maxTimelineSec > 5) {
+      startSec = Math.min(startSec, Math.max(0, maxTimelineSec - 1));
     }
-    seen.add(uniqueId);
-    out.push({ ...normalized, id: uniqueId });
-  });
-  return out.sort((a, b) => a.startSec - b.startSec);
+
+    const durationSec = clampCtaDurationSec(obj.durationSec, variantMeta.defaultDurationSec);
+    const rawAnchor = String(obj.anchor || '').trim().toLowerCase() as YoutubeCtaAnchor;
+    const anchor: YoutubeCtaAnchor = YOUTUBE_CTA_ANCHOR_SET.has(rawAnchor)
+      ? rawAnchor
+      : variantMeta.defaultAnchor;
+
+    const scale = clampCtaScale(obj.scale, variantMeta.defaultScale);
+    const customTitle =
+      typeof obj.customTitle === 'string' && obj.customTitle.trim()
+        ? obj.customTitle.trim().slice(0, 90)
+        : undefined;
+    const customSubtitle =
+      typeof obj.customSubtitle === 'string' && obj.customSubtitle.trim()
+        ? obj.customSubtitle.trim().slice(0, 120)
+        : undefined;
+
+    let id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 64)
+        : `cta_${i + 1}_${Math.round(startSec * 10)}`;
+    if (seenIds.has(id)) {
+      id = `${id}_${i + 1}`;
+    }
+    seenIds.add(id);
+
+    const normalized: YoutubeCtaPlacement = {
+      id,
+      variantId: variantMeta.id,
+      startSec,
+      durationSec,
+      anchor,
+      scale,
+      ...(anchor === 'custom'
+        ? {
+            customXPercent: clampCtaCustomPercent(obj.customXPercent, 80),
+            customYPercent: clampCtaCustomPercent(obj.customYPercent, 84),
+          }
+        : {}),
+      ...(customTitle ? { customTitle } : {}),
+      ...(customSubtitle ? { customSubtitle } : {}),
+    };
+    out.push(normalized);
+  }
+
+  out.sort((a, b) => a.startSec - b.startSec || a.id.localeCompare(b.id));
+  return out;
 }
 
 export function createDefaultYoutubeCtaPlacement(
   startSec: number,
-  variantId: YoutubeCtaVariantId = 'subscribe_bell',
+  variantId: YoutubeCtaVariantId = 'subscribe_bell'
 ): YoutubeCtaPlacement {
   const meta = getYoutubeCtaVariantMeta(variantId);
+  const safeStart = Number.isFinite(startSec) ? Math.max(0, Math.round(startSec * 100) / 100) : 60;
   return {
     id: `cta_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     variantId: meta.id,
-    startSec: clampCtaStartSec(startSec, 0),
+    startSec: safeStart,
     durationSec: meta.defaultDurationSec,
     anchor: meta.defaultAnchor,
-    scale: YOUTUBE_CTA_DEFAULT_SCALE,
-    playClickSfx: true,
+    scale: meta.defaultScale,
   };
 }
 
+/**
+ * Returns active placements whose [startSec, startSec + durationSec] window covers `currentTimeSec`.
+ */
 export function getActiveYoutubeCtaPlacementsAtTime(
-  placements: readonly YoutubeCtaPlacement[] | null | undefined,
-  currentSec: number,
+  placements: readonly YoutubeCtaPlacement[],
+  currentTimeSec: number
 ): YoutubeCtaPlacement[] {
-  if (!Array.isArray(placements) || placements.length === 0) return [];
-  const t = Number.isFinite(currentSec) ? currentSec : 0;
-  return placements.filter((item) => {
-    const start = clampCtaStartSec(item.startSec, 0);
-    const dur = clampCtaDurationSec(item.durationSec, YOUTUBE_CTA_DEFAULT_DURATION_SEC);
-    return t >= start && t <= start + dur;
-  });
+  if (!Array.isArray(placements) || placements.length === 0 || !Number.isFinite(currentTimeSec)) {
+    return [];
+  }
+  return placements.filter(
+    (p) => currentTimeSec >= p.startSec && currentTimeSec <= p.startSec + p.durationSec
+  );
 }
 
-export interface YoutubeCtaPreviewPositionStyle {
+/**
+ * Computes CSS positioning styles (1:1 matching Python FFmpeg anchor layout on 1920x1080)
+ * for rendering a live YouTube CTA card inside the 16:9 preview stage.
+ */
+export function resolveYoutubeCtaPreviewPosition(placement: YoutubeCtaPlacement): {
   left?: string;
   right?: string;
   top?: string;
   bottom?: string;
   transform: string;
   transformOrigin: string;
-}
-
-/**
- * Broadcast-safe 16:9 CSS placement matching render_v2.resolve_youtube_cta_overlay_coords
- * (48px safe margin on 1920x1080 ≈ 2.5% horizontal, 4.44% vertical).
- */
-export function resolveYoutubeCtaPreviewPosition(
-  placement: Pick<YoutubeCtaPlacement, 'anchor' | 'customXPercent' | 'customYPercent' | 'scale'>,
-): YoutubeCtaPreviewPositionStyle {
-  const safeScale = clampCtaScale(placement.scale, 1.0);
-  const marginX = '3.2%';
-  const marginY = '4.8%';
-
+} {
+  const scale = clampCtaScale(placement.scale, 1.0);
   if (placement.anchor === 'custom') {
     const xPct = clampCtaCustomPercent(placement.customXPercent, 80);
     const yPct = clampCtaCustomPercent(placement.customYPercent, 84);
     return {
       left: `${xPct}%`,
       top: `${yPct}%`,
-      transform: `translate(-50%, -50%) scale(${safeScale})`,
+      transform: `translate(-50%, -50%) scale(${scale})`,
       transformOrigin: 'center center',
     };
   }
 
   switch (placement.anchor) {
     case 'top_left':
-      return { left: marginX, top: marginY, transform: `scale(${safeScale})`, transformOrigin: 'top left' };
+      return {
+        left: '4%',
+        top: '5%',
+        transform: `scale(${scale})`,
+        transformOrigin: 'top left',
+      };
     case 'top_center':
       return {
         left: '50%',
-        top: marginY,
-        transform: `translateX(-50%) scale(${safeScale})`,
+        top: '5%',
+        transform: `translateX(-50%) scale(${scale})`,
         transformOrigin: 'top center',
       };
     case 'top_right':
-      return { right: marginX, top: marginY, transform: `scale(${safeScale})`, transformOrigin: 'top right' };
+      return {
+        right: '4%',
+        top: '5%',
+        transform: `scale(${scale})`,
+        transformOrigin: 'top right',
+      };
     case 'middle_left':
       return {
-        left: marginX,
+        left: '4%',
         top: '50%',
-        transform: `translateY(-50%) scale(${safeScale})`,
+        transform: `translateY(-50%) scale(${scale})`,
         transformOrigin: 'center left',
       };
     case 'center':
       return {
         left: '50%',
         top: '50%',
-        transform: `translate(-50%, -50%) scale(${safeScale})`,
+        transform: `translate(-50%, -50%) scale(${scale})`,
         transformOrigin: 'center center',
       };
     case 'middle_right':
       return {
-        right: marginX,
+        right: '4%',
         top: '50%',
-        transform: `translateY(-50%) scale(${safeScale})`,
+        transform: `translateY(-50%) scale(${scale})`,
         transformOrigin: 'center right',
       };
     case 'bottom_left':
-      return { left: marginX, bottom: marginY, transform: `scale(${safeScale})`, transformOrigin: 'bottom left' };
+      return {
+        left: '4%',
+        bottom: '8%',
+        transform: `scale(${scale})`,
+        transformOrigin: 'bottom left',
+      };
     case 'bottom_center':
       return {
         left: '50%',
-        bottom: marginY,
-        transform: `translateX(-50%) scale(${safeScale})`,
+        bottom: '8%',
+        transform: `translateX(-50%) scale(${scale})`,
         transformOrigin: 'bottom center',
       };
     case 'bottom_right':
     default:
-      return { right: marginX, bottom: marginY, transform: `scale(${safeScale})`, transformOrigin: 'bottom right' };
+      return {
+        right: '4%',
+        bottom: '8%',
+        transform: `scale(${scale})`,
+        transformOrigin: 'bottom right',
+      };
   }
 }

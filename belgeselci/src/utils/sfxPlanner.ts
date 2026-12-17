@@ -383,12 +383,12 @@ export function generateAutoSfxTrack(
         label: `Fosforlu Vurgu (#${sc.orderNumber})`,
         priority: 2,
       });
-    } else if (tpl === 'route_map') {
+    } else if (tpl === 'route_map' || tpl === 'empire_map') {
       primaryCandidates.push({
         atSec: round2(Math.max(0, sc.startSec + 0.4)),
         file: 'map_chime.wav',
         volumeDb: resolveDb('map_chime.wav', baseDb),
-        label: `Harita Rotası (#${sc.orderNumber})`,
+        label: `${tpl === 'empire_map' ? 'Tarihsel Harita' : 'Harita Rotası'} (#${sc.orderNumber})`,
         priority: 2,
       });
     } else if (tpl === 'data_chart' || tpl === 'timeline_bar') {

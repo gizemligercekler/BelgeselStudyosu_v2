@@ -1,0 +1,964 @@
+<!DOCTYPE html>
+<html lang="tr" data-cinema-v6="1" data-template="empire_map">
+<head>
+<meta charset="UTF-8" />
+<title>Empire Map v5.2.5 — BelgeselStudyosu v2</title>
+<link rel="stylesheet" href="../cinema_v5/cinema_v5_kit.css" />
+<script src="../cinema_v5/cinema_v5_runtime.js"></script>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: var(--theme-bg, #070C16);
+    color: var(--theme-ink, #F3F6FB);
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: radial-gradient(ellipse 88% 82% at 50% 50%, var(--theme-surface, #132238) 0%, var(--theme-bg, #060B14) 100%);
+  }
+
+  /* Nearly full-screen (94.5% width x 93.3% height) flat 2D cartographic viewport */
+  .map-viewport {
+    position: absolute;
+    left: 52px;
+    top: 36px;
+    width: 1816px;
+    height: 1008px;
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1.5px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 52%, transparent);
+    background: linear-gradient(155deg, #0D1C30 0%, #091525 52%, #07101D 100%);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  }
+
+  .map-viewport::after {
+    content: "";
+    position: absolute;
+    inset: 8px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 22%, transparent);
+    pointer-events: none;
+    z-index: 18;
+  }
+
+  .map-camera {
+    position: absolute;
+    inset: 0;
+    width: 1816px;
+    height: 1008px;
+    transform-origin: 908px 504px;
+    will-change: transform;
+  }
+
+  #empireSvg {
+    position: absolute;
+    inset: 0;
+    width: 1816px;
+    height: 1008px;
+    display: block;
+  }
+
+  #labelsOverlay {
+    position: absolute;
+    inset: 0;
+    width: 1816px;
+    height: 1008px;
+    pointer-events: none;
+    z-index: 12;
+  }
+
+  .sea-label {
+    position: absolute;
+    transform: translate3d(-50%, -50%, 0);
+    font-family: Georgia, "Times New Roman", serif;
+    font-style: italic;
+    font-size: 23px;
+    font-weight: 600;
+    letter-spacing: 0.34em;
+    text-transform: uppercase;
+    color: rgba(154, 198, 232, 0.44);
+    text-shadow: 0 2px 10px rgba(3, 8, 16, 0.85);
+    white-space: nowrap;
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+
+  .region-title-badge {
+    position: absolute;
+    transform: translate3d(-50%, -50%, 0);
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: color-mix(in srgb, var(--theme-ink, #F8F3E6) 92%, var(--theme-accent, #E7B247));
+    text-shadow: 0 3px 14px rgba(0, 0, 0, 0.92), 0 0 2px rgba(0, 0, 0, 0.95);
+    white-space: nowrap;
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+
+  .marker-anchor {
+    position: absolute;
+    left: 0;
+    top: 0;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .marker-card {
+    width: max-content;
+    max-width: 280px;
+    padding: 8px 15px 9px 15px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--theme-bg, #070C16) 92%, transparent);
+    border: 1.5px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 72%, transparent);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.72);
+    text-align: center;
+  }
+
+  .marker-name {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 1.2;
+    color: #FAF6EE;
+    white-space: normal;
+  }
+
+  .marker-sub {
+    margin-top: 3px;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--theme-accent, #EBB649);
+    white-space: normal;
+  }
+
+  /* Minimal corner HUD — never blocks the fullscreen map */
+  .hud-title {
+    position: absolute;
+    top: 24px;
+    left: 26px;
+    max-width: 560px;
+    padding: 13px 22px 15px 22px;
+    border-radius: 8px;
+    background: rgba(7, 12, 22, 0.86);
+    border: 1px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 46%, transparent);
+    border-left: 5px solid var(--theme-accent, #E2AA3B);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+    z-index: 24;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .hud-era {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: 0.22em;
+    text-transform: uppercase;
+    color: var(--theme-accent, #E7B247);
+    margin-bottom: 5px;
+  }
+
+  .hud-heading {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 30px;
+    font-weight: 700;
+    line-height: 1.18;
+    color: #FBF8F1;
+  }
+
+  .hud-legend {
+    position: absolute;
+    top: 24px;
+    right: 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px 18px;
+    border-radius: 8px;
+    background: rgba(7, 12, 22, 0.82);
+    border: 1px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 34%, transparent);
+    z-index: 24;
+    opacity: 0;
+    will-change: opacity, transform;
+  }
+
+  .legend-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 15px;
+    font-weight: 600;
+    color: #E7EDF5;
+    white-space: nowrap;
+  }
+
+  .legend-swatch {
+    width: 24px;
+    height: 4px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+
+  .hud-compass {
+    position: absolute;
+    right: 28px;
+    bottom: 28px;
+    width: 112px;
+    height: 112px;
+    z-index: 24;
+    opacity: 0;
+    will-change: opacity;
+  }
+
+  .hud-scale {
+    position: absolute;
+    left: 28px;
+    bottom: 28px;
+    padding: 9px 15px;
+    border-radius: 7px;
+    background: rgba(7, 12, 22, 0.82);
+    border: 1px solid color-mix(in srgb, var(--theme-accent, #E2AA3B) 32%, transparent);
+    z-index: 24;
+    opacity: 0;
+    will-change: opacity;
+  }
+
+  .scale-bar {
+    display: flex;
+    width: 180px;
+    height: 7px;
+    border: 1px solid rgba(236, 187, 84, 0.78);
+    margin-bottom: 5px;
+  }
+
+  .scale-seg-a { flex: 1; background: rgba(236, 187, 84, 0.85); }
+  .scale-seg-b { flex: 1; background: rgba(12, 20, 34, 0.85); }
+
+  .scale-ticks {
+    display: flex;
+    justify-content: space-between;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: rgba(234, 214, 174, 0.88);
+  }
+
+  .vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse 88% 84% at 50% 50%, transparent 56%, rgba(2, 6, 12, 0.66) 100%);
+    pointer-events: none;
+    z-index: 16;
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="map-viewport">
+    <div class="map-camera" id="mapCamera">
+      <svg id="empireSvg" viewBox="0 0 1816 1008" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="seaGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#112842" />
+            <stop offset="52%" stop-color="#0C1E33" />
+            <stop offset="100%" stop-color="#081526" />
+          </linearGradient>
+          <linearGradient id="landGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#352E24" />
+            <stop offset="50%" stop-color="#2B251D" />
+            <stop offset="100%" stop-color="#201C16" />
+          </linearGradient>
+          <linearGradient id="highlandGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+            <stop offset="0%" stop-color="#483D2D" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#2D261D" stop-opacity="0.12" />
+          </linearGradient>
+          <linearGradient id="borderGoldGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#F6CE70" />
+            <stop offset="50%" stop-color="#E2A434" />
+            <stop offset="100%" stop-color="#D96B38" />
+          </linearGradient>
+          <linearGradient id="routeAmberGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#FFF0B8" />
+            <stop offset="55%" stop-color="#F2B844" />
+            <stop offset="100%" stop-color="#E85A3C" />
+          </linearGradient>
+          <pattern id="topoHatch" width="28" height="28" patternUnits="userSpaceOnUse">
+            <path d="M0 14 Q7 11 14 14 T28 14" fill="none" stroke="rgba(232,199,134,0.06)" stroke-width="1" />
+            <path d="M0 28 Q7 25 14 28 T28 28" fill="none" stroke="rgba(232,199,134,0.045)" stroke-width="1" />
+          </pattern>
+        </defs>
+
+        <!-- Ocean base -->
+        <rect x="0" y="0" width="1816" height="1008" fill="url(#seaGrad)" />
+
+        <!-- Subtle latitude/longitude cartographic graticule -->
+        <g id="graticuleLayer"></g>
+
+        <!-- Landmasses & 2.5D depth shadow shelf (pure crisp 2D offset, 0px blur) -->
+        <g id="landShadowLayer" transform="translate(8, 10)" opacity="0.52"></g>
+        <g id="landLayer"></g>
+        <g id="reliefLayer"></g>
+        <g id="riversLayer"></g>
+
+        <!-- Slowly filling region zones & slowly drawing borders -->
+        <g id="regionsFillLayer"></g>
+        <g id="bordersLayer"></g>
+
+        <!-- Slowly drawing historical campaign / trade routes -->
+        <g id="routesLayer"></g>
+
+        <!-- Marker pins & pulsing rings -->
+        <g id="markersSvgLayer"></g>
+      </svg>
+
+      <div id="labelsOverlay"></div>
+    </div>
+
+    <div class="vignette"></div>
+
+    <!-- Minimal top-left title & era badge -->
+    <div class="hud-title" id="hudTitle">
+      <div class="hud-era" id="hudEra">ANTİK DOĞU AKDENİZ</div>
+      <div class="hud-heading" id="hudHeading">Bölgesel Yayılım ve Sınırlar</div>
+    </div>
+
+    <!-- Minimal top-right legend (auto-hidden when <= 1 border/route) -->
+    <div class="hud-legend" id="hudLegend"></div>
+
+    <!-- Minimal bottom-left scale bar -->
+    <div class="hud-scale" id="hudScale">
+      <div class="scale-bar">
+        <div class="scale-seg-a"></div>
+        <div class="scale-seg-b"></div>
+        <div class="scale-seg-a"></div>
+        <div class="scale-seg-b"></div>
+      </div>
+      <div class="scale-ticks">
+        <span>0</span>
+        <span id="scaleMid">250 km</span>
+        <span id="scaleMax">500 km</span>
+      </div>
+    </div>
+
+    <!-- Minimal bottom-right crisp 2D compass rose -->
+    <svg class="hud-compass" id="hudCompass" viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="60" cy="60" r="46" fill="rgba(7,12,22,0.82)" stroke="rgba(226,170,59,0.52)" stroke-width="1.5" />
+      <circle cx="60" cy="60" r="38" fill="none" stroke="rgba(226,170,59,0.24)" stroke-width="1" stroke-dasharray="3 4" />
+      <polygon points="60,16 67,56 60,50 53,56" fill="#EBB649" />
+      <polygon points="60,104 66,64 60,70 54,64" fill="rgba(235,182,73,0.42)" />
+      <polygon points="104,60 64,66 70,60 64,54" fill="rgba(235,182,73,0.52)" />
+      <polygon points="16,60 56,66 50,60 56,54" fill="rgba(235,182,73,0.52)" />
+      <circle cx="60" cy="60" r="5" fill="#0A1220" stroke="#EBB649" stroke-width="2" />
+      <text x="60" y="13" text-anchor="middle" font-family="Georgia,serif" font-size="13" font-weight="700" fill="#F6CE70">K</text>
+      <text x="60" y="116" text-anchor="middle" font-family="Georgia,serif" font-size="11" font-weight="700" fill="rgba(246,206,112,0.72)">G</text>
+      <text x="112" y="64" text-anchor="middle" font-family="Georgia,serif" font-size="11" font-weight="700" fill="rgba(246,206,112,0.72)">D</text>
+      <text x="8" y="64" text-anchor="middle" font-family="Georgia,serif" font-size="11" font-weight="700" fill="rgba(246,206,112,0.72)">B</text>
+    </svg>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const W = 1816;
+  const H = 1008;
+
+  const clamp01 = (v) => Math.max(0, Math.min(1, v));
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+  const easeInOutCubic = (t) => {
+    const x = clamp01(t);
+    return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+  };
+
+  function toPx(pt) {
+    // Supports either normalized [0..100, 0..100] or pixel [0..1816, 0..1008]
+    const rawX = Number(pt && (Array.isArray(pt) ? pt[0] : pt.x));
+    const rawY = Number(pt && (Array.isArray(pt) ? pt[1] : pt.y));
+    const x = Number.isFinite(rawX) ? (rawX <= 100 ? (rawX / 100) * W : rawX) : W * 0.5;
+    const y = Number.isFinite(rawY) ? (rawY <= 100 ? (rawY / 100) * H : rawY) : H * 0.5;
+    return [Math.max(24, Math.min(W - 24, x)), Math.max(24, Math.min(H - 24, y))];
+  }
+
+  function pointsToSmoothPath(rawPoints, closed) {
+    const pts = (rawPoints || []).map(toPx);
+    if (pts.length < 2) return "";
+    let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+    for (let i = 1; i < pts.length; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const mx = ((prev[0] + curr[0]) * 0.5).toFixed(1);
+      const my = ((prev[1] + curr[1]) * 0.5).toFixed(1);
+      d += ` Q ${prev[0].toFixed(1)} ${prev[1].toFixed(1)} ${mx} ${my}`;
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+    if (closed) d += " Z";
+    return d;
+  }
+
+  function svgEl(tag, attrs) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, String(v)));
+    }
+    return el;
+  }
+
+  // Built-in geographical presets (100% stylized crisp 2D cartography for Documentary Atlas)
+  const PRESETS = {
+    eastern_mediterranean: {
+      era: "M.Ö. 2000 – M.Ö. 600 · DOĞU AKDENİZ",
+      title: "Doğu Akdeniz, Kenan, Mısır ve Mezopotamya",
+      scaleMid: "250 km",
+      scaleMax: "500 km",
+      landmasses: [
+        // Anatolia + Syria + Levant + Mesopotamia + Sinai + Egypt landmass
+        [[14, 0], [100, 0], [100, 100], [64, 100], [56, 86], [49, 79], [46, 86], [41, 100], [0, 100], [0, 74], [12, 72], [24, 73], [33, 75], [40, 72], [44, 65], [47, 54], [48, 42], [46, 35], [38, 33], [27, 34], [18, 30], [13, 18]],
+        // Cyprus
+        [[34, 41], [40, 39], [42, 41], [38, 44], [34, 43]],
+        // Crete
+        [[8, 45], [18, 44], [20, 47], [11, 48]],
+      ],
+      highlands: [
+        [[20, 12], [38, 10], [54, 15], [66, 20], [58, 28], [42, 27], [24, 24]],
+        [[64, 14], [84, 18], [94, 34], [86, 42], [72, 30]],
+      ],
+      rivers: [
+        // Nile
+        [[30, 100], [31, 88], [32, 79], [34, 73]],
+        // Euphrates
+        [[56, 22], [60, 36], [67, 48], [76, 62], [85, 76]],
+        // Tigris
+        [[66, 20], [72, 34], [79, 48], [84, 64], [86, 76]],
+      ],
+      seaLabels: [
+        { text: "AKDENİZ", x: 22, y: 55 },
+        { text: "KIZILDENİZ", x: 47, y: 92 },
+        { text: "FIRAT", x: 64, y: 49 },
+        { text: "NİL", x: 27, y: 86 },
+      ],
+      regions: [
+        {
+          name: "MISIR",
+          labelX: 25,
+          labelY: 82,
+          color: "rgba(218, 165, 58, 0.22)",
+          stroke: "#E7B44A",
+          points: [[11, 74], [38, 74], [42, 86], [38, 97], [12, 97]],
+        },
+        {
+          name: "KENAN",
+          labelX: 49,
+          labelY: 63,
+          color: "rgba(217, 107, 56, 0.26)",
+          stroke: "#E87A45",
+          points: [[44, 53], [53, 52], [55, 69], [46, 74], [42, 66]],
+        },
+        {
+          name: "SURİYE & UGARİT",
+          labelX: 54,
+          labelY: 42,
+          color: "rgba(198, 148, 64, 0.22)",
+          stroke: "#E2AA3B",
+          points: [[47, 34], [61, 34], [62, 51], [48, 52]],
+        },
+        {
+          name: "MEZOPOTAMYA",
+          labelX: 76,
+          labelY: 50,
+          color: "rgba(148, 179, 122, 0.18)",
+          stroke: "#B7C97E",
+          points: [[63, 30], [82, 35], [89, 71], [72, 72], [62, 48]],
+        },
+      ],
+      borders: [
+        { label: "Kenan & Levant Kuşağı", color: "#E87A45", points: [[46, 36], [56, 36], [59, 49], [56, 68], [46, 73], [43, 62], [46, 48], [46, 36]] },
+        { label: "Mısır Etki Alanı", color: "#F2C15A", points: [[16, 76], [37, 75], [44, 71], [42, 84], [36, 95], [16, 95]] },
+      ],
+      routes: [
+        { label: "Kıyı & Kervan Rotası", color: "#FFF0B8", points: [[34, 76], [44, 68], [48, 56], [49, 42], [58, 38], [72, 48]] },
+      ],
+      markers: [
+        { name: "Memfis", subtitle: "Mısır", x: 32, y: 78 },
+        { name: "Megiddo", subtitle: "Kenan", x: 47, y: 63 },
+        { name: "Ugarit", subtitle: "Kuzey Levant", x: 49, y: 40 },
+        { name: "Babil", subtitle: "Mezopotamya", x: 77, y: 58 },
+      ],
+    },
+    anatolia: {
+      era: "ANADOLU & YUKARI MEZOPOTAMYA",
+      title: "Anadolu ve Bereketli Hilal",
+      scaleMid: "200 km",
+      scaleMax: "400 km",
+      landmasses: [
+        [[4, 18], [24, 14], [52, 16], [82, 14], [100, 20], [100, 100], [56, 100], [50, 74], [36, 68], [16, 70], [4, 58]],
+      ],
+      highlands: [
+        [[26, 28], [56, 26], [84, 34], [78, 56], [44, 58], [22, 48]],
+      ],
+      rivers: [
+        [[62, 34], [66, 52], [74, 72], [84, 92]],
+        [[72, 36], [79, 54], [86, 74], [91, 92]],
+      ],
+      seaLabels: [
+        { text: "KARADENİZ", x: 46, y: 8 },
+        { text: "AKDENİZ", x: 26, y: 84 },
+      ],
+      regions: [
+        { name: "ANADOLU", labelX: 42, labelY: 42, color: "rgba(226, 170, 59, 0.22)", stroke: "#E2AA3B", points: [[16, 24], [66, 24], [66, 62], [18, 62]] },
+        { name: "YUKARI MEZOPOTAMYA", labelX: 74, labelY: 64, color: "rgba(217, 107, 56, 0.24)", stroke: "#E87A45", points: [[60, 48], [88, 50], [90, 82], [62, 82]] },
+      ],
+      borders: [
+        { label: "Tarihsel Yayılım Sınırı", color: "#E87A45", points: [[20, 28], [62, 26], [84, 46], [84, 76], [56, 76], [22, 60], [20, 28]] },
+      ],
+      routes: [
+        { label: "Kültür & Ticaret Güzergâhı", color: "#F6CE70", points: [[28, 44], [48, 42], [68, 56], [78, 72]] },
+      ],
+      markers: [
+        { name: "Hattuşa", subtitle: "İç Anadolu", x: 46, y: 36 },
+        { name: "Göbeklitepe", subtitle: "Şanlıurfa", x: 67, y: 60 },
+        { name: "Ninova", subtitle: "Yukarı Dicle", x: 82, y: 68 },
+      ],
+    },
+    generic_world: {
+      era: "TARİHSEL ATLAS",
+      title: "Bölgesel Sınırlar ve Rotalar",
+      scaleMid: "300 km",
+      scaleMax: "600 km",
+      landmasses: [
+        [[8, 12], [46, 8], [88, 16], [96, 48], [86, 86], [52, 92], [18, 84], [6, 52]],
+      ],
+      highlands: [
+        [[24, 28], [58, 24], [76, 44], [64, 68], [30, 62]],
+      ],
+      rivers: [
+        [[36, 18], [44, 42], [52, 68], [62, 88]],
+      ],
+      seaLabels: [
+        { text: "DENİZ", x: 14, y: 90 },
+      ],
+      regions: [],
+      borders: [
+        { label: "Etki Alanı", color: "#E2AA3B", points: [[22, 30], [72, 26], [78, 66], [28, 72], [22, 30]] },
+      ],
+      routes: [],
+      markers: [],
+    },
+  };
+
+  function pickPresetKey(rawData) {
+    const explicit = String(rawData.preset || rawData.mapPreset || "").trim().toLowerCase();
+    if (explicit && PRESETS[explicit]) return explicit;
+    const blob = [
+      rawData.region,
+      rawData.title,
+      rawData.era,
+      ...(Array.isArray(rawData.markers) ? rawData.markers.map((m) => m && m.name) : []),
+      ...(Array.isArray(rawData.stops) ? rawData.stops.map((s) => s && s.name) : []),
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+
+    if (/anadolu|hitit|hattu|göbekli|gobekli|urfa|kapadokya|bizans|osmanl/.test(blob)) {
+      if (!/mısır|misir|kenan|ugarit|fenike|nil/.test(blob)) return "anatolia";
+    }
+    if (/mısır|misir|kenan|levant|suriye|akdeniz|ugarit|fenike|mezopotamya|babil|asur|nil|fırat|firat|baal|israil|kudüs|kudus|sinai|sina/.test(blob)) {
+      return "eastern_mediterranean";
+    }
+    return "eastern_mediterranean";
+  }
+
+  const rawData = window.__MOTION_DATA__ || {};
+  const presetKey = pickPresetKey(rawData);
+  const preset = PRESETS[presetKey] || PRESETS.eastern_mediterranean;
+
+  const titleText = String(rawData.title || preset.title || "Tarihsel Harita").trim();
+  const eraText = String(rawData.era || rawData.region || preset.era || "TARİHSEL ATLAS").trim();
+  const scaleMidText = String(rawData.scaleMid || preset.scaleMid || "250 km");
+  const scaleMaxText = String(rawData.scaleMax || preset.scaleMax || "500 km");
+
+  document.getElementById("hudEra").textContent = eraText;
+  document.getElementById("hudHeading").textContent = titleText;
+  document.getElementById("scaleMid").textContent = scaleMidText;
+  document.getElementById("scaleMax").textContent = scaleMaxText;
+
+  // Normalize regions, borders, routes, markers (also supports route_map `stops` fallback seamlessly!)
+  const regions = Array.isArray(rawData.regions) && rawData.regions.length > 0 ? rawData.regions : preset.regions;
+  const borders = Array.isArray(rawData.borders) && rawData.borders.length > 0 ? rawData.borders : preset.borders;
+  const routes = Array.isArray(rawData.routes) && rawData.routes.length > 0 ? rawData.routes : preset.routes;
+  const seaLabels = Array.isArray(rawData.seaLabels) && rawData.seaLabels.length > 0 ? rawData.seaLabels : preset.seaLabels;
+
+  let markers = [];
+  if (Array.isArray(rawData.markers) && rawData.markers.length > 0) {
+    markers = rawData.markers;
+  } else if (Array.isArray(rawData.stops) && rawData.stops.length > 0) {
+    markers = rawData.stops.map((s, idx) => ({
+      name: s.name || s.label || `Nokta ${idx + 1}`,
+      subtitle: s.year || s.subtitle || "",
+      x: typeof s.x === "number" ? s.x : 22 + ((idx * 18) % 62),
+      y: typeof s.y === "number" ? s.y : 34 + ((idx * 14) % 44),
+    }));
+  } else {
+    markers = preset.markers;
+  }
+
+  // Build static cartographic base layers
+  const graticuleLayer = document.getElementById("graticuleLayer");
+  for (let gx = 160; gx < W; gx += 160) {
+    graticuleLayer.appendChild(
+      svgEl("line", { x1: gx, y1: 0, x2: gx, y2: H, stroke: "rgba(182,214,242,0.075)", "stroke-width": 1 })
+    );
+  }
+  for (let gy = 144; gy < H; gy += 144) {
+    graticuleLayer.appendChild(
+      svgEl("line", { x1: 0, y1: gy, x2: W, y2: gy, stroke: "rgba(182,214,242,0.075)", "stroke-width": 1 })
+    );
+  }
+
+  const landShadowLayer = document.getElementById("landShadowLayer");
+  const landLayer = document.getElementById("landLayer");
+  (preset.landmasses || []).forEach((poly) => {
+    const d = pointsToSmoothPath(poly, true);
+    if (!d) return;
+    landShadowLayer.appendChild(svgEl("path", { d, fill: "#03070D" }));
+    landLayer.appendChild(
+      svgEl("path", {
+        d,
+        fill: "url(#landGrad)",
+        stroke: "rgba(224, 189, 128, 0.42)",
+        "stroke-width": 2.4,
+      })
+    );
+    landLayer.appendChild(svgEl("path", { d, fill: "url(#topoHatch)", stroke: "none" }));
+  });
+
+  const reliefLayer = document.getElementById("reliefLayer");
+  (preset.highlands || []).forEach((poly) => {
+    const d = pointsToSmoothPath(poly, true);
+    if (!d) return;
+    reliefLayer.appendChild(
+      svgEl("path", {
+        d,
+        fill: "url(#highlandGrad)",
+        stroke: "rgba(220, 188, 134, 0.16)",
+        "stroke-width": 1.2,
+      })
+    );
+  });
+
+  const riversLayer = document.getElementById("riversLayer");
+  (preset.rivers || []).forEach((rv) => {
+    const d = pointsToSmoothPath(rv, false);
+    if (!d) return;
+    riversLayer.appendChild(
+      svgEl("path", {
+        d,
+        fill: "none",
+        stroke: "rgba(74, 146, 206, 0.56)",
+        "stroke-width": 3.2,
+        "stroke-linecap": "round",
+      })
+    );
+  });
+
+  // Animated region fills + region typography
+  const regionsFillLayer = document.getElementById("regionsFillLayer");
+  const labelsOverlay = document.getElementById("labelsOverlay");
+  const regionItems = regions.map((reg, idx) => {
+    const d = pointsToSmoothPath(reg.points || [], true);
+    const fillPath = d
+      ? svgEl("path", {
+          d,
+          fill: reg.color || "rgba(226, 170, 59, 0.22)",
+          stroke: reg.stroke || "#E2AA3B",
+          "stroke-width": 1.8,
+          "stroke-dasharray": "6 6",
+          opacity: 0,
+        })
+      : null;
+    if (fillPath) regionsFillLayer.appendChild(fillPath);
+
+    let badgeEl = null;
+    if (reg.name) {
+      const [lx, ly] = toPx([reg.labelX ?? 50, reg.labelY ?? 50]);
+      badgeEl = document.createElement("div");
+      badgeEl.className = "region-title-badge";
+      badgeEl.textContent = String(reg.name);
+      badgeEl.style.left = `${lx.toFixed(1)}px`;
+      badgeEl.style.top = `${ly.toFixed(1)}px`;
+      labelsOverlay.appendChild(badgeEl);
+    }
+    return { fillPath, badgeEl, idx };
+  });
+
+  // Animated slowly drawing borders (stroke-dashoffset)
+  const bordersLayer = document.getElementById("bordersLayer");
+  const borderItems = borders.map((b, idx) => {
+    const d = pointsToSmoothPath(b.points || [], false);
+    if (!d) return null;
+    const strokeColor = b.color || "url(#borderGoldGrad)";
+    const outer = svgEl("path", {
+      d,
+      fill: "none",
+      stroke: strokeColor,
+      "stroke-width": 10,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      opacity: 0.22,
+    });
+    const core = svgEl("path", {
+      d,
+      fill: "none",
+      stroke: strokeColor,
+      "stroke-width": 4.2,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    });
+    bordersLayer.appendChild(outer);
+    bordersLayer.appendChild(core);
+    const len = Math.max(120, Math.round(core.getTotalLength ? core.getTotalLength() : 900));
+    outer.style.strokeDasharray = `${len}`;
+    outer.style.strokeDashoffset = `${len}`;
+    core.style.strokeDasharray = `${len}`;
+    core.style.strokeDashoffset = `${len}`;
+    return { outer, core, len, label: b.label || `Sınır ${idx + 1}`, color: b.color || "#E2AA3B" };
+  }).filter(Boolean);
+
+  // Animated slowly drawing routes (stroke-dashoffset + moving lead dot)
+  const routesLayer = document.getElementById("routesLayer");
+  const routeItems = routes.map((r, idx) => {
+    const d = pointsToSmoothPath(r.points || [], false);
+    if (!d) return null;
+    const strokeColor = r.color || "url(#routeAmberGrad)";
+    const pathEl = svgEl("path", {
+      d,
+      fill: "none",
+      stroke: strokeColor,
+      "stroke-width": 4.5,
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+    });
+    const dotEl = svgEl("circle", {
+      cx: 0,
+      cy: 0,
+      r: 7.5,
+      fill: "#FFF6D6",
+      stroke: "#D96B38",
+      "stroke-width": 2.5,
+      opacity: 0,
+    });
+    routesLayer.appendChild(pathEl);
+    routesLayer.appendChild(dotEl);
+    const len = Math.max(80, Math.round(pathEl.getTotalLength ? pathEl.getTotalLength() : 600));
+    pathEl.style.strokeDasharray = `${len}`;
+    pathEl.style.strokeDashoffset = `${len}`;
+    return { pathEl, dotEl, len, label: r.label || `Rota ${idx + 1}`, color: r.color || "#F2B844" };
+  }).filter(Boolean);
+
+  // Build legend
+  const hudLegend = document.getElementById("hudLegend");
+  const legendEntries = [
+    ...borderItems.map((b) => ({ label: b.label, color: b.color })),
+    ...routeItems.map((r) => ({ label: r.label, color: r.color })),
+  ].slice(0, 4);
+  if (legendEntries.length > 0) {
+    legendEntries.forEach((entry) => {
+      const row = document.createElement("div");
+      row.className = "legend-row";
+      const sw = document.createElement("span");
+      sw.className = "legend-swatch";
+      sw.style.background = entry.color;
+      const txt = document.createElement("span");
+      txt.textContent = entry.label;
+      row.appendChild(sw);
+      row.appendChild(txt);
+      hudLegend.appendChild(row);
+    });
+  } else {
+    hudLegend.style.display = "none";
+  }
+
+  // Sea labels
+  const seaLabelEls = seaLabels.map((sl) => {
+    const [sx, sy] = toPx([sl.x, sl.y]);
+    const el = document.createElement("div");
+    el.className = "sea-label";
+    el.textContent = String(sl.text || "");
+    el.style.left = `${sx.toFixed(1)}px`;
+    el.style.top = `${sy.toFixed(1)}px`;
+    labelsOverlay.appendChild(el);
+    return el;
+  });
+
+  // Markers (SVG pin + crisp HTML card)
+  const markersSvgLayer = document.getElementById("markersSvgLayer");
+  const markerItems = markers.slice(0, 7).map((m, idx) => {
+    const [mx, my] = toPx([m.x, m.y]);
+    const g = svgEl("g", { opacity: 0 });
+    const ring = svgEl("circle", {
+      cx: mx,
+      cy: my,
+      r: 15,
+      fill: "none",
+      stroke: "#F2B844",
+      "stroke-width": 2,
+      opacity: 0.72,
+    });
+    const dot = svgEl("circle", {
+      cx: mx,
+      cy: my,
+      r: 6.5,
+      fill: "#FFF4D2",
+      stroke: "#D96B38",
+      "stroke-width": 2.5,
+    });
+    g.appendChild(ring);
+    g.appendChild(dot);
+    markersSvgLayer.appendChild(g);
+
+    const anchor = document.createElement("div");
+    anchor.className = "marker-anchor";
+    const card = document.createElement("div");
+    card.className = "marker-card";
+    const nameEl = document.createElement("div");
+    nameEl.className = "marker-name";
+    nameEl.textContent = String(m.name || "");
+    card.appendChild(nameEl);
+    if (m.subtitle || m.year) {
+      const subEl = document.createElement("div");
+      subEl.className = "marker-sub";
+      subEl.textContent = String(m.subtitle || m.year);
+      card.appendChild(subEl);
+    }
+    anchor.appendChild(card);
+    labelsOverlay.appendChild(anchor);
+
+    const placeAbove = my > H * 0.25;
+    const offsetY = placeAbove ? -24 : 24;
+    const clampedX = Math.max(150, Math.min(W - 150, mx));
+    return { g, ring, anchor, x: clampedX, y: my + offsetY, placeAbove, idx };
+  });
+
+  const mapCamera = document.getElementById("mapCamera");
+  const hudTitle = document.getElementById("hudTitle");
+  const hudScale = document.getElementById("hudScale");
+  const hudCompass = document.getElementById("hudCompass");
+
+  window.setTime = function setTime(tSec, durationSec) {
+    const dur = Math.max(2.0, Number(durationSec) || 8.0);
+    const t = Math.max(0, Math.min(dur, Number(tSec) || 0));
+    const u = clamp01(t / dur);
+
+    // Subtle flat 2D camera push (0deg, 0px blur, never clips)
+    const camScale = 1.0 + 0.045 * easeInOutCubic(u);
+    const camTx = -10 * easeInOutCubic(u);
+    const camTy = -6 * easeInOutCubic(u);
+    mapCamera.style.transform = `translate3d(${camTx.toFixed(2)}px, ${camTy.toFixed(2)}px, 0) scale(${camScale.toFixed(4)})`;
+
+    // HUD entrance (remains fully visible through final frame!)
+    const hudP = easeOutCubic(u / 0.14);
+    hudTitle.style.opacity = hudP.toFixed(4);
+    hudTitle.style.transform = `translate3d(0, ${((1 - hudP) * -14).toFixed(2)}px, 0)`;
+    hudScale.style.opacity = hudP.toFixed(4);
+    hudCompass.style.opacity = hudP.toFixed(4);
+    if (legendEntries.length > 0) {
+      hudLegend.style.opacity = hudP.toFixed(4);
+      hudLegend.style.transform = `translate3d(0, ${((1 - hudP) * -10).toFixed(2)}px, 0)`;
+    }
+
+    // Sea labels fade in early
+    const seaOp = easeOutCubic((u - 0.06) / 0.18);
+    seaLabelEls.forEach((el) => {
+      el.style.opacity = seaOp.toFixed(4);
+    });
+
+    // Slowly drawing borders across 10% -> 68% of scene duration
+    let avgBorderDraw = 0;
+    borderItems.forEach((b, idx) => {
+      const startU = 0.08 + idx * 0.12;
+      const spanU = Math.max(0.32, 0.56 - idx * 0.06);
+      const p = easeInOutCubic((u - startU) / spanU);
+      avgBorderDraw += p;
+      const offset = (1 - p) * b.len;
+      b.outer.style.strokeDashoffset = offset.toFixed(2);
+      b.core.style.strokeDashoffset = offset.toFixed(2);
+    });
+    if (borderItems.length > 0) avgBorderDraw /= borderItems.length;
+
+    // Region shaded fills & region typography fade in gracefully as borders draw
+    regionItems.forEach((reg, idx) => {
+      const startU = 0.18 + idx * 0.10;
+      const p = easeOutCubic((u - startU) / 0.24);
+      if (reg.fillPath) reg.fillPath.setAttribute("opacity", p.toFixed(4));
+      if (reg.badgeEl) {
+        reg.badgeEl.style.opacity = p.toFixed(4);
+        reg.badgeEl.style.transform = `translate3d(-50%, ${(-50 + (1 - p) * 10).toFixed(2)}%, 0)`;
+      }
+    });
+
+    // Slowly drawing routes across 26% -> 82% of scene duration with lead marker dot
+    let avgRouteDraw = 0;
+    routeItems.forEach((r, idx) => {
+      const startU = 0.24 + idx * 0.14;
+      const spanU = 0.52;
+      const p = easeInOutCubic((u - startU) / spanU);
+      avgRouteDraw += p;
+      r.pathEl.style.strokeDashoffset = ((1 - p) * r.len).toFixed(2);
+      if (p > 0.01 && r.pathEl.getPointAtLength) {
+        const pt = r.pathEl.getPointAtLength(p * r.len);
+        r.dotEl.setAttribute("cx", pt.x.toFixed(1));
+        r.dotEl.setAttribute("cy", pt.y.toFixed(1));
+        r.dotEl.setAttribute("opacity", "1");
+      } else {
+        r.dotEl.setAttribute("opacity", "0");
+      }
+    });
+    if (routeItems.length > 0) avgRouteDraw /= routeItems.length;
+
+    // Staggered markers & city labels
+    markerItems.forEach((m, idx) => {
+      const startU = 0.28 + idx * (0.42 / Math.max(1, markerItems.length));
+      const p = easeOutCubic((u - startU) / 0.16);
+      m.g.setAttribute("opacity", p.toFixed(4));
+      const pulse = 13 + 5 * (0.5 + 0.5 * Math.sin(t * 2.6 + idx * 1.4));
+      m.ring.setAttribute("r", pulse.toFixed(2));
+      m.anchor.style.opacity = p.toFixed(4);
+      const yShift = (1 - p) * (m.placeAbove ? 12 : -12);
+      const anchorYTransform = m.placeAbove ? "-100%" : "0%";
+      m.anchor.style.transform = `translate3d(${m.x.toFixed(1)}px, ${(m.y + yShift).toFixed(1)}px, 0) translate3d(-50%, ${anchorYTransform}, 0)`;
+    });
+
+    window.__EMPIRE_MAP_STATE__ = {
+      template: "empire_map",
+      preset: presetKey,
+      t,
+      duration: dur,
+      progress: u,
+      avgBorderDraw,
+      avgRouteDraw,
+      markerCount: markerItems.length,
+    };
+  };
+
+  window.setTime(0, Number(rawData.duration) || 8.0);
+})();
+</script>
+</body>
+</html>

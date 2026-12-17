@@ -41,6 +41,7 @@ export const VISUAL_MOTION_TEMPLATES: ReadonlySet<string> = new Set([
   'cinematic_scene',
   'horizon_silhouette_v5',
   'route_map',
+  'empire_map',
   'annotated_photo',
 ]);
 

@@ -532,6 +532,7 @@ BUILTIN_TEMPLATES = {
     "data_chart",
     "timeline_bar",
     "route_map",
+    "empire_map",
     "cinematic_scene",
     "annotated_photo",
     "parallax_stage",
@@ -2499,6 +2500,7 @@ def _render_html_to_mp4_core(
             "highlighter_doc.html",
             "data_chart.html",
             "route_map.html",
+            "empire_map.html",
             "timeline_bar.html",
             "split_compare.html",
             "annotated_photo.html",
@@ -3332,7 +3334,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--template",
         type=str,
         default=None,
-        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, cinematic_scene, annotated_photo, parallax_stage, split_compare, living_photo, brand_intro, brand_outro)",
+        help="Built-in template name (highlighter_doc, data_chart, timeline_bar, route_map, empire_map, cinematic_scene, annotated_photo, parallax_stage, split_compare, living_photo, brand_intro, brand_outro)",
     )
     parser.add_argument("--custom-html", type=str, default=None, help="Path to a custom single-file HTML motion graphic")
     parser.add_argument("--data", type=str, default=None, help="Path to JSON data file for the template")

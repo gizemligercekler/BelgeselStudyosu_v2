@@ -77,6 +77,7 @@ export type BuiltinMotionTemplate =
   | 'data_chart'
   | 'timeline_bar'
   | 'route_map'
+  | 'empire_map'
   | 'cinematic_scene'
   | 'annotated_photo'
   | 'parallax_stage'
@@ -509,15 +510,17 @@ export interface StudioFlowSettings {
   pixabayApiKey: string;
 }
 
+export const DEFAULT_MEDIA_MIX: Record<SceneMediaType, number> = {
+  motion_graphic: 35,
+  ai_image: 30,
+  ai_video: 10,
+  stock_video: 15,
+  stock_image: 10,
+};
+
 export const DEFAULT_STUDIO_FLOW_SETTINGS: StudioFlowSettings = {
   automationMode: 'auto',
-  sceneRatios: {
-    motion_graphic: 25,
-    ai_video: 20,
-    stock_video: 25,
-    ai_image: 15,
-    stock_image: 15,
-  },
+  sceneRatios: { ...DEFAULT_MEDIA_MIX },
   customHtmlRatioPct: 20,
   enforceHookDynamicWindow: true,
   hookDynamicWindowSec: 120,
@@ -992,7 +995,11 @@ export type YoutubeCtaVariantId =
   | 'comment_question'
   | 'triple_engage'
   | 'archive_series'
-  | 'minimal_badge';
+  | 'minimal_badge'
+  | 'subscribe_like_pair'
+  | 'like_comment_pair'
+  | 'hype_subscribe_bar'
+  | 'share_save_card';
 
 export type YoutubeCtaAnchor =
   | 'top_left'

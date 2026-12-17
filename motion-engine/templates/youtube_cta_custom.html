@@ -2,322 +2,796 @@
 <html lang="tr">
 <head>
 <meta charset="UTF-8" />
-<title>Belgesel Stüdyosu v5.2.3 — YouTube Etkileşim Animasyonu (Düz 2D Broadcast)</title>
+<meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
+<title>YouTube Etkileşim Katmanı · v5.2.5</title>
 <style>
-  * {
-    box-sizing: border-box;
-    margin: 0;
-    padding: 0;
-  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 1920px;
     height: 1080px;
     overflow: hidden;
     background: transparent !important;
-    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", Arial, sans-serif;
+    font-family: 'Segoe UI', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
+
   #stage {
     position: relative;
     width: 1920px;
     height: 1080px;
     background: transparent;
+    overflow: hidden;
   }
-  #cardWrap {
+
+  #card-wrap {
     position: absolute;
-    left: 48px;
-    top: 48px;
-    transform-origin: top left;
+    left: 50%;
+    top: 50%;
+    transform: translate3d(-50%, -50%, 0);
     opacity: 0;
     will-change: transform, opacity;
   }
+
+  /* Broadcast-safe flat 2D dark semi-transparent glass + crisp YouTube Red (#FF0033) & Pure White (#FFFFFF) */
   .cta-card {
-    display: flex;
+    position: relative;
+    display: inline-flex;
     align-items: center;
-    gap: 16px;
-    min-width: 440px;
-    max-width: 620px;
-    min-height: 92px;
-    padding: 16px 24px;
-    border-radius: 18px;
-    background: rgba(12, 17, 27, 0.94);
-    border: 2px solid rgba(255, 255, 255, 0.16);
-    color: #f8fafc;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+    gap: 18px;
+    background: rgba(11, 14, 21, 0.93);
+    border: 2px solid rgba(255, 255, 255, 0.22);
+    border-radius: 22px;
+    padding: 18px 26px;
+    color: #FFFFFF;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.58);
+    white-space: nowrap;
+    overflow: visible;
   }
-  .cta-pill {
+
+  .cta-card.pill {
     border-radius: 999px;
     padding: 14px 24px;
   }
-  .cta-series {
-    border-left: 7px solid #d99b26;
-    border-radius: 14px;
+
+  .cta-card.red-edge {
+    border-left: 6px solid #FF0033;
   }
-  .cta-minimal {
-    min-width: 320px;
-    min-height: 68px;
-    padding: 10px 18px;
-    border-radius: 999px;
-    background: rgba(11, 15, 23, 0.84);
-    border: 2px solid rgba(251, 191, 36, 0.42);
+
+  .cta-card.comment-card {
+    max-width: 780px;
+    white-space: normal;
+    align-items: center;
+    padding: 18px 26px;
+    border-left: 6px solid #FF0033;
   }
-  .cta-icon {
-    width: 52px;
-    height: 52px;
-    border-radius: 14px;
-    display: flex;
+
+  .icon-box {
+    width: 56px;
+    height: 56px;
+    border-radius: 15px;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    font-size: 26px;
-    font-weight: 700;
+    background: rgba(255, 0, 51, 0.16);
+    border: 1.5px solid rgba(255, 0, 51, 0.55);
+    color: #FFFFFF;
+    position: relative;
   }
-  .cta-text {
-    flex: 1;
+
+  .icon-box.white-ring {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.36);
+  }
+
+  .yt-play-mark {
+    width: 54px;
+    height: 38px;
+    border-radius: 11px;
+    background: #FF0033;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 6px 18px rgba(255, 0, 51, 0.38);
+  }
+
+  .text-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
     min-width: 0;
   }
-  .cta-eyebrow {
-    font-size: 12px;
-    font-weight: 800;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
-    margin-bottom: 4px;
-  }
-  .cta-title {
-    font-size: 22px;
-    font-weight: 700;
-    line-height: 1.24;
-    color: #ffffff;
-  }
-  .cta-subtitle {
-    margin-top: 3px;
-    font-size: 15px;
-    font-weight: 500;
-    line-height: 1.3;
-    color: #cbd5e1;
-  }
-  .cta-btn {
-    flex-shrink: 0;
-    padding: 10px 20px;
-    border-radius: 999px;
-    font-size: 14px;
-    font-weight: 800;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: #ffffff;
-    background: #dc2626;
-  }
-  .cta-btn-amber {
-    background: #f59e0b;
-    color: #0b0f17;
-  }
-  .cta-chip {
-    flex-shrink: 0;
-    padding: 8px 14px;
-    border-radius: 999px;
+
+  .eyebrow {
     font-size: 13px;
-    font-weight: 700;
-    color: #fde68a;
-    background: rgba(255, 255, 255, 0.10);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #FF0033;
   }
-  .cta-bell {
-    width: 44px;
-    height: 44px;
+
+  .title {
+    font-size: 25px;
+    font-weight: 800;
+    color: #FFFFFF;
+    letter-spacing: -0.01em;
+    line-height: 1.18;
+  }
+
+  .subtitle {
+    font-size: 17px;
+    font-weight: 500;
+    color: #E2E8F0;
+    line-height: 1.25;
+  }
+
+  .actions-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  /* Interactive Broadcast Buttons */
+  .cta-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
     border-radius: 999px;
-    display: flex;
+    padding: 12px 24px;
+    font-size: 17px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    line-height: 1;
+    border: 2px solid transparent;
+    will-change: transform, background-color, color;
+    overflow: visible;
+  }
+
+  .cta-btn.btn-red {
+    background: #FF0033;
+    color: #FFFFFF;
+    border-color: #FF0033;
+  }
+
+  .cta-btn.btn-white {
+    background: #FFFFFF;
+    color: #0F131D;
+    border-color: #FFFFFF;
+  }
+
+  .cta-btn.btn-ghost {
+    background: rgba(255, 255, 255, 0.11);
+    color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.34);
+  }
+
+  /* Active (post-click) state flips */
+  .cta-btn.btn-red.is-clicked {
+    background: #FFFFFF;
+    color: #0F131D;
+    border-color: #FFFFFF;
+  }
+
+  .cta-btn.btn-white.is-clicked,
+  .cta-btn.btn-ghost.is-clicked {
+    background: #FF0033;
+    color: #FFFFFF;
+    border-color: #FF0033;
+  }
+
+  .cta-btn.circle-btn {
+    width: 50px;
+    height: 50px;
+    padding: 0;
+    border-radius: 999px;
+  }
+
+  .btn-icon {
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    background: rgba(245, 158, 11, 0.18);
-    border: 2px solid rgba(251, 191, 36, 0.48);
-    color: #fde68a;
-    font-size: 20px;
+  }
+
+  .btn-check {
+    display: none;
+    color: #FF0033;
+    font-weight: 900;
+  }
+
+  .cta-btn.btn-red.is-clicked .btn-check {
+    display: inline;
+  }
+
+  /* Expanding crisp 2D Click Ripple (0px blur, flat 2D) */
+  .click-ripple {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 56px;
+    height: 56px;
+    margin-left: -28px;
+    margin-top: -28px;
+    border-radius: 999px;
+    border: 4px solid #FFFFFF;
+    box-shadow: inset 0 0 0 2px #FF0033;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate3d(0, 0, 0) scale(0.35);
+    z-index: 30;
+  }
+
+  /* Crisp 2D Bell Sound Waves (0deg rotation, pure 2D ring waves) */
+  .bell-wave-left,
+  .bell-wave-right {
+    position: absolute;
+    top: 50%;
+    width: 14px;
+    height: 28px;
+    margin-top: -14px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .bell-wave-left { left: -12px; }
+  .bell-wave-right { right: -12px; }
+
+  /* Hype Sparkle Ring (flat 2D crisp rays) */
+  .hype-burst {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 96px;
+    height: 96px;
+    margin-left: -48px;
+    margin-top: -48px;
+    opacity: 0;
+    pointer-events: none;
+    z-index: 25;
+  }
+
+  /* Bottom crisp red-white accent rail */
+  .accent-rail {
+    position: absolute;
+    left: 26px;
+    right: 26px;
+    bottom: 0;
+    height: 3px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #FF0033 0%, #FFFFFF 50%, #FF0033 100%);
+    opacity: 0.9;
+  }
+
+  /* Realistic White-Fill Black-Stroke SVG Arrow Cursor (flat 2D) */
+  #cursor-layer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 44px;
+    height: 44px;
+    pointer-events: none;
+    opacity: 0;
+    z-index: 60;
+    transform: translate3d(0, 0, 0);
+    will-change: transform, opacity;
+  }
+
+  #cursor-layer svg {
+    display: block;
+    width: 44px;
+    height: 44px;
   }
 </style>
 </head>
 <body>
   <div id="stage">
-    <div id="cardWrap"></div>
+    <div id="card-wrap">
+      <div id="card-root"></div>
+      <div id="cursor-layer" aria-hidden="true">
+        <svg viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path
+            d="M5.5 3.5L5.5 28.5L12.2 22.3L16.8 31.8L21.0 29.7L16.4 20.3L25.8 20.3L5.5 3.5Z"
+            fill="#FFFFFF"
+            stroke="#0A0C12"
+            stroke-width="2.6"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </div>
+    </div>
   </div>
-  <script>
-    (function () {
-      const DEFAULTS = {
-        subscribe_bell: {
-          title: 'Sümer Kronikleri',
-          subtitle: 'Abone Ol & Zili Aç',
-        },
-        like_support: {
-          title: 'Belgeseli Beğendiyseniz Destek Olun',
-          subtitle: 'Beğenerek yeni araştırmalara güç verin',
-        },
-        comment_question: {
-          title: 'Sizce bu gizemin ardında ne var?',
-          subtitle: 'Düşüncenizi yorumlarda paylaşın.',
-        },
-        triple_engage: {
-          title: 'Sümer Kronikleri',
-          subtitle: 'Beğen · Abone Ol · Bildirimleri Aç',
-        },
-        archive_series: {
-          title: 'Yeni Belgeselleri Kaçırmamak İçin Abone Olun',
-          subtitle: 'Arşivden yeni keşifler her hafta yayında',
-        },
-        minimal_badge: {
-          title: 'Sümer Kronikleri',
-          subtitle: 'Abone Ol',
-        },
-      };
 
-      let state = {
-        variant: 'subscribe_bell',
-        durationSec: 6.0,
-        x: 1332,
-        y: 912,
-        scale: 1.0,
-        title: 'Sümer Kronikleri',
-        subtitle: 'Abone Ol & Zili Aç',
-      };
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.search);
+  var variant = (params.get('variant') || 'subscribe_bell').trim().toLowerCase();
+  var channel = (params.get('channel') || 'Belgesel Kanalı').trim();
+  var titleParam = (params.get('title') || '').trim();
+  var subtitleParam = (params.get('subtitle') || '').trim();
 
-      function esc(str) {
-        return String(str || '')
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;')
-          .replace(/"/g, '&quot;');
+  function esc(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  var ICONS = {
+    play: '<svg width="22" height="22" viewBox="0 0 24 24" fill="#FFFFFF"><polygon points="8,5 19,12 8,19"/></svg>',
+    thumb: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>',
+    thumbFilled: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h3z"/><path d="M9.5 9.2 12 2a3.13 3.13 0 0 1 3 3.88L14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H9.5V9.2Z"/></svg>',
+    bell: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+    bellFilled: '<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
+    comment: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    flame: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.7 3.2-1.2 5.2-2.6 6.8C8.1 10.3 7 11.9 7 14a5 5 0 0 0 10 0c0-2.6-1.3-5.1-3.1-7.2-.2 1.5-1 2.6-1.9 3.2.5-2.6.8-5.4 0-8Z"/></svg>',
+    share: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>',
+    bookmark: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+    bookmarkFilled: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+    tv: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="15" rx="2"/><polyline points="17 2 12 7 7 2"/></svg>',
+    bellWavesLeft: '<svg viewBox="0 0 14 28" fill="none"><path d="M11 4C5 8 5 20 11 24" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/><path d="M6 8C2.5 11 2.5 17 6 20" stroke="#FF0033" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    bellWavesRight: '<svg viewBox="0 0 14 28" fill="none"><path d="M3 4C9 8 9 20 3 24" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round"/><path d="M8 8C11.5 11 11.5 17 8 20" stroke="#FF0033" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    hypeBurst: '<svg viewBox="0 0 96 96" fill="none"><line x1="48" y1="6" x2="48" y2="18" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/><line x1="48" y1="78" x2="48" y2="90" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round"/><line x1="6" y1="48" x2="18" y2="48" stroke="#FF0033" stroke-width="3" stroke-linecap="round"/><line x1="78" y1="48" x2="90" y2="48" stroke="#FF0033" stroke-width="3" stroke-linecap="round"/><line x1="18" y1="18" x2="26" y2="26" stroke="#FF0033" stroke-width="2.6" stroke-linecap="round"/><line x1="70" y1="70" x2="78" y2="78" stroke="#FF0033" stroke-width="2.6" stroke-linecap="round"/><line x1="78" y1="18" x2="70" y2="26" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/><line x1="26" y1="70" x2="18" y2="78" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round"/></svg>'
+  };
+
+  function makeBtn(id, cls, label, clickedLabel, iconHtml, clickedIconHtml, extraHtml) {
+    return (
+      '<div class="cta-btn ' + cls + '" data-target="' + id + '" data-label="' + esc(label) + '" data-clicked-label="' + esc(clickedLabel) + '">' +
+        (iconHtml ? '<span class="btn-icon" data-role="icon-idle">' + iconHtml + '</span>' : '') +
+        (clickedIconHtml ? '<span class="btn-icon" data-role="icon-clicked" style="display:none">' + clickedIconHtml + '</span>' : '') +
+        (label ? '<span class="btn-text" data-role="label">' + esc(label) + '</span>' : '') +
+        (cls.indexOf('btn-red') >= 0 ? '<span class="btn-check" data-role="check">✓</span>' : '') +
+        '<span class="click-ripple" data-role="ripple"></span>' +
+        (extraHtml || '') +
+      '</div>'
+    );
+  }
+
+  var root = document.getElementById('card-root');
+  var t = titleParam;
+  var s = subtitleParam;
+  var html = '';
+
+  if (variant === 'minimal_badge') {
+    var chName = t || channel;
+    var badgeLabel = s || 'ABONE OL';
+    html =
+      '<div class="cta-card pill">' +
+        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
+        '<div class="title" style="font-size:22px;">' + esc(chName) + '</div>' +
+        makeBtn('subscribe', 'btn-red', badgeLabel, 'ABONE OLUNDU', '', '', '') +
+      '</div>';
+  } else if (variant === 'like_support') {
+    html =
+      '<div class="cta-card red-edge">' +
+        '<div class="icon-box">' + ICONS.thumb + '</div>' +
+        '<div class="text-col">' +
+          '<div class="title">' + esc(t || 'Bu Belgeseli Beğendiniz mi?') + '</div>' +
+          '<div class="subtitle">' + esc(s || 'Beğenerek daha fazla kişiye ulaşmasına destek olun') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+        '</div>' +
+        '<div class="accent-rail"></div>' +
+      '</div>';
+  } else if (variant === 'comment_question') {
+    html =
+      '<div class="cta-card comment-card">' +
+        '<div class="icon-box">' + ICONS.comment + '</div>' +
+        '<div class="text-col" style="flex:1;">' +
+          '<div class="eyebrow">YORUMLARDA BULUŞALIM</div>' +
+          '<div class="title" style="font-size:23px;">' + esc(t || 'Sizce bu olayın asıl sebebi neydi?') + '</div>' +
+          '<div class="subtitle" style="font-size:16px;">' + esc(s || 'Düşüncelerinizi aşağıda yorumlarda paylaşın') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
+        '</div>' +
+      '</div>';
+  } else if (variant === 'triple_engage') {
+    html =
+      '<div class="cta-card pill">' +
+        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
+        '<div class="text-col" style="margin-right:4px;">' +
+          '<div class="title" style="font-size:21px;">' + esc(t || channel) + '</div>' +
+          '<div class="subtitle" style="font-size:14px;">' + esc(s || 'Beğen · Abone Ol · Bildirimleri Aç') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+        '</div>' +
+      '</div>';
+  } else if (variant === 'archive_series') {
+    html =
+      '<div class="cta-card red-edge">' +
+        '<div class="icon-box">' + ICONS.tv + '</div>' +
+        '<div class="text-col">' +
+          '<div class="eyebrow">BELGESEL ARŞİVİ</div>' +
+          '<div class="title">' + esc(t || 'Belgesel Serisinin Devamını Kaçırmayın') + '</div>' +
+          '<div class="subtitle">' + esc(s || 'Yeni bölümler için abone olun ve bildirimleri açın') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('subscribe', 'btn-red', 'SERİYİ TAKİP ET', 'TAKİPTE', '', '', '') +
+          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+        '</div>' +
+        '<div class="accent-rail"></div>' +
+      '</div>';
+  } else if (variant === 'subscribe_like_pair') {
+    html =
+      '<div class="cta-card pill">' +
+        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
+        '<div class="text-col" style="margin-right:4px;">' +
+          '<div class="title" style="font-size:22px;">' + esc(t || channel) + '</div>' +
+          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Destek olmak için Abone Ol ve Beğen') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+        '</div>' +
+      '</div>';
+  } else if (variant === 'like_comment_pair') {
+    html =
+      '<div class="cta-card red-edge">' +
+        '<div class="text-col" style="margin-right:6px;">' +
+          '<div class="eyebrow">İZLEYİCİ ETKİLEŞİMİ</div>' +
+          '<div class="title" style="font-size:23px;">' + esc(t || 'Videoyu Beğenip Yorumunuzu Yazın') + '</div>' +
+          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Görüşleriniz bir sonraki belgesele yön verir') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+          makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
+        '</div>' +
+        '<div class="accent-rail"></div>' +
+      '</div>';
+  } else if (variant === 'hype_subscribe_bar') {
+    html =
+      '<div class="cta-card pill">' +
+        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
+        '<div class="text-col" style="margin-right:2px;">' +
+          '<div class="title" style="font-size:21px;">' + esc(t || channel) + '</div>' +
+          '<div class="subtitle" style="font-size:14px;">' + esc(s || 'Hype · Abone Ol · Beğen') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('hype', 'btn-white', 'HYPE', 'HYPE +1', ICONS.flame, ICONS.flame,
+            '<span class="hype-burst" data-role="hype-burst">' + ICONS.hypeBurst + '</span>') +
+          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+          makeBtn('like', 'btn-ghost', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+        '</div>' +
+      '</div>';
+  } else if (variant === 'share_save_card') {
+    html =
+      '<div class="cta-card red-edge">' +
+        '<div class="text-col" style="margin-right:6px;">' +
+          '<div class="eyebrow">ARŞİVLE &amp; PAYLAŞ</div>' +
+          '<div class="title" style="font-size:23px;">' + esc(t || 'Bu Belgeseli Kaydet ve Paylaş') + '</div>' +
+          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Sonra tekrar izlemek ve sevdiklerinize göndermek için') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('share', 'btn-white', 'PAYLAŞ', 'PAYLAŞILDI', ICONS.share, ICONS.share, '') +
+          makeBtn('save', 'btn-red', 'KAYDET', 'KAYDEDİLDİ', ICONS.bookmark, ICONS.bookmarkFilled, '') +
+        '</div>' +
+        '<div class="accent-rail"></div>' +
+      '</div>';
+  } else {
+    // subscribe_bell (default)
+    html =
+      '<div class="cta-card pill">' +
+        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
+        '<div class="text-col" style="margin-right:4px;">' +
+          '<div class="title" style="font-size:23px;">' + esc(t || channel) + '</div>' +
+          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Yeni belgeseller için abone olun') + '</div>' +
+        '</div>' +
+        '<div class="actions-row">' +
+          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+        '</div>' +
+      '</div>';
+  }
+
+  root.innerHTML = html;
+
+  var wrap = document.getElementById('card-wrap');
+  var cursorEl = document.getElementById('cursor-layer');
+  var targets = Array.prototype.slice.call(root.querySelectorAll('[data-target]'));
+
+  function clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+  function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
+  function easeInOutCubic(x) {
+    var t = clamp01(x);
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+  function easeOutBack(x) {
+    var t = clamp01(x);
+    var c1 = 1.55;
+    var c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  function quadBezier(p0, p1, p2, u) {
+    var inv = 1 - u;
+    return inv * inv * p0 + 2 * inv * u * p1 + u * u * p2;
+  }
+
+  // Compute button center points relative to #card-wrap once layout settles
+  function measureTargets() {
+    var wrapRect = wrap.getBoundingClientRect();
+    var w = wrapRect.width || 680;
+    var h = wrapRect.height || 100;
+    var pts = [];
+    for (var i = 0; i < targets.length; i++) {
+      var el = targets[i];
+      var r = el.getBoundingClientRect();
+      pts.push({
+        el: el,
+        id: el.getAttribute('data-target') || ('btn_' + i),
+        cx: (r.left - wrapRect.left) + r.width * 0.52,
+        cy: (r.top - wrapRect.top) + r.height * 0.54
+      });
+    }
+    return { w: w, h: h, pts: pts };
+  }
+
+  // Cache layout geometry at scale 1
+  wrap.style.opacity = '1';
+  wrap.style.transform = 'translate3d(-50%, -50%, 0) scale(1)';
+  var layoutInfo = measureTargets();
+
+  window.setTime = function (tSec, durationSec) {
+    var dur = (typeof durationSec === 'number' && durationSec > 0.5) ? durationSec : 6.0;
+    var t = Math.max(0, Math.min(dur, Number(tSec) || 0));
+    var inDur = 0.45;
+    var outDur = 0.45;
+
+    // 1. Card Entrance (0.00 - 0.45s) & Exit (dur - 0.45s - dur): flat 2D spring
+    var cardAlpha = 1.0;
+    var cardDy = 0.0;
+    var cardScale = 1.0;
+
+    if (t < inDur) {
+      var pIn = t / inDur;
+      cardAlpha = easeOutCubic(pIn);
+      cardDy = (1 - easeOutBack(pIn)) * 32;
+      cardScale = 0.90 + 0.10 * easeOutBack(pIn);
+    } else if (t > dur - outDur) {
+      var pOut = (dur - t) / outDur;
+      cardAlpha = easeOutCubic(pOut);
+      cardDy = (1 - easeOutCubic(pOut)) * 22;
+      cardScale = 0.94 + 0.06 * easeOutCubic(pOut);
+    } else {
+      // Subtle living breath (flat 2D)
+      cardDy = Math.sin((t - inDur) * 1.8) * 1.5;
+    }
+
+    wrap.style.opacity = cardAlpha.toFixed(4);
+    wrap.style.transform =
+      'translate3d(-50%, calc(-50% + ' + cardDy.toFixed(2) + 'px), 0) scale(' + cardScale.toFixed(4) + ')';
+
+    // 2. Interactive Cursor + Sequential Button Click Timeline (0.75s .. dur - 0.80s)
+    var pts = layoutInfo.pts;
+    var n = pts.length;
+    var animStart = 0.72;
+    var animEnd = Math.max(animStart + 1.2, dur - 0.75);
+    var activeSpan = Math.max(1.2, animEnd - animStart);
+
+    // Cursor entry/exit anchor points (bottom-right outside card)
+    var entryX = layoutInfo.w + 48;
+    var entryY = layoutInfo.h + 56;
+    var exitX = layoutInfo.w + 56;
+    var exitY = layoutInfo.h + 44;
+
+    // Schedule each target click evenly across [animStart + 0.55, animEnd - 0.45]
+    var clickTimes = [];
+    if (n === 1) {
+      clickTimes.push(animStart + Math.min(0.95, activeSpan * 0.42));
+    } else if (n > 1) {
+      var firstClick = animStart + Math.min(0.75, activeSpan * 0.24);
+      var lastClick = animEnd - Math.min(0.72, activeSpan * 0.22);
+      for (var k = 0; k < n; k++) {
+        var frac = n > 1 ? k / (n - 1) : 0;
+        clickTimes.push(firstClick + (lastClick - firstClick) * frac);
+      }
+    }
+
+    // Cursor position & click dip
+    var curX = entryX;
+    var curY = entryY;
+    var curAlpha = 0.0;
+    var curScale = 1.0;
+
+    if (n > 0 && t >= animStart && t <= animEnd) {
+      // Fade cursor in/out smoothly
+      var fadeIn = clamp01((t - animStart) / 0.22);
+      var fadeOut = clamp01((animEnd - t) / 0.25);
+      curAlpha = Math.min(fadeIn, fadeOut);
+
+      // Determine segment along cursor path
+      var travelDur = 0.48;
+      if (t < clickTimes[0]) {
+        var u0 = easeInOutCubic((t - animStart) / Math.max(0.18, clickTimes[0] - animStart));
+        var ctrl0X = (entryX + pts[0].cx) * 0.5 + 24;
+        var ctrl0Y = Math.max(entryY, pts[0].cy) + 26;
+        curX = quadBezier(entryX, ctrl0X, pts[0].cx, u0);
+        curY = quadBezier(entryY, ctrl0Y, pts[0].cy, u0);
+      } else {
+        var foundSeg = false;
+        for (var j = 0; j < n; j++) {
+          var ct = clickTimes[j];
+          var holdEnd = ct + 0.34;
+          if (j < n - 1) {
+            var nextCt = clickTimes[j + 1];
+            var moveStart = Math.min(holdEnd, nextCt - 0.25);
+            if (t >= ct && t < moveStart) {
+              curX = pts[j].cx;
+              curY = pts[j].cy;
+              foundSeg = true;
+              break;
+            } else if (t >= moveStart && t < nextCt) {
+              var uj = easeInOutCubic((t - moveStart) / Math.max(0.15, nextCt - moveStart));
+              var midX = (pts[j].cx + pts[j + 1].cx) * 0.5;
+              var midY = Math.min(pts[j].cy, pts[j + 1].cy) - 24;
+              curX = quadBezier(pts[j].cx, midX, pts[j + 1].cx, uj);
+              curY = quadBezier(pts[j].cy, midY, pts[j + 1].cy, uj);
+              foundSeg = true;
+              break;
+            }
+          } else {
+            var exitStart = Math.min(ct + 0.45, animEnd - 0.35);
+            if (t >= ct && t < exitStart) {
+              curX = pts[j].cx;
+              curY = pts[j].cy;
+              foundSeg = true;
+              break;
+            } else if (t >= exitStart) {
+              var ue = easeInOutCubic((t - exitStart) / Math.max(0.18, animEnd - exitStart));
+              curX = quadBezier(pts[j].cx, pts[j].cx + 30, exitX, ue);
+              curY = quadBezier(pts[j].cy, exitY + 12, exitY, ue);
+              foundSeg = true;
+              break;
+            }
+          }
+        }
+        if (!foundSeg) {
+          curX = exitX;
+          curY = exitY;
+        }
       }
 
-      function easeOutCubic(p) {
-        const c = Math.max(0, Math.min(1, p));
-        return 1 - Math.pow(1 - c, 3);
+      // Apply cursor press dip on any click moment
+      for (var cIdx = 0; cIdx < n; cIdx++) {
+        var dtClick = t - clickTimes[cIdx];
+        if (dtClick >= 0 && dtClick < 0.22) {
+          var pressPhase = dtClick / 0.22;
+          // Dip down to 0.84 at 0.35, rebound to 1.0
+          var dip = pressPhase < 0.4 ? (pressPhase / 0.4) : (1 - (pressPhase - 0.4) / 0.6);
+          curScale = 1.0 - 0.16 * clamp01(dip);
+          break;
+        }
+      }
+    }
+
+    cursorEl.style.opacity = curAlpha.toFixed(4);
+    cursorEl.style.transform =
+      'translate3d(' + (curX - 6).toFixed(2) + 'px, ' + (curY - 4).toFixed(2) + 'px, 0) scale(' + curScale.toFixed(4) + ')';
+
+    // 3. Per-button state flip, press bounce (0.94 -> 1.04), ripple, bell rattle, hype burst
+    var clickedIds = [];
+    for (var b = 0; b < n; b++) {
+      var item = pts[b];
+      var el = item.el;
+      var clickAt = clickTimes[b];
+      var dt = t - clickAt;
+      var isClicked = dt >= 0.06;
+
+      if (isClicked) {
+        el.classList.add('is-clicked');
+        clickedIds.push(item.id);
+      } else {
+        el.classList.remove('is-clicked');
       }
 
-      function renderCardMarkup() {
-        const wrap = document.getElementById('cardWrap');
-        if (!wrap) return;
-        const v = state.variant;
-        const t = esc(state.title);
-        const s = esc(state.subtitle);
-        let html = '';
+      // Update label & idle/clicked icons
+      var labelEl = el.querySelector('[data-role="label"]');
+      if (labelEl) {
+        labelEl.textContent = isClicked
+          ? (el.getAttribute('data-clicked-label') || el.getAttribute('data-label') || '')
+          : (el.getAttribute('data-label') || '');
+      }
+      var idleIcon = el.querySelector('[data-role="icon-idle"]');
+      var activeIcon = el.querySelector('[data-role="icon-clicked"]');
+      if (idleIcon && activeIcon) {
+        idleIcon.style.display = isClicked ? 'none' : 'inline-flex';
+        activeIcon.style.display = isClicked ? 'inline-flex' : 'none';
+      }
 
-        if (v === 'like_support') {
-          html =
-            '<div class="cta-card" style="border-color: rgba(245, 158, 11, 0.42);">' +
-              '<div class="cta-icon" style="background: rgba(245, 158, 11, 0.18); border: 2px solid rgba(245, 158, 11, 0.42); color: #fcd34d;">👍</div>' +
-              '<div class="cta-text">' +
-                '<div class="cta-title">' + t + '</div>' +
-                '<div class="cta-subtitle">' + s + '</div>' +
-              '</div>' +
-              '<div class="cta-btn cta-btn-amber">BEĞEN</div>' +
-            '</div>';
-        } else if (v === 'comment_question') {
-          html =
-            '<div class="cta-card" style="border-color: rgba(56, 189, 248, 0.45);">' +
-              '<div class="cta-icon" style="background: rgba(56, 189, 248, 0.16); border: 2px solid rgba(56, 189, 248, 0.42); color: #7dd3fc;">💬</div>' +
-              '<div class="cta-text">' +
-                '<div class="cta-eyebrow" style="color: #7dd3fc;">YORUMLARDA BULUŞALIM</div>' +
-                '<div class="cta-title">' + t + '</div>' +
-                '<div class="cta-subtitle">' + s + '</div>' +
-              '</div>' +
-            '</div>';
-        } else if (v === 'triple_engage') {
-          html =
-            '<div class="cta-card cta-pill">' +
-              '<div class="cta-text">' +
-                '<div class="cta-title" style="font-size: 20px;">' + t + '</div>' +
-              '</div>' +
-              '<div class="cta-chip">👍 Beğen</div>' +
-              '<div class="cta-btn">ABONE OL</div>' +
-              '<div class="cta-bell">🔔</div>' +
-            '</div>';
-        } else if (v === 'archive_series') {
-          html =
-            '<div class="cta-card cta-series">' +
-              '<div class="cta-icon" style="background: rgba(217, 155, 38, 0.18); color: #fde68a;">📺</div>' +
-              '<div class="cta-text">' +
-                '<div class="cta-eyebrow" style="color: #d99b26;">BELGESEL SERİSİ</div>' +
-                '<div class="cta-title">' + t + '</div>' +
-                '<div class="cta-subtitle">' + s + '</div>' +
-              '</div>' +
-            '</div>';
-        } else if (v === 'minimal_badge') {
-          html =
-            '<div class="cta-card cta-minimal">' +
-              '<div class="cta-icon" style="width: 38px; height: 38px; border-radius: 999px; font-size: 18px; background: rgba(245, 158, 11, 0.18); color: #fcd34d;">🏛️</div>' +
-              '<div class="cta-text"><div class="cta-title" style="font-size: 19px;">' + t + '</div></div>' +
-              '<div class="cta-btn" style="padding: 7px 16px; font-size: 12px;">' + s + '</div>' +
-            '</div>';
+      // Button scale: hover lift just before click -> 0.94 press -> 1.04 pop -> 1.00 settle
+      var btnScale = 1.0;
+      var btnDx = 0.0;
+      if (dt >= -0.18 && dt < 0) {
+        btnScale = 1.0 + 0.03 * easeOutCubic((dt + 0.18) / 0.18);
+      } else if (dt >= 0 && dt < 0.10) {
+        btnScale = 1.03 - 0.09 * (dt / 0.10); // -> 0.94
+      } else if (dt >= 0.10 && dt < 0.26) {
+        btnScale = 0.94 + 0.10 * easeOutCubic((dt - 0.10) / 0.16); // -> 1.04
+      } else if (dt >= 0.26 && dt < 0.44) {
+        btnScale = 1.04 - 0.04 * easeOutCubic((dt - 0.26) / 0.18); // -> 1.00
+      }
+
+      // Bell damped horizontal ring oscillation (strictly 0deg flat 2D!) + radiating sound waves
+      var waveL = el.querySelector('[data-role="bell-wave-l"]');
+      var waveR = el.querySelector('[data-role="bell-wave-r"]');
+      if (item.id === 'bell' && dt >= 0.06 && dt < 1.05) {
+        var bT = dt - 0.06;
+        var damp = Math.exp(-bT * 3.6);
+        btnDx = Math.sin(bT * 42.0) * 5.2 * damp;
+        var wavePhase = clamp01(bT / 0.85);
+        var waveAlpha = Math.sin(wavePhase * Math.PI) * 0.95;
+        var waveSpread = 2 + wavePhase * 10;
+        if (waveL) {
+          waveL.style.opacity = waveAlpha.toFixed(4);
+          waveL.style.transform = 'translate3d(' + (-waveSpread).toFixed(2) + 'px, 0, 0) scale(' + (0.85 + 0.3 * wavePhase).toFixed(3) + ')';
+        }
+        if (waveR) {
+          waveR.style.opacity = waveAlpha.toFixed(4);
+          waveR.style.transform = 'translate3d(' + waveSpread.toFixed(2) + 'px, 0, 0) scale(' + (0.85 + 0.3 * wavePhase).toFixed(3) + ')';
+        }
+      } else {
+        if (waveL) waveL.style.opacity = '0';
+        if (waveR) waveR.style.opacity = '0';
+      }
+
+      // Hype sparkle burst
+      var hypeBurst = el.querySelector('[data-role="hype-burst"]');
+      if (hypeBurst) {
+        if (dt >= 0.05 && dt < 0.72) {
+          var hp = (dt - 0.05) / 0.67;
+          hypeBurst.style.opacity = ((1 - hp) * 0.95).toFixed(4);
+          hypeBurst.style.transform = 'translate3d(0, 0, 0) scale(' + (0.55 + 0.85 * easeOutCubic(hp)).toFixed(4) + ')';
         } else {
-          // subscribe_bell
-          html =
-            '<div class="cta-card cta-pill">' +
-              '<div class="cta-text">' +
-                '<div class="cta-title" style="font-size: 21px;">' + t + '</div>' +
-                '<div class="cta-subtitle">' + s + '</div>' +
-              '</div>' +
-              '<div class="cta-btn">ABONE OL</div>' +
-              '<div class="cta-bell">🔔</div>' +
-            '</div>';
+          hypeBurst.style.opacity = '0';
         }
-
-        wrap.innerHTML = html;
-        wrap.style.left = Math.round(state.x) + 'px';
-        wrap.style.top = Math.round(state.y) + 'px';
       }
 
-      window.initMotion = function (data) {
-        const d = data || window.__MOTION_DATA__ || {};
-        const variant = DEFAULTS[d.variant] ? d.variant : 'subscribe_bell';
-        const def = DEFAULTS[variant];
-        const channelName = String(d.channelName || '').trim();
-        const fallbackTitle =
-          (variant === 'subscribe_bell' || variant === 'triple_engage' || variant === 'minimal_badge') && channelName
-            ? channelName
-            : def.title;
+      el.style.transform =
+        'translate3d(' + btnDx.toFixed(2) + 'px, 0, 0) scale(' + btnScale.toFixed(4) + ')';
 
-        state = {
-          variant: variant,
-          durationSec: Math.max(3.0, Math.min(15.0, Number(d.durationSec) || 6.0)),
-          x: Math.max(48, Math.min(1872, Number(d.overlayX != null ? d.overlayX : d.x) || 1332)),
-          y: Math.max(48, Math.min(1032, Number(d.overlayY != null ? d.overlayY : d.y) || 912)),
-          scale: Math.max(0.75, Math.min(1.25, Number(d.scale) || 1.0)),
-          title: String(d.customTitle || '').trim() || fallbackTitle,
-          subtitle: String(d.customSubtitle || '').trim() || def.subtitle,
-        };
-        renderCardMarkup();
-        window.setTime(0, state.durationSec);
-      };
-
-      window.setTime = function (tSec, durationSec) {
-        const wrap = document.getElementById('cardWrap');
-        if (!wrap) return;
-        const dur = Math.max(1.0, Number(durationSec) || state.durationSec || 6.0);
-        const t = Math.max(0, Math.min(dur, Number(tSec) || 0));
-        const enterDur = 0.45;
-        const exitDur = 0.45;
-
-        let opacity = 1.0;
-        let offsetY = 0.0;
-        if (t < enterDur) {
-          const e = easeOutCubic(t / enterDur);
-          opacity = e;
-          offsetY = (1 - e) * 20;
-        } else if (t > dur - exitDur) {
-          const e = easeOutCubic((dur - t) / exitDur);
-          opacity = e;
-          offsetY = (1 - e) * 14;
+      // Expanding Red-White Click Ripple
+      var ripple = el.querySelector('[data-role="ripple"]');
+      if (ripple) {
+        if (dt >= 0.02 && dt < 0.56) {
+          var rp = (dt - 0.02) / 0.54;
+          var rScale = 0.45 + 1.85 * easeOutCubic(rp);
+          var rAlpha = (1 - easeOutCubic(rp)) * 0.92;
+          ripple.style.opacity = rAlpha.toFixed(4);
+          ripple.style.transform = 'translate3d(0, 0, 0) scale(' + rScale.toFixed(4) + ')';
+        } else {
+          ripple.style.opacity = '0';
         }
-
-        // Pure flat 2D transform (0deg rotation, 0px blur)
-        wrap.style.opacity = opacity.toFixed(4);
-        wrap.style.transform =
-          'translate3d(0px, ' + offsetY.toFixed(2) + 'px, 0px) scale(' + state.scale.toFixed(3) + ')';
-      };
-
-      if (window.__MOTION_DATA__) {
-        window.initMotion(window.__MOTION_DATA__);
       }
-    })();
-  </script>
+    }
+
+    window.__YT_CTA_ANIM_STATE__ = {
+      variant: variant,
+      t: t,
+      duration: dur,
+      cardAlpha: cardAlpha,
+      cursorVisible: curAlpha > 0.05,
+      cursorX: Math.round(curX * 10) / 10,
+      cursorY: Math.round(curY * 10) / 10,
+      clickedIds: clickedIds
+    };
+  };
+
+  window.setTime(0, 6.0);
+})();
+</script>
 </body>
 </html>

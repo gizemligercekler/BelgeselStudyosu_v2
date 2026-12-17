@@ -241,7 +241,10 @@ import {
   CinemaVfxPreviewProfile,
   resolvePreviewAtmosphereProfiles,
 } from './CinemaVfxPreviewOverlay';
-import type { SceneVfxPatch } from '../utils/vfxFlatList';
+import {
+  applySceneVfxPatchWithMotionSync,
+  type SceneVfxPatch,
+} from '../utils/vfxFlatList';
 import {
   notifyError,
   notifySuccess,
@@ -4067,14 +4070,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
   const handleChangeSceneAtmosphereFx = useCallback(
     (sceneIdx: number, scene: TimelineScene, patch: SceneVfxPatch) => {
-      const normalizedPatch: Partial<TimelineScene> = {
-        atmosphereFxOverride:
-          patch.atmosphereFxOverride === 'auto' ? undefined : patch.atmosphereFxOverride,
-        atmosphereFxLayers:
-          Array.isArray(patch.atmosphereFxLayers) && patch.atmosphereFxLayers.length > 0
-            ? patch.atmosphereFxLayers
-            : undefined,
-      };
+      const normalizedPatch = applySceneVfxPatchWithMotionSync(scene, patch);
       const updatedScenes = latestScenesForMotionRef.current.map((sc, i) =>
         i === sceneIdx || sc.id === scene.id ? { ...sc, ...normalizedPatch } : sc
       );
@@ -6185,9 +6181,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 />
               )}
 
-              {/* v5.2.3: Live 1:1 Positionable YouTube Engagement Animations Preview */}
+              {/* v5.2.5: Live 1:1 Animated Red-White Positionable YouTube Engagement Preview */}
               {activeYoutubeCtaPlacements.map((placement) => {
                 const posStyle = resolveYoutubeCtaPreviewPosition(placement);
+                const elapsedInPlacement = Math.max(0, playheadSec - placement.startSec);
                 return (
                   <div
                     key={placement.id}
@@ -6195,7 +6192,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     style={posStyle}
                     className="pointer-events-none absolute z-20 transition-all duration-300"
                   >
-                    <YoutubeCtaOverlayCard placement={placement} channelName={channelName} />
+                    <YoutubeCtaOverlayCard
+                      placement={placement}
+                      channelName={channelName}
+                      elapsedSec={elapsedInPlacement}
+                      durationSec={placement.durationSec}
+                    />
                   </div>
                 );
               })}

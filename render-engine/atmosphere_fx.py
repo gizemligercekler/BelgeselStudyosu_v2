@@ -24,7 +24,7 @@ import unicodedata
 # Public Constants & Configuration
 # ---------------------------------------------------------------------------
 
-FX_CACHE_VERSION = "v524"
+FX_CACHE_VERSION = "v525"
 FX_WIDTH = 960
 FX_HEIGHT = 540
 FX_FPS = 30
@@ -98,6 +98,7 @@ EXCLUDED_VISUAL_TEMPLATES: frozenset[str] = frozenset({
     "custom_html",
     "data_chart",
     "route_map",
+    "empire_map",
     "timeline_bar",
     "highlighter_doc",
     "split_compare",
@@ -107,11 +108,11 @@ EXCLUDED_VISUAL_TEMPLATES: frozenset[str] = frozenset({
 
 REAL_AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".wav", ".ogg", ".m4a", ".flac"})
 
-# v5.2.4 Calibrated cinema screen-blend opacities: H.264 5 Mbps resilient & clearly visible without fatiguing or washing out
+# v5.2.5 Calibrated cinema screen-blend opacities: H.264 5 Mbps resilient & boosted smoke clarity (0.38 / 0.56)
 PROFILE_OPACITY: dict[str, dict[str, float]] = {
     "lightning": {"subtle": 0.50, "vivid": 0.72},
     "rain": {"subtle": 0.56, "vivid": 0.82},
-    "smoke": {"subtle": 0.30, "vivid": 0.46},
+    "smoke": {"subtle": 0.38, "vivid": 0.56},
     "embers": {"subtle": 0.36, "vivid": 0.54},
     "mist_wind": {"subtle": 0.28, "vivid": 0.44},
     "god_rays": {"subtle": 0.34, "vivid": 0.52},

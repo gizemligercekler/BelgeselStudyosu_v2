@@ -1,5 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, Eye, MessageSquare, Plus, Sparkles, ThumbsUp, Trash2, Tv, X } from 'lucide-react';
+import {
+  Bell,
+  Bookmark,
+  Eye,
+  Flame,
+  MessageSquare,
+  Play,
+  Plus,
+  Share2,
+  ThumbsUp,
+  Trash2,
+  Tv,
+  X,
+} from 'lucide-react';
 import type {
   YoutubeCtaAnchor,
   YoutubeCtaPlacement,
@@ -9,6 +22,7 @@ import {
   clampCtaCustomPercent,
   clampCtaDurationSec,
   clampCtaScale,
+  computeNextYoutubeCtaStartSec,
   createDefaultYoutubeCtaPlacement,
   formatCtaTimecode,
   getYoutubeCtaAnchorLabel,
@@ -31,39 +45,95 @@ export interface YoutubeCtaOverlayCardProps {
   >;
   channelName?: string;
   compact?: boolean;
+  /** Live playback elapsed seconds inside this CTA's [0..durationSec] window */
+  elapsedSec?: number;
+  durationSec?: number;
 }
 
 /**
- * Broadcast-safe flat 2D YouTube engagement card (zero 3D skew, zero heavy blur).
- * Shared 1:1 between the Step2Timeline live player preview and the modal mini previews.
+ * Broadcast-safe flat 2D YouTube engagement card (v5.2.5: crisp YouTube Red #FF0033 / White #FFFFFF
+ * palette with live sequential click-state transitions matching youtube_cta_custom.html).
  */
 export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   placement,
   channelName,
   compact = false,
+  elapsedSec,
+  durationSec = 6.0,
 }) => {
   const meta = getYoutubeCtaVariantMeta(placement.variantId);
+  const usesChannelTitle =
+    meta.id === 'subscribe_bell' ||
+    meta.id === 'triple_engage' ||
+    meta.id === 'minimal_badge' ||
+    meta.id === 'subscribe_like_pair' ||
+    meta.id === 'hype_subscribe_bar';
   const titleText =
     placement.customTitle?.trim() ||
-    (meta.id === 'subscribe_bell' || meta.id === 'triple_engage' || meta.id === 'minimal_badge'
-      ? channelName?.trim() || meta.defaultTitle
-      : meta.defaultTitle);
+    (usesChannelTitle ? channelName?.trim() || meta.defaultTitle : meta.defaultTitle);
   const subtitleText = placement.customSubtitle?.trim() || meta.defaultSubtitle;
+
+  // Deterministic live animation phase when playing (0..1 across durationSec)
+  const isLivePlayback = typeof elapsedSec === 'number' && Number.isFinite(elapsedSec);
+  const dur = Math.max(2.0, Number(durationSec) || 6.0);
+  const relT = isLivePlayback ? Math.max(0, Math.min(dur, elapsedSec)) : -1;
+  const click1Done = isLivePlayback && relT >= Math.min(1.5, dur * 0.28);
+  const click2Done = isLivePlayback && relT >= Math.min(2.8, dur * 0.50);
+  const click3Done = isLivePlayback && relT >= Math.min(3.9, dur * 0.68);
+  const pulseCls = isLivePlayback ? '' : 'animate-pulse';
+
+  const ytPlayMark = (
+    <span
+      className={`flex shrink-0 items-center justify-center rounded-md bg-[#FF0033] text-white shadow-sm shadow-[#FF0033]/40 ${
+        compact ? 'h-5 w-7' : 'h-6 w-8'
+      }`}
+    >
+      <Play className={compact ? 'h-2.5 w-2.5 fill-white' : 'h-3 w-3 fill-white'} />
+    </span>
+  );
+
+  const renderRedWhiteBtn = (
+    idleLabel: string,
+    clickedLabel: string,
+    clicked: boolean,
+    variantStyle: 'red' | 'white' | 'ghost',
+    icon?: React.ReactNode
+  ) => {
+    const cls =
+      variantStyle === 'red'
+        ? clicked
+          ? 'bg-white text-[#0B0E15] border-white scale-105'
+          : 'bg-[#FF0033] text-white border-[#FF0033]'
+        : clicked
+          ? 'bg-[#FF0033] text-white border-[#FF0033] scale-105'
+          : variantStyle === 'white'
+            ? 'bg-white text-[#0B0E15] border-white'
+            : 'bg-white/12 text-white border-white/35';
+    return (
+      <span
+        className={`inline-flex shrink-0 items-center gap-1 rounded-full border font-extrabold uppercase tracking-wide transition-all duration-300 ${
+          compact ? 'px-2 py-0.5 text-[9.5px]' : 'px-2.5 py-1 text-[10.5px]'
+        } ${cls}`}
+      >
+        {icon}
+        <span>{clicked ? clickedLabel : idleLabel}</span>
+        {clicked && variantStyle === 'red' && (
+          <span className="font-black text-[#FF0033]">✓</span>
+        )}
+      </span>
+    );
+  };
 
   if (meta.id === 'minimal_badge') {
     return (
       <div
-        className={`inline-flex items-center gap-2 rounded-full border border-amber-300/35 bg-[#0B0F17]/82 text-[#F8FAFC] shadow-lg shadow-black/50 ${
+        className={`inline-flex items-center gap-2 rounded-full border border-white/25 bg-[#0B0E15]/92 text-white shadow-lg shadow-black/60 ${
           compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-xs'
         }`}
       >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-[11px] text-amber-300">
-          🏛️
-        </span>
-        <span className="max-w-[170px] truncate font-semibold tracking-tight">{titleText}</span>
-        <span className="rounded-full bg-[#DC2626] px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white">
-          {subtitleText}
-        </span>
+        {ytPlayMark}
+        <span className="max-w-[170px] truncate font-bold tracking-tight">{titleText}</span>
+        {renderRedWhiteBtn(subtitleText || 'ABONE OL', 'ABONE OLUNDU', click1Done, 'red')}
       </div>
     );
   }
@@ -71,24 +141,34 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   if (meta.id === 'like_support') {
     return (
       <div
-        className={`flex items-center gap-2.5 rounded-xl border border-amber-400/35 bg-[#0E141F]/92 text-[#F8FAFC] shadow-xl shadow-black/60 ${
+        className={`flex items-center gap-2.5 rounded-xl border border-white/20 border-l-4 border-l-[#FF0033] bg-[#0B0E15]/93 text-white shadow-xl shadow-black/65 ${
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-500/18 text-amber-300">
+        <div
+          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors duration-300 ${
+            click1Done
+              ? 'border-[#FF0033] bg-[#FF0033] text-white'
+              : 'border-[#FF0033]/55 bg-[#FF0033]/18 text-white'
+          }`}
+        >
           <ThumbsUp className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1">
-          <p className={`truncate font-semibold text-[#F8FAFC] ${compact ? 'text-[11px]' : 'text-xs'}`}>
+          <p className={`truncate font-bold text-white ${compact ? 'text-[10.5px]' : 'text-xs'}`}>
             {titleText}
           </p>
-          <p className={`truncate text-[#CBD5E1] ${compact ? 'text-[9px]' : 'text-[11px]'}`}>
+          <p className={`truncate text-slate-200 ${compact ? 'text-[9px]' : 'text-[10.5px]'}`}>
             {subtitleText}
           </p>
         </div>
-        <span className="shrink-0 rounded-md bg-amber-400 px-2 py-1 text-[10px] font-bold uppercase text-[#0B0F17]">
-          BEĞEN
-        </span>
+        {renderRedWhiteBtn(
+          'BEĞEN',
+          'BEĞENİLDİ',
+          click1Done,
+          'white',
+          <ThumbsUp className={`h-2.5 w-2.5 ${pulseCls}`} />
+        )}
       </div>
     );
   }
@@ -96,24 +176,25 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   if (meta.id === 'comment_question') {
     return (
       <div
-        className={`flex items-start gap-2.5 rounded-xl border border-sky-400/40 bg-[#0E141F]/94 text-[#F8FAFC] shadow-xl shadow-black/60 ${
-          compact ? 'max-w-[270px] px-2.5 py-1.5' : 'max-w-[360px] px-3.5 py-2.5'
+        className={`flex items-center gap-2.5 rounded-xl border border-white/20 border-l-4 border-l-[#FF0033] bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
+          compact ? 'max-w-[295px] px-2.5 py-1.5' : 'max-w-[390px] px-3.5 py-2.5'
         }`}
       >
-        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-sky-400/35 bg-sky-500/18 text-sky-300">
+        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#FF0033]/55 bg-[#FF0033]/18 text-white">
           <MessageSquare className="h-3.5 w-3.5" />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-bold uppercase tracking-wider text-sky-300">
+          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
             YORUMLARDA BULUŞALIM
           </p>
-          <p className={`mt-0.5 font-semibold leading-snug text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+          <p className={`mt-0.5 font-bold leading-snug text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
           </p>
-          <p className={`mt-0.5 text-[#94A3B8] ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
+          <p className={`mt-0.5 text-slate-300 ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
             {subtitleText}
           </p>
         </div>
+        {renderRedWhiteBtn('YORUM YAP', 'YORUM YAZ', click1Done, 'red')}
       </div>
     );
   }
@@ -121,24 +202,30 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   if (meta.id === 'triple_engage') {
     return (
       <div
-        className={`flex items-center gap-2 rounded-full border border-white/15 bg-[#0C111B]/94 text-white shadow-xl shadow-black/60 ${
+        className={`flex items-center gap-2 rounded-full border border-white/22 bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
         }`}
       >
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-amber-400/20 text-amber-300">
-          <Sparkles className="h-3.5 w-3.5" />
-        </span>
-        <span className={`max-w-[140px] truncate font-semibold ${compact ? 'text-[10px]' : 'text-xs'}`}>
+        {ytPlayMark}
+        <span className={`max-w-[130px] truncate font-bold ${compact ? 'text-[10px]' : 'text-xs'}`}>
           {titleText}
         </span>
-        <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-          <ThumbsUp className="h-2.5 w-2.5" /> Beğen
-        </span>
-        <span className="inline-flex items-center gap-1 rounded-full bg-[#DC2626] px-2.5 py-0.5 text-[10px] font-bold uppercase text-white">
-          Abone Ol
-        </span>
-        <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-amber-300/40 bg-amber-400/15 text-amber-200">
-          <Bell className="h-3 w-3" />
+        {renderRedWhiteBtn(
+          'BEĞEN',
+          'BEĞENİLDİ',
+          click1Done,
+          'white',
+          <ThumbsUp className="h-2.5 w-2.5" />
+        )}
+        {renderRedWhiteBtn('ABONE OL', 'ABONE OLUNDU', click2Done, 'red')}
+        <span
+          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition-all duration-300 ${
+            click3Done
+              ? 'scale-110 border-[#FF0033] bg-[#FF0033] text-white'
+              : 'border-white/35 bg-white/12 text-white'
+          }`}
+        >
+          <Bell className={`h-3 w-3 ${click3Done ? 'animate-bounce' : pulseCls}`} />
         </span>
       </div>
     );
@@ -147,24 +234,149 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   if (meta.id === 'archive_series') {
     return (
       <div
-        className={`flex items-center gap-2.5 rounded-xl border-l-4 border-[#D99B26] border-y border-r border-y-white/12 border-r-white/12 bg-[#0E141F]/94 text-[#F8FAFC] shadow-xl shadow-black/60 ${
+        className={`flex items-center gap-2.5 rounded-xl border border-white/20 border-l-4 border-l-[#FF0033] bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#D99B26]/18 text-[#FDE68A]">
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#FF0033]/55 bg-[#FF0033]/18 text-white">
           <Tv className="h-4 w-4" />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-bold uppercase tracking-wider text-[#D99B26]">
-            BELGESEL SERİSİ
+          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            BELGESEL ARŞİVİ
           </p>
-          <p className={`truncate font-semibold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+          <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
           </p>
-          <p className={`truncate text-[#94A3B8] ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
+          <p className={`truncate text-slate-300 ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
             {subtitleText}
           </p>
         </div>
+        {renderRedWhiteBtn('TAKİP ET', 'TAKİPTE', click1Done, 'red')}
+      </div>
+    );
+  }
+
+  if (meta.id === 'subscribe_like_pair') {
+    return (
+      <div
+        className={`flex items-center gap-2 rounded-full border border-white/22 bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
+          compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
+        }`}
+      >
+        {ytPlayMark}
+        <div className="min-w-0">
+          <p className={`max-w-[140px] truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+            {titleText}
+          </p>
+          {!compact && (
+            <p className="max-w-[160px] truncate text-[10px] text-slate-300">{subtitleText}</p>
+          )}
+        </div>
+        {renderRedWhiteBtn('ABONE OL', 'ABONE OLUNDU', click1Done, 'red')}
+        {renderRedWhiteBtn(
+          'BEĞEN',
+          'BEĞENİLDİ',
+          click2Done,
+          'white',
+          <ThumbsUp className="h-2.5 w-2.5" />
+        )}
+      </div>
+    );
+  }
+
+  if (meta.id === 'like_comment_pair') {
+    return (
+      <div
+        className={`flex items-center gap-2.5 rounded-xl border border-white/20 border-l-4 border-l-[#FF0033] bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
+          compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            İZLEYİCİ ETKİLEŞİMİ
+          </p>
+          <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+            {titleText}
+          </p>
+        </div>
+        {renderRedWhiteBtn(
+          'BEĞEN',
+          'BEĞENİLDİ',
+          click1Done,
+          'white',
+          <ThumbsUp className="h-2.5 w-2.5" />
+        )}
+        {renderRedWhiteBtn(
+          'YORUM YAP',
+          'YORUM YAZ',
+          click2Done,
+          'red',
+          <MessageSquare className="h-2.5 w-2.5" />
+        )}
+      </div>
+    );
+  }
+
+  if (meta.id === 'hype_subscribe_bar') {
+    return (
+      <div
+        className={`flex items-center gap-2 rounded-full border border-white/22 bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
+          compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
+        }`}
+      >
+        {ytPlayMark}
+        <span className={`max-w-[120px] truncate font-bold ${compact ? 'text-[10px]' : 'text-xs'}`}>
+          {titleText}
+        </span>
+        {renderRedWhiteBtn(
+          'HYPE',
+          'HYPE +1',
+          click1Done,
+          'white',
+          <Flame className={`h-2.5 w-2.5 ${click1Done ? 'text-white' : 'text-[#FF0033]'} ${pulseCls}`} />
+        )}
+        {renderRedWhiteBtn('ABONE OL', 'ABONE OLUNDU', click2Done, 'red')}
+        {renderRedWhiteBtn(
+          'BEĞEN',
+          'BEĞENİLDİ',
+          click3Done,
+          'ghost',
+          <ThumbsUp className="h-2.5 w-2.5" />
+        )}
+      </div>
+    );
+  }
+
+  if (meta.id === 'share_save_card') {
+    return (
+      <div
+        className={`flex items-center gap-2.5 rounded-xl border border-white/20 border-l-4 border-l-[#FF0033] bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
+          compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            ARŞİVLE &amp; PAYLAŞ
+          </p>
+          <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+            {titleText}
+          </p>
+        </div>
+        {renderRedWhiteBtn(
+          'PAYLAŞ',
+          'PAYLAŞILDI',
+          click1Done,
+          'white',
+          <Share2 className="h-2.5 w-2.5" />
+        )}
+        {renderRedWhiteBtn(
+          'KAYDET',
+          'KAYDEDİLDİ',
+          click2Done,
+          'red',
+          <Bookmark className="h-2.5 w-2.5" />
+        )}
       </div>
     );
   }
@@ -172,23 +384,28 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   // Default: subscribe_bell
   return (
     <div
-      className={`flex items-center gap-2.5 rounded-full border border-white/15 bg-[#0D131E]/94 text-[#F8FAFC] shadow-xl shadow-black/60 ${
+      className={`flex items-center gap-2.5 rounded-full border border-white/22 bg-[#0B0E15]/94 text-white shadow-xl shadow-black/65 ${
         compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
       }`}
     >
+      {ytPlayMark}
       <div className="min-w-0">
-        <p className={`truncate font-semibold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
+        <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
           {titleText}
         </p>
-        <p className={`truncate text-[#94A3B8] ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
+        <p className={`truncate text-slate-300 ${compact ? 'text-[9px]' : 'text-[10px]'}`}>
           {subtitleText}
         </p>
       </div>
-      <span className="shrink-0 rounded-full bg-[#DC2626] px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-white">
-        ABONE OL
-      </span>
-      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-amber-300/40 bg-amber-400/18 text-amber-200">
-        <Bell className="h-3 w-3" />
+      {renderRedWhiteBtn('ABONE OL', 'ABONE OLUNDU', click1Done, 'red')}
+      <span
+        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition-all duration-300 ${
+          click2Done
+            ? 'scale-110 border-[#FF0033] bg-[#FF0033] text-white'
+            : 'border-white/35 bg-white/12 text-white'
+        }`}
+      >
+        <Bell className={`h-3 w-3 ${click2Done ? 'animate-bounce' : pulseCls}`} />
       </span>
     </div>
   );
@@ -262,11 +479,21 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
     onChangePlacements(next);
   };
 
+  const nextAppendStartSec = computeNextYoutubeCtaStartSec(
+    placements,
+    totalDurationSec,
+    currentPlaybackSec
+  );
+
   const handleAddPlacement = () => {
-    const safeStart = Math.max(0, Math.round(currentPlaybackSec));
+    const nextStart = computeNextYoutubeCtaStartSec(
+      placements,
+      totalDurationSec,
+      currentPlaybackSec
+    );
     const variantCycle: YoutubeCtaVariantId[] = YOUTUBE_CTA_VARIANTS.map((v) => v.id);
     const nextVariant = variantCycle[placements.length % variantCycle.length] || 'subscribe_bell';
-    const created = createDefaultYoutubeCtaPlacement(safeStart, nextVariant);
+    const created = createDefaultYoutubeCtaPlacement(nextStart, nextVariant);
     const next = [...placements, created].sort((a, b) => a.startSec - b.startSec);
     onChangePlacements(next);
   };
@@ -313,7 +540,7 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
               <span>YouTube Etkileşim Animasyonları ({placements.length})</span>
             </h2>
             <p className="mt-0.5 text-xs text-[#94A3B8]">
-              6 farklı broadcast-kalitesi düz 2D şablon · İstediğiniz dakika ve 9 bölge / özel koordinatta.
+              10 farklı kırmızı-beyaz hareketli 2D şablon · İmleçli tıklama + 9 bölge / özel koordinat.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -321,10 +548,12 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
               type="button"
               onClick={handleAddPlacement}
               data-testid="add-youtube-cta-btn"
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#D99B26] px-3.5 py-2 text-xs font-semibold text-[#0B0F17] transition-all hover:bg-[#E5AA38] active:scale-[0.98]"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#FF0033] px-3.5 py-2 text-xs font-semibold text-white transition-all hover:bg-[#E0002D] active:scale-[0.98]"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>Yeni Etkileşim Ekle</span>
+              <span>
+                Yeni Etkileşim Ekle ({formatCtaTimecode(nextAppendStartSec)})
+              </span>
             </button>
             <button
               type="button"
@@ -629,13 +858,13 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
                       {/* 3x3 Grid */}
                       <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/[0.08] bg-[#090D14] p-2">
                         {YOUTUBE_CTA_GRID_ANCHORS.map((zone) => {
-                          const selected = item.anchor === zone.id;
+                          const selected = item.anchor === zone.anchor;
                           return (
                             <button
-                              key={zone.id}
+                              key={zone.anchor}
                               type="button"
                               onClick={() =>
-                                updateItem(item.id, { anchor: zone.id as YoutubeCtaAnchor })
+                                updateItem(item.id, { anchor: zone.anchor as YoutubeCtaAnchor })
                               }
                               className={`cursor-pointer rounded-lg border px-2 py-2.5 text-[11px] font-medium transition-all ${
                                 selected
