@@ -1,5 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { logAction } from '../utils/clientLogger';
+import {
+  computeViewportPopoverPosition,
+  type ViewportPopoverPosition,
+} from '../utils/popoverPosition';
 import {
   Play,
   Pause,
@@ -1796,19 +1801,73 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }, [liveLayers.chapters, burnChapterTitles, chapterTitles, playheadSec, chapterFadeInMs, chapterFadeOutMs]);
 
   const [hudScenePickerOpen, setHudScenePickerOpen] = useState(false);
+  const [hudPickerLayout, setHudPickerLayout] = useState<{
+    pos: ViewportPopoverPosition;
+    bottomAnchorPx: number | null;
+  } | null>(null);
   const hudScenePickerRef = useRef<HTMLDivElement | null>(null);
+  const hudScenePickerMenuRef = useRef<HTMLDivElement | null>(null);
   const hudSceneActiveOptionRef = useRef<HTMLButtonElement | null>(null);
+
+  const updateHudPickerPosition = useCallback(() => {
+    const anchorEl = hudScenePickerRef.current;
+    if (!anchorEl || typeof window === 'undefined') return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const desiredWidth = vw < 640 ? 270 : 320;
+    const desiredMaxHeight = isFullscreen ? Math.max(260, Math.round(vh * 0.55)) : 320;
+    const pos = computeViewportPopoverPosition({
+      anchorRect: rect,
+      popoverWidth: desiredWidth,
+      popoverMaxHeight: desiredMaxHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      gap: 6,
+      margin: 12,
+      align: 'left',
+    });
+    const spaceAbove = rect.top - 6;
+    const bottomAnchorPx =
+      pos.placement === 'top' && spaceAbove - 12 >= 180
+        ? Math.round(Math.max(12, vh - spaceAbove))
+        : null;
+    setHudPickerLayout({ pos, bottomAnchorPx });
+  }, [isFullscreen]);
+
+  useLayoutEffect(() => {
+    if (!hudScenePickerOpen) {
+      setHudPickerLayout(null);
+      return;
+    }
+    updateHudPickerPosition();
+  }, [hudScenePickerOpen, updateHudPickerPosition]);
 
   useEffect(() => {
     if (!hudScenePickerOpen) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (hudScenePickerRef.current && !hudScenePickerRef.current.contains(e.target as Node)) {
-        setHudScenePickerOpen(false);
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (hudScenePickerRef.current?.contains(t) || hudScenePickerMenuRef.current?.contains(t)) {
+        return;
       }
+      setHudScenePickerOpen(false);
+    };
+    const onResize = () => updateHudPickerPosition();
+    const onScroll = (e: Event) => {
+      const t = e.target as Node | null;
+      if (t && hudScenePickerMenuRef.current?.contains(t)) return;
+      updateHudPickerPosition();
     };
     document.addEventListener('mousedown', onPointerDown);
-    return () => document.removeEventListener('mousedown', onPointerDown);
-  }, [hudScenePickerOpen]);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [hudScenePickerOpen, updateHudPickerPosition]);
 
   useEffect(() => {
     if (!hudScenePickerOpen) return;
@@ -5876,7 +5935,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
         className={
           isFullscreen
             ? 'fixed inset-0 z-50 flex flex-col justify-between bg-black p-3 sm:p-5'
-            : 'scroll-mt-16 overflow-hidden rounded-lg border border-white/[0.08] bg-[#131924]'
+            : 'scroll-mt-16 rounded-lg border border-white/[0.08] bg-[#131924]'
         }
       >
         <div
@@ -5896,7 +5955,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           >
             <div
               onDoubleClick={toggleFullscreen}
-              className={`relative aspect-video overflow-hidden bg-[#05070B] ${
+              className={`relative isolate aspect-video overflow-hidden bg-[#05070B] ${
                 isFullscreen
                   ? 'max-h-full w-auto max-w-full rounded-sm border border-white/[0.08]'
                   : 'w-full rounded-md border border-white/[0.08]'
@@ -6093,14 +6152,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 />
               )}
 
-              {/* v5.2.1: Top-Left Scene HUD with instant ◀ / #N/Total / ▶ stepper, quick scene jump selector & scroll-to-card */}
+              {/* v5.2.1 / v5.2.2: Top-Left Scene HUD (z-20 inside isolate stage -> strictly below sticky TopBar z-40) */}
               {activeScene && (
                 <div
                   ref={hudScenePickerRef}
                   data-testid="preview-active-scene-badge"
                   onClick={(e) => e.stopPropagation()}
                   onDoubleClick={(e) => e.stopPropagation()}
-                  className="absolute left-3 top-3 z-30 flex max-w-[calc(100%-128px)] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-black/70 px-1.5 py-1 shadow-lg backdrop-blur-md"
+                  className="absolute left-3 top-3 z-20 flex max-w-[calc(100%-128px)] items-center gap-1.5 rounded-lg border border-white/[0.12] bg-black/70 px-1.5 py-1 shadow-lg backdrop-blur-md"
                 >
                   {/* Tactile Prev / #N/Total Picker / Next */}
                   <div className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-white/[0.06] p-0.5">
@@ -6206,70 +6265,81 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     )}
                   </button>
 
-                  {/* Quick Scene Jump Selector Popover (works in both Normal & Fullscreen) */}
-                  {hudScenePickerOpen && (
-                    <div
-                      data-testid="hud-scene-picker-menu"
-                      role="listbox"
-                      aria-label="Sahneye hızlı atla"
-                      onClick={(e) => e.stopPropagation()}
-                      onDoubleClick={(e) => e.stopPropagation()}
-                      className="absolute left-0 top-full z-40 mt-1.5 w-[270px] overflow-hidden rounded-xl border border-white/[0.15] bg-[#0B0F17]/95 shadow-2xl backdrop-blur-md sm:w-[320px]"
-                    >
-                      <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-1.5 text-[10.5px] font-medium text-[#94A3B8]">
-                        <span>Sahneye Atla</span>
-                        <span className="font-mono tabular-nums text-[#CBD5E1]">
-                          {scenes.length} sahne
-                        </span>
-                      </div>
+                  {/* Quick Scene Jump Selector Popover (v5.2.2: Portalized -> never clipped by 16:9 frame; works in Normal & Fullscreen) */}
+                  {hudScenePickerOpen &&
+                    hudPickerLayout &&
+                    typeof document !== 'undefined' &&
+                    createPortal(
                       <div
-                        className={`overflow-y-auto p-1 ${
-                          isFullscreen ? 'max-h-[55vh]' : 'max-h-[210px] sm:max-h-[260px]'
-                        }`}
+                        ref={hudScenePickerMenuRef}
+                        data-testid="hud-scene-picker-menu"
+                        role="listbox"
+                        aria-label="Sahneye hızlı atla"
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        style={{
+                          position: 'fixed',
+                          left: hudPickerLayout.pos.left,
+                          width: hudPickerLayout.pos.width,
+                          maxHeight: hudPickerLayout.pos.maxHeight,
+                          ...(hudPickerLayout.pos.placement === 'top' &&
+                          hudPickerLayout.bottomAnchorPx !== null
+                            ? { bottom: hudPickerLayout.bottomAnchorPx }
+                            : { top: hudPickerLayout.pos.top }),
+                        }}
+                        className="fixed z-[110] flex flex-col overflow-hidden rounded-xl border border-white/[0.15] bg-[#0B0F17]/95 shadow-2xl backdrop-blur-md"
                       >
-                        {scenes.map((sc, idx) => {
-                          const isCurrent = idx === activeIdx;
-                          const scMediaType = resolveSceneMediaType(sc);
-                          return (
-                            <button
-                              key={sc.id}
-                              ref={isCurrent ? hudSceneActiveOptionRef : undefined}
-                              type="button"
-                              role="option"
-                              aria-selected={isCurrent}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setHudScenePickerOpen(false);
-                                handleJumpToSceneIndex(idx);
-                              }}
-                              onDoubleClick={(e) => e.stopPropagation()}
-                              className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
-                                isCurrent
-                                  ? 'bg-[#D99B26]/20 text-[#FDE68A] ring-1 ring-[#D99B26]/45'
-                                  : 'text-[#E2E8F0] hover:bg-white/[0.08]'
-                              }`}
-                            >
-                              <span className="flex min-w-0 items-center gap-1.5">
-                                <span className="w-8 shrink-0 font-mono text-[10.5px] font-semibold tabular-nums text-[#D99B26]">
-                                  #{sc.orderNumber}
+                        <div className="flex shrink-0 items-center justify-between border-b border-white/[0.08] px-3 py-1.5 text-[10.5px] font-medium text-[#94A3B8]">
+                          <span>Sahneye Atla</span>
+                          <span className="font-mono tabular-nums text-[#CBD5E1]">
+                            {scenes.length} sahne
+                          </span>
+                        </div>
+                        <div className="min-h-0 flex-1 overflow-y-auto p-1">
+                          {scenes.map((sc, idx) => {
+                            const isCurrent = idx === activeIdx;
+                            const scMediaType = resolveSceneMediaType(sc);
+                            return (
+                              <button
+                                key={sc.id}
+                                ref={isCurrent ? hudSceneActiveOptionRef : undefined}
+                                type="button"
+                                role="option"
+                                aria-selected={isCurrent}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setHudScenePickerOpen(false);
+                                  handleJumpToSceneIndex(idx);
+                                }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11px] transition-colors ${
+                                  isCurrent
+                                    ? 'bg-[#D99B26]/20 text-[#FDE68A] ring-1 ring-[#D99B26]/45'
+                                    : 'text-[#E2E8F0] hover:bg-white/[0.08]'
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span className="w-8 shrink-0 font-mono text-[10.5px] font-semibold tabular-nums text-[#D99B26]">
+                                    #{sc.orderNumber}
+                                  </span>
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${SCENE_MEDIA_TYPE_META[scMediaType].dotClass}`}
+                                    title={SCENE_MEDIA_TYPE_META[scMediaType].shortLabel}
+                                  />
+                                  <span className="truncate">
+                                    {sc.cleanTitle || sc.filename || `Sahne ${sc.orderNumber}`}
+                                  </span>
                                 </span>
-                                <span
-                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${SCENE_MEDIA_TYPE_META[scMediaType].dotClass}`}
-                                  title={SCENE_MEDIA_TYPE_META[scMediaType].shortLabel}
-                                />
-                                <span className="truncate">
-                                  {sc.cleanTitle || sc.filename || `Sahne ${sc.orderNumber}`}
+                                <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#94A3B8]">
+                                  {formatMMSS(sc.startSec)}
                                 </span>
-                              </span>
-                              <span className="shrink-0 font-mono text-[10px] tabular-nums text-[#94A3B8]">
-                                {formatMMSS(sc.startSec)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>,
+                      (document.fullscreenElement as HTMLElement | null) || document.body
+                    )}
                 </div>
               )}
 
@@ -6278,7 +6348,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 type="button"
                 onClick={toggleFullscreen}
                 title={isFullscreen ? 'Tam ekrandan çık (Esc)' : 'Tam ekran izle (Çift tıkla)'}
-                className="absolute right-3 top-3 flex items-center gap-1.5 rounded bg-black/60 px-2.5 py-1.5 text-[11px] font-medium text-[#E2E8F0] backdrop-blur-sm transition-colors hover:bg-black/80 hover:text-white"
+                className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded bg-black/60 px-2.5 py-1.5 text-[11px] font-medium text-[#E2E8F0] backdrop-blur-sm transition-colors hover:bg-black/80 hover:text-white"
               >
                 {isFullscreen ? (
                   <>

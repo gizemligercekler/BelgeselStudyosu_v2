@@ -302,7 +302,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <>
-    <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-white/[0.07] bg-[#0B0F17]/95 backdrop-blur-md">
       <div className="mx-auto max-w-[1440px] px-4 sm:px-6">
         <div className="flex h-14 flex-nowrap items-center justify-between gap-2 lg:gap-3">
           {/* Left: Compact Logo + 3 Core Step Tabs + Truncating Project Switcher + 📖 Kılavuz */}

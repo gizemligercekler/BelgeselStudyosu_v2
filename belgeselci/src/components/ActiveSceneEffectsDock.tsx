@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Eye, Layers, Play, Square, Trash2, Undo2, X } from 'lucide-react';
 import {
   AtmosphereFxMode,
@@ -694,16 +695,18 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
         </div>
       </div>
 
-      {/* 🗂️ Tüm Proje Efektleri Toplu Yönetim Modalı */}
-      {allEffectsModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Tüm Proje Efektleri"
-          data-testid="all-project-effects-modal"
-          onClick={() => setAllEffectsModalOpen(false)}
-        >
+      {/* 🗂️ Tüm Proje Efektleri Toplu Yönetim Modalı (v5.2.2: Portalized -> zero clipping) */}
+      {allEffectsModalOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Tüm Proje Efektleri"
+            data-testid="all-project-effects-modal"
+            onClick={() => setAllEffectsModalOpen(false)}
+          >
           <div
             className="flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-white/[0.12] bg-[#0F1520] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
@@ -839,8 +842,9 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
               </div>
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          (document.fullscreenElement as HTMLElement | null) || document.body
+        )}
     </div>
   );
 };

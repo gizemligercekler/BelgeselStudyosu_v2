@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Play, Search, Square, Volume2, X } from 'lucide-react';
 import {
   AutoSfxPlanPreviewItem,
@@ -9,6 +10,10 @@ import {
 } from '../types/editor';
 import { getSfxPreviewUrl } from '../services/editorApi';
 import { lookupUserSfxDefaultDbForRealSfx } from '../utils/sfxMatcher';
+import {
+  computeViewportPopoverPosition,
+  type ViewportPopoverPosition,
+} from '../utils/popoverPosition';
 import {
   MAX_ACTIVE_FLAT_SFX,
   appendLibraryItemToFlatSfxList,
@@ -110,7 +115,12 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   const [playingPath, setPlayingPath] = useState<string | null>(null);
   const [expandedOptionsKey, setExpandedOptionsKey] = useState<string | null>(null);
   const [applyAllByPath, setApplyAllByPath] = useState<Record<string, boolean>>({});
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [popoverLayout, setPopoverLayout] = useState<{
+    pos: ViewportPopoverPosition;
+    bottomAnchorPx: number | null;
+  } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const activeFlatList = useMemo<ActiveFlatSfxItem[]>(
@@ -146,6 +156,39 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     setPlayingPath(null);
   };
 
+  const updatePopoverPosition = useCallback(() => {
+    const triggerEl = triggerRef.current;
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const desiredWidth = vw < 640 ? 320 : 384;
+    const pos = computeViewportPopoverPosition({
+      anchorRect: rect,
+      popoverWidth: desiredWidth,
+      popoverMaxHeight: 540,
+      viewportWidth: vw,
+      viewportHeight: vh,
+      gap: 8,
+      margin: 12,
+      align: popoverAlign,
+    });
+    const spaceAbove = rect.top - 8;
+    const bottomAnchorPx =
+      pos.placement === 'top' && spaceAbove - 12 >= 180
+        ? Math.round(Math.max(12, vh - spaceAbove))
+        : null;
+    setPopoverLayout({ pos, bottomAnchorPx });
+  }, [popoverAlign]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPopoverLayout(null);
+      return;
+    }
+    updatePopoverPosition();
+  }, [open, updatePopoverPosition]);
+
   useEffect(() => {
     if (!open) {
       stopPreview();
@@ -154,9 +197,10 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
     }
     onEnsureLibraryLoaded?.();
     const onPointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const t = e.target as Node | null;
+      if (!t) return;
+      if (triggerRef.current?.contains(t) || panelRef.current?.contains(t)) return;
+      setOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -164,13 +208,23 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
         setOpen(false);
       }
     };
+    const onResize = () => updatePopoverPosition();
+    const onScroll = (e: Event) => {
+      const t = e.target as Node | null;
+      if (t && panelRef.current?.contains(t)) return;
+      updatePopoverPosition();
+    };
     document.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
     };
-  }, [open, onEnsureLibraryLoaded]);
+  }, [open, onEnsureLibraryLoaded, updatePopoverPosition]);
 
   useEffect(() => {
     return () => {
@@ -317,11 +371,11 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
 
   return (
     <div
-      ref={containerRef}
       className="relative inline-flex items-center"
       onClick={(e) => e.stopPropagation()}
     >
       <button
+        ref={triggerRef}
         type="button"
         data-testid={triggerTestId || `scene-sfx-badge-${scene.id}`}
         aria-expanded={open}
@@ -341,14 +395,27 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
         <span className="truncate">{triggerLabel || badgeText}</span>
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label={`Sahne #${scene.orderNumber} Ses Efektleri`}
-          className={`absolute ${
-            popoverAlign === 'right' ? 'right-0' : 'left-0'
-          } top-full z-40 mt-1.5 w-80 rounded-xl border border-white/[0.12] bg-[#111722] p-3 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40 sm:w-96`}
-        >
+      {open &&
+        popoverLayout &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={panelRef}
+            role="dialog"
+            aria-label={`Sahne #${scene.orderNumber} Ses Efektleri`}
+            data-placement={popoverLayout.pos.placement}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              left: popoverLayout.pos.left,
+              width: popoverLayout.pos.width,
+              maxHeight: popoverLayout.pos.maxHeight,
+              ...(popoverLayout.pos.placement === 'top' && popoverLayout.bottomAnchorPx !== null
+                ? { bottom: popoverLayout.bottomAnchorPx }
+                : { top: popoverLayout.pos.top }),
+            }}
+            className="fixed z-[120] overflow-y-auto rounded-xl border border-white/[0.12] bg-[#111722] p-3 font-sans text-xs text-[#E2E8F0] shadow-2xl shadow-black/75 ring-1 ring-black/40"
+          >
           {/* Kompakt Başlık */}
           <div className="mb-2.5 flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#F1F5F9]">
@@ -695,8 +762,9 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
               <span>↺ Otomatiğe Sıfırla</span>
             </button>
           </div>
-        </div>
-      )}
+        </div>,
+          (document.fullscreenElement as HTMLElement | null) || document.body
+        )}
     </div>
   );
 };
