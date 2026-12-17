@@ -337,6 +337,8 @@ import type {
 } from '../utils/visualMood';
 
 export interface BrandPackagingConfig {
+  /** v5.2.6: Proje bazlı kanal adı (YouTube CTA ve marka paketinde %100 WYSIWYG kullanılır) */
+  channelName?: string;
   introEnabled: boolean;
   introSec: number;
   introPlacement?: BrandIntroPlacement;

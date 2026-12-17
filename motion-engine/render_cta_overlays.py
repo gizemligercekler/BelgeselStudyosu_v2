@@ -48,7 +48,7 @@ import render_motion  # noqa: E402
 
 CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
-CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.5"
+CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.6"
 CTA_CUSTOM_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CTA_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CUSTOM_CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_custom.html"
@@ -64,11 +64,30 @@ CUSTOM_CTA_VARIANTS: tuple[str, ...] = (
     "hype_subscribe_bar",
     "share_save_card",
 )
+CUSTOM_CHANNEL_BRANDED_VARIANTS: frozenset[str] = frozenset({
+    "subscribe_bell",
+    "triple_engage",
+    "minimal_badge",
+    "subscribe_like_pair",
+    "hype_subscribe_bar",
+})
+GENERIC_CTA_CHANNEL_PLACEHOLDERS: frozenset[str] = frozenset({
+    "belgesel kanali",
+    "kanal adi",
+    "youtube kanali",
+    "kanal",
+    "kanalim",
+    "belgesel",
+    "channel name",
+    "documentary channel",
+    "youtube channel",
+    "your channel",
+})
 DEFAULT_BRAND_DIR = REPO_ROOT / "brand-assets"
 DEFAULT_CTA_CACHE_DIR = DEFAULT_BRAND_DIR / "cta-cache"
 DEFAULT_STUDIO_DEFAULTS_PATH = REPO_ROOT / "belgeselci" / "studio-defaults.json"
 
-DEFAULT_CHANNEL_NAME = "Sümer Kronikleri"
+DEFAULT_CHANNEL_NAME = "Belgesel Kanalı"
 DEFAULT_FAREWELL_TEXT = "Bir sonraki bölümde görüşmek üzere"
 DEFAULT_CTA_CODEC = "qtrle"
 MIN_VALID_ALPHA_MOV_BYTES = 25_000
@@ -112,8 +131,47 @@ def _sha256_file(path: Path | None) -> str:
     return h.hexdigest()
 
 
+def _normalize_placeholder_key(value: str | None) -> str:
+    s = str(value or "").strip().lower()
+    for src, dst in (("ı", "i"), ("İ", "i"), ("ğ", "g"), ("ü", "u"), ("ş", "s"), ("ö", "o"), ("ç", "c")):
+        s = s.replace(src, dst)
+    return " ".join(s.replace("_", " ").replace("-", " ").split())
+
+
+def is_generic_cta_channel_placeholder(value: str | None) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    return _normalize_placeholder_key(raw) in GENERIC_CTA_CHANNEL_PLACEHOLDERS
+
+
+def resolve_custom_cta_channel_name(
+    channel_name: str | None,
+    fallback: str = DEFAULT_CHANNEL_NAME,
+) -> str:
+    clean = str(channel_name or "").strip()
+    if clean and not is_generic_cta_channel_placeholder(clean):
+        return clean
+    return fallback
+
+
+def _file_fingerprint(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {"sha256": "none", "size": 0, "mtimeNs": 0}
+    try:
+        st = path.stat()
+        return {
+            "sha256": _sha256_file(path),
+            "size": int(st.st_size),
+            "mtimeNs": int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))),
+        }
+    except OSError:
+        return {"sha256": "none", "size": 0, "mtimeNs": 0}
+
+
 def resolve_brand_cta_settings(
     *,
+    project_dir: Path | str | None = None,
     brand_dir: Path | None = None,
     studio_defaults_path: Path | None = None,
     channel_name_override: str | None = None,
@@ -121,10 +179,11 @@ def resolve_brand_cta_settings(
     farewell_text_override: str | None = None,
 ) -> dict[str, Any]:
     """
-    Dynamically resolves channelName, medallion logo path, and farewellText from
-    `brand-assets/brand_config.json` + `belgeselci/studio-defaults.json` with safe
-    universal defaults (zero documentary-specific hardcoding).
+    v5.2.6: Dynamically resolves project-isolated channelName, channel logo path, and farewellText
+    from `projects/<slug>/brand_config.json` -> `brand-assets/brand_config.json` ->
+    `belgeselci/studio-defaults.json` with 100% universal, zero-hardcode defaults.
     """
+    eff_project_dir = Path(project_dir).resolve() if project_dir else None
     eff_brand_dir = Path(brand_dir).resolve() if brand_dir else DEFAULT_BRAND_DIR
     eff_defaults_path = (
         Path(studio_defaults_path).resolve()
@@ -132,18 +191,30 @@ def resolve_brand_cta_settings(
         else DEFAULT_STUDIO_DEFAULTS_PATH
     )
 
+    proj_brand_cfg = (
+        _read_json_safe(eff_project_dir / "brand_config.json")
+        if eff_project_dir is not None
+        else {}
+    )
     brand_cfg = _read_json_safe(eff_brand_dir / "brand_config.json")
     studio_defaults = _read_json_safe(eff_defaults_path)
 
-    channel_name = (
-        str(channel_name_override or "").strip()
-        or str(brand_cfg.get("channelName") or "").strip()
-        or str(studio_defaults.get("channelName") or "").strip()
-        or DEFAULT_CHANNEL_NAME
+    channel_candidates = (
+        channel_name_override,
+        proj_brand_cfg.get("channelName"),
+        brand_cfg.get("channelName"),
+        studio_defaults.get("channelName"),
     )
+    channel_name = DEFAULT_CHANNEL_NAME
+    for cand in channel_candidates:
+        clean = str(cand or "").strip()
+        if clean and not is_generic_cta_channel_placeholder(clean):
+            channel_name = clean
+            break
 
     farewell_text = (
         str(farewell_text_override or "").strip()
+        or str(proj_brand_cfg.get("ctaFarewellText") or "").strip()
         or str(brand_cfg.get("ctaFarewellText") or "").strip()
         or str(studio_defaults.get("ctaFarewellText") or "").strip()
         or DEFAULT_FAREWELL_TEXT
@@ -153,7 +224,23 @@ def resolve_brand_cta_settings(
     logo_candidates: list[Path] = []
     if logo_path_override:
         p = Path(str(logo_path_override).strip())
-        logo_candidates.append(p if p.is_absolute() else eff_brand_dir / p)
+        if p.is_absolute():
+            logo_candidates.append(p)
+        else:
+            if eff_project_dir is not None:
+                logo_candidates.append(eff_project_dir / p)
+            logo_candidates.append(eff_brand_dir / p)
+
+    if eff_project_dir is not None:
+        raw_proj_logo = str(proj_brand_cfg.get("logoFilename") or "").strip()
+        if raw_proj_logo:
+            p = Path(raw_proj_logo)
+            logo_candidates.append(p if p.is_absolute() else eff_project_dir / p)
+            logo_candidates.append(eff_brand_dir / p.name)
+        for sub_dir in (eff_project_dir, eff_project_dir / "brand", eff_project_dir / "media"):
+            for fallback_name in ("channel_logo.png", "channel_logo.webp", "channel_logo.jpg", "channel_logo.jpeg", "logo.png"):
+                logo_candidates.append(sub_dir / fallback_name)
+
     raw_cfg_logo = str(brand_cfg.get("logoFilename") or "").strip()
     if raw_cfg_logo:
         p = Path(raw_cfg_logo)
@@ -174,6 +261,7 @@ def resolve_brand_cta_settings(
         "farewellText": farewell_text,
         "logoPath": logo_path,
         "brandDir": eff_brand_dir,
+        "projectDir": eff_project_dir,
     }
 
 
@@ -535,27 +623,91 @@ def ensure_cta_overlays(
     return results
 
 
+def build_custom_cta_payload(
+    *,
+    plan: dict[str, Any],
+    channel_name: str = DEFAULT_CHANNEL_NAME,
+    logo_path: Path | None = None,
+    template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
+) -> dict[str, Any]:
+    """
+    v5.2.6: Builds the deterministic Playwright initMotion payload for `youtube_cta_custom.html`,
+    automatically replacing empty or legacy generic placeholder titles (`"Belgesel Kanalı"`,
+    `"Kanal Adı"`, `"YouTube Kanalı"`, etc.) with the active project's real channel name and
+    embedding the local logo as a zero-network base64 data URI when available.
+    """
+    norm_variant = str(plan.get("variant") or plan.get("variantId") or "subscribe_bell").strip().lower()
+    if norm_variant not in CUSTOM_CTA_VARIANTS:
+        norm_variant = "subscribe_bell"
+    eff_dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
+    resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+
+    raw_custom_title = str(plan.get("customTitle") or "").strip()
+    if is_generic_cta_channel_placeholder(raw_custom_title):
+        effective_custom_title = ""
+    else:
+        effective_custom_title = raw_custom_title
+
+    logo_data_uri = ""
+    if logo_path is not None:
+        lp = Path(logo_path)
+        if lp.is_file() and lp.stat().st_size > 0:
+            search_dirs = [lp.resolve().parent, template_path.parent, DEFAULT_BRAND_DIR, REPO_ROOT]
+            logo_data_uri = render_motion.encode_image_to_data_uri(
+                str(lp.resolve()),
+                search_dirs,
+                "logoPath",
+            )
+
+    return {
+        "variant": norm_variant,
+        "durationSec": eff_dur,
+        "overlayX": int(plan.get("overlayX", 1332)),
+        "overlayY": int(plan.get("overlayY", 912)),
+        "scale": max(0.75, min(1.25, float(plan.get("scale", 1.0)))),
+        "customTitle": effective_custom_title,
+        "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
+        "channelName": resolved_channel,
+        "logoDataUri": logo_data_uri,
+        "logoPath": logo_data_uri,
+        "imageDataUri": logo_data_uri,
+    }
+
+
 def compute_custom_cta_cache_key(
     *,
     plan: dict[str, Any],
     channel_name: str,
+    logo_path: Path | None = None,
     codec: str = DEFAULT_CTA_CODEC,
     template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
 ) -> str:
-    """Computes a deterministic 16-char SHA-256 cache key for a custom v5.2.3 CTA placement."""
+    """
+    v5.2.6: Computes a deterministic 16-char SHA-256 cache key for a custom CTA placement,
+    incorporating template version bump (`v5.2.6`), channelName, and logo file fingerprint
+    (`sha256`, `size`, `mtimeNs`) so stale `"Belgesel Kanalı"` / old-logo overlays never leak.
+    """
     tpl_hash = _sha256_file(template_path)
+    logo_fp = _file_fingerprint(Path(logo_path) if logo_path is not None else None)
+    resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    raw_custom_title = str(plan.get("customTitle") or "").strip()
+    norm_custom_title = "" if is_generic_cta_channel_placeholder(raw_custom_title) else raw_custom_title
+
     raw_spec = json.dumps(
         {
             "version": CUSTOM_CTA_TEMPLATE_VERSION,
             "templateSha256": tpl_hash,
-            "variant": str(plan.get("variant") or "subscribe_bell").strip().lower(),
+            "variant": str(plan.get("variant") or plan.get("variantId") or "subscribe_bell").strip().lower(),
             "durationSec": round(float(plan.get("durationSec", 6.0)), 2),
             "overlayX": int(plan.get("overlayX", 1332)),
             "overlayY": int(plan.get("overlayY", 912)),
             "scale": round(float(plan.get("scale", 1.0)), 2),
-            "customTitle": str(plan.get("customTitle") or "").strip(),
+            "customTitle": norm_custom_title,
             "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
-            "channelName": str(channel_name or DEFAULT_CHANNEL_NAME).strip(),
+            "channelName": resolved_channel,
+            "logoSha256": logo_fp["sha256"],
+            "logoSize": logo_fp["size"],
+            "logoMtimeNs": logo_fp["mtimeNs"],
             "codec": str(codec or DEFAULT_CTA_CODEC).strip().lower(),
         },
         ensure_ascii=False,
@@ -570,34 +722,30 @@ def render_custom_cta_overlay_rgba(
     plan: dict[str, Any],
     out_path: Path,
     channel_name: str = DEFAULT_CHANNEL_NAME,
+    logo_path: Path | None = None,
     fps: int = render_motion.FPS,
     codec: str = DEFAULT_CTA_CODEC,
     template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
     ffmpeg_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Renders a single v5.2.3 custom positioned flat-2D CTA card into a 1920x1080 RGBA `.mov`."""
-    norm_variant = str(plan.get("variant") or "subscribe_bell").strip().lower()
-    if norm_variant not in CUSTOM_CTA_VARIANTS:
-        norm_variant = "subscribe_bell"
-    eff_dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
-    eff_fps = max(1, int(fps))
-    total_frames = max(1, int(round(eff_dur * eff_fps)))
+    """Renders a single v5.2.6 custom positioned flat-2D CTA card with real brand logo into a 1920x1080 RGBA `.mov`."""
     eff_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
     if not eff_ffmpeg:
         raise RuntimeError("FFmpeg not found in PATH; cannot encode custom RGBA CTA overlay.")
     if not template_path.is_file():
         raise FileNotFoundError(f"Custom CTA template not found: {template_path}")
 
-    payload: dict[str, Any] = {
-        "variant": norm_variant,
-        "durationSec": eff_dur,
-        "overlayX": int(plan.get("overlayX", 1332)),
-        "overlayY": int(plan.get("overlayY", 912)),
-        "scale": max(0.75, min(1.25, float(plan.get("scale", 1.0)))),
-        "customTitle": str(plan.get("customTitle") or "").strip(),
-        "customSubtitle": str(plan.get("customSubtitle") or "").strip(),
-        "channelName": str(channel_name or DEFAULT_CHANNEL_NAME).strip() or DEFAULT_CHANNEL_NAME,
-    }
+    payload = build_custom_cta_payload(
+        plan=plan,
+        channel_name=channel_name,
+        logo_path=logo_path,
+        template_path=template_path,
+    )
+    norm_variant = str(payload["variant"])
+    eff_dur = float(payload["durationSec"])
+    eff_fps = max(1, int(fps))
+    total_frames = max(1, int(round(eff_dur * eff_fps)))
+    logo_data_uri = str(payload.get("logoDataUri") or "")
 
     out_path = Path(out_path).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -621,6 +769,15 @@ def render_custom_cta_overlay_rgba(
         page.set_content(raw_html, wait_until="load", timeout=30_000)
         page.evaluate("(d) => { if (typeof window.initMotion === 'function') window.initMotion(d); }", payload)
         render_motion.wait_for_fonts_and_images(page)
+        if logo_data_uri:
+            page.wait_for_function(
+                """() => {
+                    if (window.__CTA_LOGO_READY__ === true) return true;
+                    const img = document.getElementById('ctaBrandLogoImg');
+                    return Boolean(img && img.complete && img.naturalWidth > 0);
+                }""",
+                timeout=12_000,
+            )
         if page_errors:
             raise RuntimeError(f"Custom CTA overlay JS error on init: {page_errors[0]}")
 
@@ -692,25 +849,30 @@ def ensure_custom_cta_overlays(
     *,
     custom_plans: list[dict[str, Any]],
     cache_dir: Path | None = None,
+    project_dir: Path | str | None = None,
     brand_dir: Path | None = None,
     studio_defaults_path: Path | None = None,
     channel_name: str | None = None,
+    logo_path: Path | str | None = None,
     fps: int = render_motion.FPS,
     codec: str = DEFAULT_CTA_CODEC,
     force: bool = False,
     ffmpeg_bin: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
-    Ensures cached RGBA `.mov` files exist for all v5.2.3 custom positioned CTA plans.
+    Ensures cached RGBA `.mov` files exist for all v5.2.6 custom positioned CTA plans
+    with 100% WYSIWYG project channel name & embedded local channel logo.
     Returns mapping `{instanceId: {variant, path, durationSec, cached, cacheKey}}`.
     """
     if not custom_plans:
         return {}
 
     settings = resolve_brand_cta_settings(
+        project_dir=project_dir,
         brand_dir=brand_dir,
         studio_defaults_path=studio_defaults_path,
         channel_name_override=channel_name,
+        logo_path_override=logo_path,
     )
     eff_cache_dir = Path(cache_dir).resolve() if cache_dir else DEFAULT_CTA_CACHE_DIR
     eff_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -720,10 +882,11 @@ def ensure_custom_cta_overlays(
 
     for idx, plan in enumerate(custom_plans):
         inst_id = str(plan.get("instanceId") or f"custom_cta_{idx}")
-        norm_var = str(plan.get("variant") or "subscribe_bell").strip().lower()
+        norm_var = str(plan.get("variant") or plan.get("variantId") or "subscribe_bell").strip().lower()
         cache_key = compute_custom_cta_cache_key(
             plan=plan,
             channel_name=settings["channelName"],
+            logo_path=settings["logoPath"],
             codec=codec,
         )
         safe_var = render_motion.sanitize_filename_token(norm_var)
@@ -756,6 +919,7 @@ def ensure_custom_cta_overlays(
                     plan=plan,
                     out_path=target,
                     channel_name=settings["channelName"],
+                    logo_path=settings["logoPath"],
                     fps=fps,
                     codec=codec,
                     ffmpeg_bin=ffmpeg_bin,

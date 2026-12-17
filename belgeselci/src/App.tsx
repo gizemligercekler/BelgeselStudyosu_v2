@@ -848,6 +848,7 @@ export default function App() {
   const [qaAuditRefreshNonce, setQaAuditRefreshNonce] = useState(0);
   const [activeProjectBrandConfig, setActiveProjectBrandConfig] =
     useState<BrandPackagingConfig | null>(null);
+  const [activeProjectBrandLogoUrl, setActiveProjectBrandLogoUrl] = useState<string | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
   const [archiveManagerOpen, setArchiveManagerOpen] = useState(false);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
@@ -1145,16 +1146,18 @@ export default function App() {
     };
   }, [projectSlug, globalRenderJob?.status]);
 
-  // Hydrate project-isolated brand config whenever active projectSlug changes (v4.9.1)
+  // Hydrate project-isolated brand config & logo whenever active projectSlug changes (v4.9.1 / v5.2.6)
   useEffect(() => {
     setActiveProjectBrandConfig(null);
     if (!projectSlug.trim()) return;
     let brandActive = true;
     void fetchBrandStatus(projectSlug.trim())
       .then((res) => {
-        if (brandActive && res?.defaults) {
+        if (!brandActive || !res) return;
+        if (res.defaults) {
           setActiveProjectBrandConfig(res.defaults);
         }
+        setActiveProjectBrandLogoUrl(res.hasLogo ? res.logoUrl : null);
       })
       .catch(() => undefined);
     return () => {
@@ -1177,11 +1180,15 @@ export default function App() {
       fetchBrandStatus().catch(() => null),
     ]).then(([defaultsRes, brandRes]) => {
       if (!active) return;
+      if (brandRes) {
+        setActiveProjectBrandLogoUrl((prev) => prev ?? (brandRes.hasLogo ? brandRes.logoUrl : null));
+      }
       const mergedDefaults: StudioDefaults = {
         ...DEFAULT_STUDIO_DEFAULTS,
         ...(defaultsRes?.defaults || {}),
         ...(brandRes?.defaults
           ? {
+              ...(brandRes.defaults.channelName ? { channelName: brandRes.defaults.channelName } : {}),
               brandIntroSec: brandRes.defaults.introSec ?? DEFAULT_STUDIO_DEFAULTS.brandIntroSec,
               brandOutroSec: brandRes.defaults.outroSec ?? DEFAULT_STUDIO_DEFAULTS.brandOutroSec,
               brandMusicDuckDb:
@@ -4836,7 +4843,11 @@ export default function App() {
             onOpenYoutubeCtaModal={() => setYoutubeCtaModalOpen(true)}
             seekPlayerRequest={seekPlayerRequest}
             onCurrentPlaybackSecChange={setCurrentPlaybackSec}
-            channelName={undefined}
+            channelName={
+              (activeProjectBrandConfig?.channelName || studioDefaults.channelName || '').trim() ||
+              undefined
+            }
+            brandLogoUrl={activeProjectBrandLogoUrl}
           />
         )}
 
@@ -4909,6 +4920,7 @@ export default function App() {
             onOpenYoutubeCtaModal={() => setYoutubeCtaModalOpen(true)}
             qaAuditRefreshNonce={qaAuditRefreshNonce}
             onProjectBrandConfigChange={setActiveProjectBrandConfig}
+            onProjectBrandLogoUrlChange={setActiveProjectBrandLogoUrl}
             onRenderJobStateChange={(job) => {
               if (job && (job.status === 'running' || job.status === 'paused')) {
                 setGlobalRenderJob(job);
@@ -5021,7 +5033,11 @@ export default function App() {
         youtubeCtaEnabled={studioDefaults.youtubeCtaEnabled !== false}
         currentPlaybackSec={currentPlaybackSec}
         totalDurationSec={totalAudioDuration}
-        channelName={undefined}
+        channelName={
+          (activeProjectBrandConfig?.channelName || studioDefaults.channelName || '').trim() ||
+          undefined
+        }
+        logoUrl={activeProjectBrandLogoUrl}
         onChangePlacements={handleChangeYoutubeCtaPlacements}
         onChangeYoutubeCtaEnabled={(enabled) =>
           scheduleSaveStudioDefaults({ youtubeCtaEnabled: enabled })

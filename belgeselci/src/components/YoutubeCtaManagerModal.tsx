@@ -26,8 +26,13 @@ import {
   createDefaultYoutubeCtaPlacement,
   formatCtaTimecode,
   getYoutubeCtaAnchorLabel,
+  getYoutubeCtaChannelInitials,
   getYoutubeCtaVariantMeta,
+  isChannelBrandedCtaVariant,
+  isGenericCtaChannelPlaceholder,
   parseCtaTimecodeToSeconds,
+  resolveYoutubeCtaChannelName,
+  resolveYoutubeCtaDisplayTitle,
   YOUTUBE_CTA_GRID_ANCHORS,
   YOUTUBE_CTA_MAX_CUSTOM_PERCENT,
   YOUTUBE_CTA_MAX_DURATION_SEC,
@@ -44,6 +49,7 @@ export interface YoutubeCtaOverlayCardProps {
     'variantId' | 'customTitle' | 'customSubtitle'
   >;
   channelName?: string;
+  logoUrl?: string | null;
   compact?: boolean;
   /** Live playback elapsed seconds inside this CTA's [0..durationSec] window */
   elapsedSec?: number;
@@ -51,27 +57,30 @@ export interface YoutubeCtaOverlayCardProps {
 }
 
 /**
- * Broadcast-safe flat 2D YouTube engagement card (v5.2.5: crisp YouTube Red #FF0033 / White #FFFFFF
- * palette with live sequential click-state transitions matching youtube_cta_custom.html).
+ * Broadcast-safe flat 2D YouTube engagement card (v5.2.6: dynamic project channel name & real logo
+ * 100% WYSIWYG across all 10 templates with broken-image-free red/white YouTube fallback).
  */
 export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   placement,
   channelName,
+  logoUrl,
   compact = false,
   elapsedSec,
   durationSec = 6.0,
 }) => {
+  const [logoImgError, setLogoImgError] = useState(false);
+
+  useEffect(() => {
+    setLogoImgError(false);
+  }, [logoUrl]);
+
   const meta = getYoutubeCtaVariantMeta(placement.variantId);
-  const usesChannelTitle =
-    meta.id === 'subscribe_bell' ||
-    meta.id === 'triple_engage' ||
-    meta.id === 'minimal_badge' ||
-    meta.id === 'subscribe_like_pair' ||
-    meta.id === 'hype_subscribe_bar';
-  const titleText =
-    placement.customTitle?.trim() ||
-    (usesChannelTitle ? channelName?.trim() || meta.defaultTitle : meta.defaultTitle);
+  const realChannelName = resolveYoutubeCtaChannelName(channelName, '');
+  const titleText = resolveYoutubeCtaDisplayTitle(placement, realChannelName || undefined);
   const subtitleText = placement.customSubtitle?.trim() || meta.defaultSubtitle;
+  const trimmedLogoUrl = typeof logoUrl === 'string' ? logoUrl.trim() : '';
+  const showRealLogo = Boolean(trimmedLogoUrl) && !logoImgError;
+  const channelInitials = getYoutubeCtaChannelInitials(realChannelName);
 
   // Deterministic live animation phase when playing (0..1 across durationSec)
   const isLivePlayback = typeof elapsedSec === 'number' && Number.isFinite(elapsedSec);
@@ -82,15 +91,64 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
   const click3Done = isLivePlayback && relT >= Math.min(3.9, dur * 0.68);
   const pulseCls = isLivePlayback ? '' : 'animate-pulse';
 
-  const ytPlayMark = (
-    <span
-      className={`flex shrink-0 items-center justify-center rounded-md bg-[#FF0033] text-white shadow-sm shadow-[#FF0033]/40 ${
-        compact ? 'h-5 w-7' : 'h-6 w-8'
-      }`}
-    >
-      <Play className={compact ? 'h-2.5 w-2.5 fill-white' : 'h-3 w-3 fill-white'} />
-    </span>
-  );
+  const renderBrandVisual = (fallbackIcon?: React.ReactNode, isActiveAccent = false) => {
+    const sizeCls = compact ? 'h-7 w-7' : 'h-9 w-9';
+    if (showRealLogo) {
+      return (
+        <span className="relative inline-flex shrink-0 items-center justify-center">
+          <span
+            className={`inline-flex overflow-hidden rounded-full border border-white/35 bg-[#0B0E15] shadow-md shadow-black/50 ${sizeCls}`}
+          >
+            <img
+              src={trimmedLogoUrl}
+              alt={realChannelName || 'Kanal Logosu'}
+              onError={() => setLogoImgError(true)}
+              className="h-full w-full object-cover"
+            />
+          </span>
+          <span
+            aria-hidden="true"
+            className={`absolute -bottom-0.5 -right-0.5 flex items-center justify-center rounded-sm bg-[#FF0033] text-white ring-1 ring-[#0B0E15] ${
+              compact ? 'h-3 w-3.5' : 'h-3.5 w-4'
+            }`}
+          >
+            <Play className={compact ? 'h-1.5 w-1.5 fill-white' : 'h-2 w-2 fill-white'} />
+          </span>
+        </span>
+      );
+    }
+
+    if (fallbackIcon) {
+      return (
+        <div
+          className={`flex shrink-0 items-center justify-center rounded-lg border transition-colors duration-300 ${sizeCls} ${
+            isActiveAccent
+              ? 'border-[#FF0033] bg-[#FF0033] text-white'
+              : 'border-[#FF0033]/55 bg-[#FF0033]/18 text-white'
+          }`}
+        >
+          {fallbackIcon}
+        </div>
+      );
+    }
+
+    return (
+      <span
+        className={`flex shrink-0 items-center justify-center rounded-full border border-[#FF0033]/75 bg-[#FF0033] font-black text-white shadow-sm shadow-[#FF0033]/40 ${sizeCls} ${
+          compact ? 'text-[10px]' : 'text-xs'
+        }`}
+      >
+        {channelInitials ? (
+          <span>{channelInitials}</span>
+        ) : (
+          <Play className={compact ? 'h-3 w-3 fill-white' : 'h-3.5 w-3.5 fill-white'} />
+        )}
+      </span>
+    );
+  };
+
+  const formatEyebrow = (baseEyebrow: string) =>
+    realChannelName ? `${realChannelName} · ${baseEyebrow}` : baseEyebrow;
 
   const renderRedWhiteBtn = (
     idleLabel: string,
@@ -131,7 +189,7 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1 text-[10px]' : 'px-3.5 py-1.5 text-xs'
         }`}
       >
-        {ytPlayMark}
+        {renderBrandVisual()}
         <span className="max-w-[170px] truncate font-bold tracking-tight">{titleText}</span>
         {renderRedWhiteBtn(subtitleText || 'ABONE OL', 'ABONE OLUNDU', click1Done, 'red')}
       </div>
@@ -145,16 +203,13 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
-        <div
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors duration-300 ${
-            click1Done
-              ? 'border-[#FF0033] bg-[#FF0033] text-white'
-              : 'border-[#FF0033]/55 bg-[#FF0033]/18 text-white'
-          }`}
-        >
-          <ThumbsUp className="h-4 w-4" />
-        </div>
+        {renderBrandVisual(<ThumbsUp className="h-4 w-4" />, click1Done)}
         <div className="min-w-0 flex-1">
+          {realChannelName && (
+            <p className="truncate text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+              {realChannelName}
+            </p>
+          )}
           <p className={`truncate font-bold text-white ${compact ? 'text-[10.5px]' : 'text-xs'}`}>
             {titleText}
           </p>
@@ -180,12 +235,10 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'max-w-[295px] px-2.5 py-1.5' : 'max-w-[390px] px-3.5 py-2.5'
         }`}
       >
-        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[#FF0033]/55 bg-[#FF0033]/18 text-white">
-          <MessageSquare className="h-3.5 w-3.5" />
-        </div>
+        {renderBrandVisual(<MessageSquare className="h-3.5 w-3.5" />)}
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
-            YORUMLARDA BULUŞALIM
+          <p className="truncate text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            {formatEyebrow('YORUMLARDA BULUŞALIM')}
           </p>
           <p className={`mt-0.5 font-bold leading-snug text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
@@ -206,7 +259,7 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
         }`}
       >
-        {ytPlayMark}
+        {renderBrandVisual()}
         <span className={`max-w-[130px] truncate font-bold ${compact ? 'text-[10px]' : 'text-xs'}`}>
           {titleText}
         </span>
@@ -238,12 +291,10 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
-        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#FF0033]/55 bg-[#FF0033]/18 text-white">
-          <Tv className="h-4 w-4" />
-        </div>
+        {renderBrandVisual(<Tv className="h-4 w-4" />)}
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
-            BELGESEL ARŞİVİ
+          <p className="truncate text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            {formatEyebrow('BELGESEL ARŞİVİ')}
           </p>
           <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
@@ -264,7 +315,7 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
         }`}
       >
-        {ytPlayMark}
+        {renderBrandVisual()}
         <div className="min-w-0">
           <p className={`max-w-[140px] truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
@@ -292,9 +343,10 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
+        {renderBrandVisual(<ThumbsUp className="h-3.5 w-3.5" />, click1Done)}
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
-            İZLEYİCİ ETKİLEŞİMİ
+          <p className="truncate text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            {formatEyebrow('İZLEYİCİ ETKİLEŞİMİ')}
           </p>
           <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
@@ -325,7 +377,7 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
         }`}
       >
-        {ytPlayMark}
+        {renderBrandVisual()}
         <span className={`max-w-[120px] truncate font-bold ${compact ? 'text-[10px]' : 'text-xs'}`}>
           {titleText}
         </span>
@@ -355,9 +407,10 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
           compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2.5'
         }`}
       >
+        {renderBrandVisual(<Bookmark className="h-3.5 w-3.5" />, click2Done)}
         <div className="min-w-0 flex-1">
-          <p className="text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
-            ARŞİVLE &amp; PAYLAŞ
+          <p className="truncate text-[9px] font-extrabold uppercase tracking-wider text-[#FF0033]">
+            {formatEyebrow('ARŞİVLE & PAYLAŞ')}
           </p>
           <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
             {titleText}
@@ -388,7 +441,7 @@ export const YoutubeCtaOverlayCard: React.FC<YoutubeCtaOverlayCardProps> = ({
         compact ? 'px-2.5 py-1.5' : 'px-3.5 py-2'
       }`}
     >
-      {ytPlayMark}
+      {renderBrandVisual()}
       <div className="min-w-0">
         <p className={`truncate font-bold text-white ${compact ? 'text-[10px]' : 'text-xs'}`}>
           {titleText}
@@ -418,6 +471,7 @@ interface YoutubeCtaManagerModalProps {
   currentPlaybackSec?: number;
   totalDurationSec?: number;
   channelName?: string;
+  logoUrl?: string | null;
   onChangePlacements: (next: YoutubeCtaPlacement[]) => void;
   onChangeYoutubeCtaEnabled?: (enabled: boolean) => void;
   onPreviewAtTime?: (sec: number) => void;
@@ -431,12 +485,14 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
   currentPlaybackSec = 0,
   totalDurationSec = 0,
   channelName,
+  logoUrl,
   onChangePlacements,
   onChangeYoutubeCtaEnabled,
   onPreviewAtTime,
   onClose,
 }) => {
   const [timeDrafts, setTimeDrafts] = useState<Record<string, string>>({});
+  const activeChannelBrand = resolveYoutubeCtaChannelName(channelName, '');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -693,7 +749,8 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
                       <div className="flex min-h-[68px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#080C13] p-3">
                         <YoutubeCtaOverlayCard
                           placement={item}
-                          channelName={channelName}
+                          channelName={activeChannelBrand || channelName}
+                          logoUrl={logoUrl}
                           compact
                         />
                       </div>
@@ -783,17 +840,27 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
                           <label className="mb-1 block text-[11px] font-medium text-[#94A3B8]">
                             {item.variantId === 'comment_question'
                               ? 'Yorum / Merak Sorusu (İsteğe Bağlı)'
-                              : 'Özel Başlık (İsteğe Bağlı)'}
+                              : isChannelBrandedCtaVariant(item.variantId)
+                                ? 'Özel Kanal Adı / Başlık (Boş: Proje Markası)'
+                                : 'Özel Başlık (İsteğe Bağlı)'}
                           </label>
                           <input
                             type="text"
-                            value={item.customTitle || ''}
+                            value={
+                              isGenericCtaChannelPlaceholder(item.customTitle)
+                                ? ''
+                                : item.customTitle || ''
+                            }
                             onChange={(e) =>
                               updateItem(item.id, {
                                 customTitle: e.target.value.trim() ? e.target.value : undefined,
                               })
                             }
-                            placeholder={variantMeta.defaultTitle}
+                            placeholder={
+                              isChannelBrandedCtaVariant(item.variantId)
+                                ? activeChannelBrand || variantMeta.defaultTitle
+                                : variantMeta.defaultTitle
+                            }
                             className="w-full rounded-lg border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F8FAFC] placeholder-[#475569] focus:border-[#D99B26]/65 focus:outline-none"
                           />
                         </div>

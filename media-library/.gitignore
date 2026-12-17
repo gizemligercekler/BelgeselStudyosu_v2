@@ -1,5 +1,36 @@
+# Yerel gizli yapılandırma, indeks ve önbellek dosyaları
 api_keys.txt
 local_library.json
+*.cache.json
 undo_log.json
 vision_config.json
 __pycache__/
+Thumbs.db
+.DS_Store
+
+# Tüm görsel ikilileri (kök ve tüm alt klasörler)
+**/*.jpg
+**/*.jpeg
+**/*.png
+**/*.webp
+**/*.gif
+**/*.bmp
+**/*.tif
+**/*.tiff
+
+# Tüm video ikilileri (kök ve tüm alt klasörler)
+**/*.mp4
+**/*.mov
+**/*.webm
+**/*.mkv
+**/*.avi
+**/*.m4v
+
+# Tüm ses ikilileri (kök ve tüm alt klasörler)
+**/*.mp3
+**/*.wav
+**/*.m4a
+
+# Kalkan ve klasör koruma dosyalarını izlemeye devam et
+!.gitignore
+!.gitkeep

@@ -204,6 +204,111 @@ export function getYoutubeCtaAnchorLabel(anchor?: string | null): string {
   return found?.label ?? 'Sağ Alt';
 }
 
+/**
+ * v5.2.6: Generic placeholder channel names that should automatically inherit
+ * the active project's real channel brand name (`projectBrandStore.ts`).
+ */
+export const GENERIC_CTA_CHANNEL_PLACEHOLDERS: ReadonlySet<string> = new Set([
+  'belgesel kanali',
+  'kanal adi',
+  'youtube kanali',
+  'kanal',
+  'kanalim',
+  'belgesel',
+  'channel name',
+  'documentary channel',
+  'youtube channel',
+  'your channel',
+]);
+
+export const CHANNEL_BRANDED_CTA_VARIANTS: ReadonlySet<YoutubeCtaVariantId> = new Set([
+  'subscribe_bell',
+  'triple_engage',
+  'minimal_badge',
+  'subscribe_like_pair',
+  'hype_subscribe_bar',
+]);
+
+function normalizePlaceholderKey(value: string): string {
+  return value
+    .trim()
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/İ/g, 'i')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[\s_-]+/g, ' ')
+    .trim();
+}
+
+export function isGenericCtaChannelPlaceholder(value?: string | null): boolean {
+  const raw = String(value || '').trim();
+  if (!raw) return false;
+  return GENERIC_CTA_CHANNEL_PLACEHOLDERS.has(normalizePlaceholderKey(raw));
+}
+
+export function isChannelBrandedCtaVariant(variantId?: string | null): boolean {
+  const meta = getYoutubeCtaVariantMeta(variantId);
+  return CHANNEL_BRANDED_CTA_VARIANTS.has(meta.id);
+}
+
+/**
+ * Resolves the active project's real channel name, filtering out empty strings
+ * and generic placeholders so real project brand identity always wins.
+ */
+export function resolveYoutubeCtaChannelName(
+  channelName?: string | null,
+  fallback = 'Belgesel Kanalı'
+): string {
+  const clean = String(channelName || '').trim();
+  if (clean && !isGenericCtaChannelPlaceholder(clean)) {
+    return clean;
+  }
+  return fallback;
+}
+
+/**
+ * v5.2.6: Single-source-of-truth CTA title resolver used across React live player,
+ * YoutubeCtaManagerModal preview, and final render.
+ * - Custom non-placeholder user text is always respected.
+ * - Empty or legacy generic placeholder (`"Belgesel Kanalı"`, `"Kanal Adı"`, `"YouTube Kanalı"`, etc.)
+ *   automatically inherits the active project's real channel name on channel-branded cards
+ *   (or whenever a legacy placeholder was stored in `customTitle`).
+ */
+export function resolveYoutubeCtaDisplayTitle(
+  placement: Pick<YoutubeCtaPlacement, 'variantId' | 'customTitle'>,
+  channelName?: string | null
+): string {
+  const meta = getYoutubeCtaVariantMeta(placement.variantId);
+  const rawCustom = String(placement.customTitle || '').trim();
+  const realChannel = resolveYoutubeCtaChannelName(channelName, '');
+  const customIsPlaceholder = isGenericCtaChannelPlaceholder(rawCustom);
+
+  if (rawCustom && !customIsPlaceholder) {
+    return rawCustom;
+  }
+  if (isChannelBrandedCtaVariant(meta.id) || customIsPlaceholder) {
+    return realChannel || meta.defaultTitle;
+  }
+  return meta.defaultTitle;
+}
+
+/**
+ * Resolves a crisp monogram fallback (1-2 uppercase letters) for logo-less projects.
+ */
+export function getYoutubeCtaChannelInitials(channelName?: string | null): string {
+  const real = resolveYoutubeCtaChannelName(channelName, '');
+  if (!real) return '';
+  const words = real.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0] || ''}${words[1][0] || ''}`.toLocaleUpperCase('tr-TR');
+  }
+  return real.slice(0, 2).toLocaleUpperCase('tr-TR');
+}
+
 export function clampCtaDurationSec(value: unknown, fallback = 6.0): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;

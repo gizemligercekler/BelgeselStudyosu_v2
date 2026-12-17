@@ -339,6 +339,113 @@ export const APPROVED_ARCHIVE_CATEGORIES_TR: readonly ApprovedTaxonomyEntry[] = 
   { id: 'bilim_teknoloji', label: 'Bilim & Teknoloji' },
 ] as const;
 
+/**
+ * v5.2.6: Universal, extensible Iconography Rule Catalog.
+ * Shared by media intake text/vision classification, deterministic archive naming,
+ * curator isolation guards (03_curator.md), and QA anachronism exemptions (04_qa_auditor.md).
+ */
+export interface IconographyRule {
+  id: string;
+  canonicalTitleTr: string;
+  canonicalFullNameTr: string;
+  suggestedSlug: string;
+  category: string;
+  era: string;
+  tagsTr: readonly string[];
+  tagsEn: readonly string[];
+  visualSignatureTr: string;
+  allowedDomainsTr: string;
+  curatorGuardTr: string;
+  qaRuleTr: string;
+  qaAnachronismExemption?: boolean;
+  matchPatterns: readonly RegExp[];
+}
+
+export const ICONOGRAPHY_RULES: readonly IconographyRule[] = [
+  {
+    id: 'islamic_prophet_halo_back',
+    canonicalTitleTr: 'Hazreti Muhammed',
+    canonicalFullNameTr: 'Hazreti Muhammed (Saygın Nur Halesi Temsili)',
+    suggestedSlug: 'hazreti_muhammed_nur_temsili',
+    category: 'insan_topluluk',
+    era: 'Orta Çağ',
+    tagsTr: ['hazreti muhammed', 'islam tarihi', 'peygamber temsili', 'nur halesi', 'dini tasvir'],
+    tagsEn: ['prophet muhammad', 'islamic history', 'radiant halo back view', 'sacred light'],
+    visualSignatureTr:
+      'Arkadan resmedilen ve yüzü/başı nur veya parlak ışık halesi ile kaplı figür (saygın İslami peygamber temsili).',
+    allowedDomainsTr: 'Yalnızca İslam tarihi ve doğrudan ilgili dini bağlamlar.',
+    curatorGuardTr:
+      'İslam tarihi veya ilgili dini bağlam dışındaki (antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb.) belgesellere yanlışlıkla sızması KESİNLİKLE engellenir.',
+    qaRuleTr:
+      'İslam dışı bir belgeselde arkadan nur/ışık haleli peygamber temsili görünüyorsa kesin critical (iconography) olarak işaretle.',
+    qaAnachronismExemption: false,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)\s*muhammed|prophet\s+muhammad/i,
+      /(?:arkadan|sirti\s*donuk|sırtı\s*dönük|from\s+behind|back\s+view|rear\s+view)[\s\S]{0,90}(?:nur|isik\s*halesi|ışık\s*halesi|halo|radiant\s+light|glowing\s+(?:face|head|aura)|light\s+veiled)/i,
+      /(?:nur|isik\s*halesi|ışık\s*halesi|radiant\s+halo|luminous\s+face)[\s\S]{0,90}(?:arkadan|sirti\s*donuk|sırtı\s*dönük|from\s+behind|back\s+view|peygamber|prophet)/i,
+    ],
+  },
+  {
+    id: 'queen_of_sheba_crystal_palace',
+    canonicalTitleTr: 'Sebe Melikesi Belkıs ve Billur Köşk',
+    canonicalFullNameTr: "Sebe Melikesi Belkıs ve Hazreti Süleyman'ın Sarayı (Billur Köşk)",
+    suggestedSlug: 'sebe_melikesi_belkis_billur_kosk',
+    category: 'mimari_tapinak',
+    era: 'Demir Çağı',
+    tagsTr: ['sebe melikesi belkis', 'hz suleyman sarayi', 'billur kosk', 'cam taban', 'dini kissa'],
+    tagsEn: ['queen of sheba', 'solomon crystal palace', 'glass floor', 'ancient palace'],
+    visualSignatureTr:
+      'Antik sarayda şeffaf/su görünümlü cam veya billur taban üzerinde yürüyen kadın figürü (Sebe Melikesi Belkıs ve Hazreti Süleyman’ın Billur Köşkü).',
+    allowedDomainsTr: 'Hz. Süleyman, Sebe Melikesi Belkıs, Billur Köşk ve ilgili dini/tarihsel kıssalar.',
+    curatorGuardTr:
+      'Yalnızca Hz. Süleyman, Sebe Melikesi Belkıs veya Billur Köşk bağlamında seçilir; ilgisiz antik saray sahnelerine karıştırılmaz.',
+    qaRuleTr:
+      'Bu sahnedeki şeffaf/su görünümlü cam/billur taban kesinlikle "modern cam / modern mimari anakronizmi" olarak İŞARETLENMEZ; Kur’an’da ve antik rivayetlerde geçen Billur Köşk kıssasının özgün tarihsel ikonografisi olarak muaf tutulur.',
+    qaAnachronismExemption: true,
+    matchPatterns: [
+      /(?:sebe\s+melikesi|belkis|belkıs|queen\s+of\s+sheba|billur\s+kosk|billur\s+köşk|crystal\s+palace\s+of\s+solomon)/i,
+      /(?:cam|billur|crystal|glass)\s*(?:taban|zemin|floor)[\s\S]{0,80}(?:kadin|kadın|woman|melike|queen|saray|palace|yuruyen|yürüyen|walking)/i,
+      /(?:kadin|kadın|woman|melike|queen|saray|palace)[\s\S]{0,80}(?:cam|billur|crystal|glass)\s*(?:taban|zemin|floor)/i,
+    ],
+  },
+] as const;
+
+export function matchIconographyRuleFromText(rawText: string): IconographyRule | null {
+  const text = String(rawText || '').trim();
+  if (!text) return null;
+  const normalized = text.replace(/[_-]+/g, ' ');
+  for (const rule of ICONOGRAPHY_RULES) {
+    if (rule.matchPatterns.some((rx) => rx.test(text) || rx.test(normalized))) {
+      return rule;
+    }
+  }
+  return null;
+}
+
+export function formatIconographyRulesForPrompt(
+  mode: 'intake' | 'curator' | 'qa' = 'intake'
+): string {
+  const lines: string[] = [
+    'ÖZEL İKONOGRAFİ KURAL KATALOĞU (v5.2.6 — İSTİSNASIZ UYULUR):',
+  ];
+  for (const rule of ICONOGRAPHY_RULES) {
+    if (mode === 'intake') {
+      lines.push(
+        `- [${rule.id}] Görsel/İçerik İzi: ${rule.visualSignatureTr} -> titleTr: "${rule.canonicalTitleTr}" (${rule.canonicalFullNameTr}), slugName: "${rule.suggestedSlug}", category: "${rule.category}", era: "${rule.era}", tags: ${JSON.stringify(rule.tagsTr)}.`
+      );
+    } else if (mode === 'curator') {
+      lines.push(
+        `- [${rule.id}] ${rule.canonicalFullNameTr}: ${rule.visualSignatureTr} Kural: ${rule.curatorGuardTr}`
+      );
+    } else {
+      lines.push(
+        `- [${rule.id}] ${rule.canonicalFullNameTr}: ${rule.qaRuleTr}`
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 const APPROVED_ERA_BY_SLUG = new Map<string, string>(
   APPROVED_ARCHIVE_ERAS_TR.flatMap((e) => [
     [e.id, e.label],
@@ -962,6 +1069,25 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
   const sourceText = [item.titleTr, stem, ...(item.tagsTr || []), ...(item.tagsEn || [])]
     .filter(Boolean)
     .join(' ');
+
+  // v5.2.6: Deterministic Iconography Catalog match takes top precedence before generic tokenization
+  const matchedIconography = matchIconographyRuleFromText(sourceText);
+  if (matchedIconography) {
+    const suggestedFilename = buildCleanTurkishArchiveSlug(
+      matchedIconography.suggestedSlug,
+      ext,
+      item.existingFilenames
+    );
+    return {
+      id: item.id,
+      titleTr: matchedIconography.canonicalTitleTr,
+      category: matchedIconography.category,
+      era: matchedIconography.era,
+      suggestedFilename,
+      tagsTr: [...matchedIconography.tagsTr].slice(0, 5),
+      reason: `İkonografi kataloğu eşleşmesi (${matchedIconography.id}): ${matchedIconography.canonicalFullNameTr}.`,
+    };
+  }
 
   const rawTokens = sourceText
     .replace(/\.(png|jpe?g|webp|mp4|mov|webm|m4v)$/gi, ' ')
@@ -1771,7 +1897,7 @@ function fallbackParseJsonArray<T = Record<string, unknown>>(rawText: string): T
   throw new Error('LLM yanıtı geçerli bir JSON dizisi değil.');
 }
 
-function buildIntakeClassifierSystemInstruction(existingCategories: string[]): string {
+export function buildIntakeClassifierSystemInstruction(existingCategories: string[]): string {
   const categoryList =
     existingCategories.length > 0 ? existingCategories.join(', ') : '(henüz kategori klasörü yok)';
   const approvedCats = APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id).join(', ');
@@ -1783,6 +1909,7 @@ function buildIntakeClassifierSystemInstruction(existingCategories: string[]): s
     `Kapalı onaylı Türkçe kategoriler: [${approvedCats}]`,
     `Kapalı onaylı Türkçe dönemler: [${approvedEras}]`,
     'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime veya bozuk ek uydurmak (örn. "tapinagisi", "karmelindeki_sunaklari", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru, eksiz-karmaşasız Türkçe kullan.',
+    formatIconographyRulesForPrompt('intake'),
     'Her eleman için gerekli JSON alanları:',
     '- index: girişteki tam sayı index (0, 1, 2, ...)',
     '- category: ÖNCELİKLE mevcut kategori klasörlerinden veya kapalı onaylı Türkçe kategori listesinden en uygun olanı TAM ADIYLA seç.',
@@ -1826,7 +1953,7 @@ function buildIntakeBatchPrompt(
   ].join('\n');
 }
 
-function buildIntakeVisionSystemInstruction(existingCategories: string[]): string {
+export function buildIntakeVisionSystemInstruction(existingCategories: string[]): string {
   const categoryList =
     existingCategories.length > 0 ? existingCategories.join(', ') : '(henüz kategori klasörü yok)';
   const approvedCats = APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id).join(', ');
@@ -1838,6 +1965,7 @@ function buildIntakeVisionSystemInstruction(existingCategories: string[]): strin
     `Kapalı onaylı Türkçe kategoriler: [${approvedCats}]`,
     `Kapalı onaylı Türkçe dönemler: [${approvedEras}]`,
     'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime veya bozuk ek uydurmak (örn. "tapinagisi", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru 2-4 kelimelik Türkçe başlık yaz.',
+    formatIconographyRulesForPrompt('intake'),
     'Her eleman için gerekli JSON alanları:',
     '- index: girişteki tam sayı index (0, 1, 2, ...)',
     '- category: ÖNCELİKLE mevcut klasörlerden veya kapalı onaylı Türkçe kategori listesinden TAM ADIYLA seç.',
@@ -2629,6 +2757,7 @@ export function buildArchiveCleanNamesSystemInstruction(): string {
     `4. era: YALNIZCA şu kapalı listeden bir dönem seç: [${approvedEras}].`,
     '5. tagsTr: 3–5 kısa yalın Türkçe etiket.',
     '6. Her eleman şu JSON şemasında olsun: { "index": 0, "id": "...", "titleTr": "...", "category": "...", "era": "...", "tagsTr": ["..."], "reason": "..." }',
+    formatIconographyRulesForPrompt('intake'),
   ].join('\n');
 }
 

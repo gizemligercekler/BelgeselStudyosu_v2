@@ -62,6 +62,7 @@ const TR_CHAR_MAP: Record<string, string> = {
 };
 
 export interface PersistedBrandConfig {
+  channelName?: string;
   logoFilename?: string;
   introEnabled: boolean;
   introSec: number;
@@ -137,6 +138,7 @@ export interface ProjectBrandStatusResult {
 
 export interface BrandStatusStudioDefaultsInput {
   defaults: {
+    channelName?: string;
     brandIntroEnabled?: boolean;
     brandIntroSec?: number;
     brandIntroPlacement?: 'after_hook' | 'start';
@@ -203,7 +205,9 @@ export function normalizePersistedBrandConfig(
   parsed?: Partial<PersistedBrandConfig> | null
 ): PersistedBrandConfig {
   const src = parsed && typeof parsed === 'object' ? parsed : {};
-  return {
+  const normalizedChannelName =
+    typeof src.channelName === 'string' ? src.channelName.trim().slice(0, 80) : '';
+  const out: PersistedBrandConfig = {
     ...DEFAULT_PERSISTED_BRAND_CONFIG,
     ...src,
     introEnabled:
@@ -260,6 +264,12 @@ export function normalizePersistedBrandConfig(
       return normalizedMotif ? { culturalMotif: normalizedMotif } : {};
     })(),
   };
+  if (normalizedChannelName) {
+    out.channelName = normalizedChannelName;
+  } else {
+    delete out.channelName;
+  }
+  return out;
 }
 
 export function applyBrandConfigPatch(
@@ -329,6 +339,14 @@ export function applyBrandConfigPatch(
       return normalizedMotif ? { culturalMotif: normalizedMotif } : {};
     })(),
   };
+  if (typeof patch.channelName === 'string') {
+    const cleanChannel = patch.channelName.trim().slice(0, 80);
+    if (cleanChannel) {
+      next.channelName = cleanChannel;
+    } else {
+      delete next.channelName;
+    }
+  }
   return normalizePersistedBrandConfig(next);
 }
 
@@ -470,6 +488,49 @@ export async function findSharedBrandLogo(
   } catch {
     return null;
   }
+}
+
+export async function findProjectOrSharedBrandLogo(
+  ctx: BrandStoreContext,
+  projectSlug?: string | null,
+  preferredFilename?: string | null
+): Promise<SharedBrandLogoInfo | null> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const preferredBase = preferredFilename ? path.basename(String(preferredFilename).trim()) : '';
+  const candidateNames = Array.from(
+    new Set([
+      ...(preferredBase && ALLOWED_BRAND_LOGO_EXTS.has(path.extname(preferredBase).toLowerCase())
+        ? [preferredBase]
+        : []),
+      'channel_logo.png',
+      'channel_logo.webp',
+      'channel_logo.jpg',
+      'channel_logo.jpeg',
+      'logo.png',
+    ])
+  );
+
+  if (cleanSlug) {
+    const paths = resolveProjectBrandPaths(ctx, cleanSlug);
+    if (paths) {
+      for (const baseDir of [paths.projectDir, path.join(paths.projectDir, 'brand'), path.join(paths.projectDir, 'media')]) {
+        for (const name of candidateNames) {
+          const full = resolveSafeChildPath(baseDir, name);
+          if (!full) continue;
+          try {
+            const st = await fsp.stat(full);
+            if (st.isFile() && st.size > 0) {
+              return { absPath: full, filename: name, mtimeMs: st.mtimeMs, sizeBytes: st.size };
+            }
+          } catch {
+            // continue
+          }
+        }
+      }
+    }
+  }
+
+  return findSharedBrandLogo(ctx);
 }
 
 async function listAudioFilesInDir(
@@ -709,13 +770,19 @@ export async function getProjectBrandStatus(
 ): Promise<ProjectBrandStatusResult> {
   await ensureSharedBrandDirs(ctx);
   const cleanSlug = String(projectSlug || '').trim();
-  const logo = await findSharedBrandLogo(ctx);
+  const sd = opts?.studioDefaults?.defaults;
+  const sdOverrides = opts?.studioDefaults?.rawOverrides || {};
+  const studioDefaultChannelName =
+    (typeof sdOverrides.channelName === 'string' && sdOverrides.channelName.trim()) ||
+    (typeof sd?.channelName === 'string' && sd.channelName.trim()) ||
+    '';
 
   // Global status (no projectSlug): ONLY shared logo + channel intro/outro defaults, 0 music tracks!
   if (!cleanSlug) {
-    const globalRes = await readGlobalBrandConfig(ctx);
-    const sd = opts?.studioDefaults?.defaults;
-    const sdOverrides = opts?.studioDefaults?.rawOverrides || {};
+    const [globalRes, logo] = await Promise.all([
+      readGlobalBrandConfig(ctx),
+      findSharedBrandLogo(ctx),
+    ]);
     const prefIntro =
       typeof sdOverrides.brandIntroEnabled === 'boolean'
         ? sdOverrides.brandIntroEnabled
@@ -728,6 +795,8 @@ export async function getProjectBrandStatus(
         : globalRes.exists
           ? globalRes.config.outroEnabled
           : (sd?.brandOutroEnabled ?? true);
+    const resolvedGlobalChannel =
+      (globalRes.config.channelName || '').trim() || studioDefaultChannelName || undefined;
 
     return {
       ok: true,
@@ -738,6 +807,7 @@ export async function getProjectBrandStatus(
       musicTracks: [],
       defaults: {
         ...globalRes.config,
+        ...(resolvedGlobalChannel ? { channelName: resolvedGlobalChannel } : {}),
         introEnabled: Boolean(logo) ? prefIntro : false,
         introSec:
           typeof sdOverrides.brandIntroSec === 'number'
@@ -774,27 +844,37 @@ export async function getProjectBrandStatus(
     throw new Error('Geçersiz projectSlug.');
   }
 
-  const [musicTracks, projConfigRes] = await Promise.all([
+  const [musicTracks, projConfigRes, globalRes] = await Promise.all([
     listProjectMusicTracks(ctx, cleanSlug, opts?.probeDuration),
     readProjectBrandConfig(ctx, cleanSlug),
+    readGlobalBrandConfig(ctx),
   ]);
 
+  const cfg = projConfigRes.config;
+  const logo = await findProjectOrSharedBrandLogo(ctx, cleanSlug, cfg.logoFilename);
   const availableNames = new Set(musicTracks.map((t) => t.filename));
-  const cleanSelectedTracks = projConfigRes.config.musicTracks.filter((name) =>
+  const cleanSelectedTracks = cfg.musicTracks.filter((name) =>
     availableNames.has(path.basename(name))
   );
+  const resolvedChannelName =
+    (cfg.channelName || '').trim() ||
+    (globalRes.config.channelName || '').trim() ||
+    studioDefaultChannelName ||
+    undefined;
 
-  const cfg = projConfigRes.config;
   return {
     ok: true,
     projectSlug: cleanSlug,
     hasProjectBrandConfig: projConfigRes.exists,
     hasLogo: Boolean(logo),
-    logoUrl: logo ? `/api/brand/logo?v=${Math.round(logo.mtimeMs)}` : null,
+    logoUrl: logo
+      ? `/api/brand/logo?projectSlug=${encodeURIComponent(cleanSlug)}&v=${Math.round(logo.mtimeMs)}`
+      : null,
     logoFilename: logo?.filename || null,
     musicTracks,
     defaults: {
       ...cfg,
+      ...(resolvedChannelName ? { channelName: resolvedChannelName } : {}),
       introEnabled: Boolean(logo) ? cfg.introEnabled : false,
       outroEnabled: Boolean(logo) ? cfg.outroEnabled : false,
       musicEnabled: musicTracks.length > 0 ? cfg.musicEnabled : false,

@@ -5475,10 +5475,241 @@ function collectFlatDeadSegmentsFromSignalStats(
 }
 
 /**
- * v4.4-C + v4.7.3 + v4.7.5 + v4.7.6 + v4.9.9: 0-Quota Broadcast, Sync, Pause-Budget,
- * Transition-Boundary Black Dip & Flat Dark-Brown Dead-Frame Inspector for the rendered `.mp4`.
- * Runs local `ffprobe` + `ffmpeg` (`ebur128=peak=true`, fast `blackdetect=d=0.12:pix_th=0.15`,
- * plus `signalstats` low-variance flat dark-brown dead-frame scanner >= 1.0s).
+ * v5.2.6: Stage-1 `blackdetect` stderr parser + Stage-2 `signalstats` dark-infographic verifier.
+ * Prevents false "geçiş kararması / uzun kopukluk" alarms on live dark-background infographics
+ * containing crisp bright text/graphics while keeping 100% detection on genuine dead black frames.
+ */
+export interface BlackdetectCandidateInterval {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+}
+
+export interface FrameSignalStatsSummary {
+  ymax: number;
+  yavg: number;
+  ymin: number;
+  yhigh: number;
+  ylow: number;
+  satmax: number;
+  frameCount: number;
+}
+
+export const BLACKDETECT_STAGE1_VF =
+  'scale=160:90:flags=fast_bilinear,blackdetect=d=0.12:pix_th=0.06:pic_th=0.99';
+
+export function parseBlackdetectStderr(stderrText: string): BlackdetectCandidateInterval[] {
+  const out: BlackdetectCandidateInterval[] = [];
+  const blackRegex =
+    /black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)\s+black_duration:(\d+(?:\.\d+)?)/g;
+  let m: RegExpExecArray | null;
+  while ((m = blackRegex.exec(String(stderrText || ''))) !== null) {
+    out.push({
+      startSec: Number(parseFloat(m[1]).toFixed(2)),
+      endSec: Number(parseFloat(m[2]).toFixed(2)),
+      durationSec: Number(parseFloat(m[3]).toFixed(2)),
+    });
+  }
+  return out;
+}
+
+export function parseFrameSignalStatsSummary(stderrText: string): FrameSignalStatsSummary | null {
+  const frames: Array<Record<string, number>> = [];
+  let cur: Record<string, number> | null = null;
+  const flush = () => {
+    if (
+      cur &&
+      (typeof cur.YMAX === 'number' || typeof cur.YAVG === 'number' || typeof cur.SATMAX === 'number')
+    ) {
+      frames.push(cur);
+    }
+    cur = null;
+  };
+  for (const line of String(stderrText || '').split(/\r?\n/)) {
+    if (/frame:\d+|pts_time:/i.test(line)) {
+      flush();
+      cur = {};
+      continue;
+    }
+    const kv = line.match(
+      /lavfi\.signalstats\.(YAVG|YMIN|YMAX|YLOW|YHIGH|SATMAX)=([0-9]+(?:\.[0-9]+)?)/
+    );
+    if (kv) {
+      if (!cur) cur = {};
+      cur[kv[1]] = Number.parseFloat(kv[2]);
+    }
+  }
+  flush();
+  if (frames.length === 0) return null;
+
+  let peakYmax = 0;
+  let peakYhigh = 0;
+  let peakSatmax = 0;
+  let minYmin = Number.POSITIVE_INFINITY;
+  let minYlow = Number.POSITIVE_INFINITY;
+  let sumYavg = 0;
+  let yavgCount = 0;
+
+  for (const f of frames) {
+    const yavg = typeof f.YAVG === 'number' ? f.YAVG : (f.YMAX ?? 0);
+    const ylow = typeof f.YLOW === 'number' ? f.YLOW : yavg;
+    const yhigh = typeof f.YHIGH === 'number' ? f.YHIGH : yavg;
+    const ymin = typeof f.YMIN === 'number' ? f.YMIN : ylow;
+    const ymax = typeof f.YMAX === 'number' ? f.YMAX : yhigh;
+    const satmax = typeof f.SATMAX === 'number' ? f.SATMAX : 0;
+
+    if (ymax > peakYmax) peakYmax = ymax;
+    if (yhigh > peakYhigh) peakYhigh = yhigh;
+    if (satmax > peakSatmax) peakSatmax = satmax;
+    if (ymin < minYmin) minYmin = ymin;
+    if (ylow < minYlow) minYlow = ylow;
+    sumYavg += yavg;
+    yavgCount += 1;
+  }
+
+  return {
+    ymax: Number(peakYmax.toFixed(2)),
+    yavg: Number((sumYavg / Math.max(1, yavgCount)).toFixed(2)),
+    ymin: Number((Number.isFinite(minYmin) ? minYmin : 0).toFixed(2)),
+    yhigh: Number(peakYhigh.toFixed(2)),
+    ylow: Number((Number.isFinite(minYlow) ? minYlow : 0).toFixed(2)),
+    satmax: Number(peakSatmax.toFixed(2)),
+    frameCount: frames.length,
+  };
+}
+
+/**
+ * Decides whether a Stage-2 `signalstats` frame summary represents a live dark-background
+ * scene/infographic (crisp bright text/graphics/accent color) rather than genuine dead black.
+ * Returns `false` when `stats` is null so verification failures safely preserve real black alarms.
+ */
+export function isDarkLiveInfographicFrame(stats: FrameSignalStatsSummary | null): boolean {
+  if (!stats || stats.frameCount <= 0) return false;
+  const fullSpread = Math.max(0, stats.ymax - stats.ymin);
+  if (stats.ymax >= 48) return true;
+  if (fullSpread >= 32 && stats.ymax >= 36) return true;
+  if (stats.satmax >= 40 && stats.ymax >= 32) return true;
+  return false;
+}
+
+export function computeBlackCandidateProbeTimestamps(
+  startSec: number,
+  endSec: number,
+  totalDurSec: number
+): number[] {
+  const safeMax = totalDurSec > 0.1 ? Math.max(0, totalDurSec - 0.05) : Math.max(0, endSec);
+  const clamp = (t: number) => Number(Math.max(0, Math.min(safeMax, t)).toFixed(3));
+  const dur = Math.max(0, endSec - startSec);
+  const mid = clamp((startSec + endSec) / 2);
+  if (dur < 0.5) {
+    return [mid];
+  }
+  const raw = [mid, clamp(startSec + dur * 0.2), clamp(endSec - dur * 0.2)];
+  const dedup: number[] = [];
+  for (const ts of raw) {
+    if (!dedup.some((existing) => Math.abs(existing - ts) < 0.02)) {
+      dedup.push(ts);
+    }
+  }
+  return dedup;
+}
+
+export async function verifyBlackCandidateWithSignalStats(params: {
+  targetPath: string;
+  ffmpegBin?: string;
+  startSec: number;
+  endSec: number;
+  totalDurSec: number;
+  timeoutMs?: number;
+  runner?: (
+    cmd: string,
+    args: string[],
+    timeoutMs: number
+  ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
+}): Promise<{
+  isLiveDarkInfographic: boolean;
+  stats: FrameSignalStatsSummary | null;
+  sampledTimestampsSec: number[];
+  verificationFailed: boolean;
+}> {
+  const sampledTimestampsSec = computeBlackCandidateProbeTimestamps(
+    params.startSec,
+    params.endSec,
+    params.totalDurSec
+  );
+  const run = params.runner ?? spawnCollectBuffer;
+  const bin = params.ffmpegBin || resolveFfmpegBinary();
+  const timeoutMs = params.timeoutMs ?? 15_000;
+
+  let liveCount = 0;
+  let validCount = 0;
+  let bestStats: FrameSignalStatsSummary | null = null;
+  let midIsLive: boolean | null = null;
+
+  for (let i = 0; i < sampledTimestampsSec.length; i++) {
+    const ts = sampledTimestampsSec[i];
+    try {
+      const res = await run(
+        bin,
+        [
+          '-nostdin',
+          '-hide_banner',
+          '-nostats',
+          '-ss',
+          ts.toFixed(3),
+          '-i',
+          params.targetPath,
+          '-frames:v',
+          '1',
+          '-vf',
+          'signalstats,metadata=mode=print',
+          '-an',
+          '-f',
+          'null',
+          '-',
+        ],
+        timeoutMs
+      );
+      if (res.code !== 0) continue;
+      const summary = parseFrameSignalStatsSummary(res.stderr);
+      if (!summary) continue;
+      validCount += 1;
+      if (!bestStats || summary.ymax > bestStats.ymax) {
+        bestStats = summary;
+      }
+      const isLive = isDarkLiveInfographicFrame(summary);
+      if (i === 0) midIsLive = isLive;
+      if (isLive) liveCount += 1;
+    } catch {
+      // Safe fallback: treat individual probe error as unverifiable
+    }
+  }
+
+  if (validCount === 0) {
+    return {
+      isLiveDarkInfographic: false,
+      stats: null,
+      sampledTimestampsSec,
+      verificationFailed: true,
+    };
+  }
+
+  // Midpoint is live (or >= 2 of 3 samples are live on longer intervals) => live dark infographic
+  const isLiveDarkInfographic =
+    midIsLive === true || (validCount >= 2 && liveCount >= Math.ceil(validCount * 0.6));
+
+  return {
+    isLiveDarkInfographic,
+    stats: bestStats,
+    sampledTimestampsSec,
+    verificationFailed: false,
+  };
+}
+
+/**
+ * v4.4-C + v4.7.3 + v4.7.5 + v4.7.6 + v4.9.9 + v5.2.6: 0-Quota Broadcast, Sync, Pause-Budget,
+ * 2-Stage Transition-Boundary Black Dip (`blackdetect pix_th=0.06:pic_th=0.99` + native-res `signalstats`
+ * dark-infographic verification) & Flat Dark-Brown Dead-Frame Inspector for the rendered `.mp4`.
  * Never throws if MP4 or ffmpeg/ffprobe is missing — returns `status: 'skipped'`.
  */
 export async function auditRenderedOutputMp4(params: {
@@ -5496,6 +5727,11 @@ export async function auditRenderedOutputMp4(params: {
     timeoutMs: number
   ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
   blackdetectRunner?: (
+    cmd: string,
+    args: string[],
+    timeoutMs: number
+  ) => Promise<{ code: number | null; stdout: Buffer; stderr: string }>;
+  blackVerifyRunner?: (
     cmd: string,
     args: string[],
     timeoutMs: number
@@ -5731,16 +5967,17 @@ export async function auditRenderedOutputMp4(params: {
     pauseBudget,
   });
 
-  // 3) v4.7.5 + v4.7.6: accelerated ffmpeg transition-boundary-focused blackdetect
-  //    (-skip_loop_filter all -threads 0 + scale=160:90:flags=fast_bilinear,blackdetect=d=0.12:pix_th=0.15)
-  //    with dynamic duration-scaled timeout (180s..600s) and honest skipped reporting
+  // 3) v4.7.5 + v4.7.6 + v5.2.6: 2-stage accelerated ffmpeg transition-boundary blackdetect
+  //    Stage 1: (-skip_loop_filter all -threads 0 + scale=160:90:flags=fast_bilinear,blackdetect=d=0.12:pix_th=0.06:pic_th=0.99)
+  //    Stage 2: Native-resolution `signalstats` check on flagged candidates to dismiss dark-background live infographics
   const blackSegments: RenderedOutputMp4BlackSegment[] = [];
   const transitionBlackDips: RenderedOutputMp4BlackSegment[] = [];
   const severeMidClipBlackouts: RenderedOutputMp4BlackSegment[] = [];
+  let dismissedDarkInfographicCount = 0;
   const blackTimeoutMs = computeBlackdetectTimeoutMs(totalDurSec);
   const runBlackdetect = params.blackdetectRunner ?? spawnCollectBuffer;
   const blackRes = await runBlackdetect(
-    'ffmpeg',
+    ffmpegBin,
     [
       '-nostdin',
       '-hide_banner',
@@ -5752,7 +5989,7 @@ export async function auditRenderedOutputMp4(params: {
       '-i',
       targetPath,
       '-vf',
-      'scale=160:90:flags=fast_bilinear,blackdetect=d=0.12:pix_th=0.15',
+      BLACKDETECT_STAGE1_VF,
       '-an',
       '-f',
       'null',
@@ -5762,14 +5999,9 @@ export async function auditRenderedOutputMp4(params: {
   );
   const blackScanSucceeded = blackRes.code === 0;
   if (blackScanSucceeded) {
-    const stderrText = String(blackRes.stderr || '');
-    const blackRegex =
-      /black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)\s+black_duration:(\d+(?:\.\d+)?)/g;
-    let m: RegExpExecArray | null;
-    while ((m = blackRegex.exec(stderrText)) !== null) {
-      const startSec = Number(parseFloat(m[1]).toFixed(2));
-      const endSec = Number(parseFloat(m[2]).toFixed(2));
-      const durationSec = Number(parseFloat(m[3]).toFixed(2));
+    const candidates = parseBlackdetectStderr(String(blackRes.stderr || ''));
+    for (const cand of candidates) {
+      const { startSec, endSec, durationSec } = cand;
       const isIntroEdge = startSec < 1.5;
       const isOutroEdge = totalDurSec > 3.0 && endSec > totalDurSec - 1.5;
       if (isIntroEdge || isOutroEdge || durationSec < 0.115) {
@@ -5788,6 +6020,28 @@ export async function auditRenderedOutputMp4(params: {
           matchedDist = dist;
           matchedBoundary = b;
         }
+      }
+
+      const isFlaggedCandidate =
+        Boolean(matchedBoundary) || durationSec >= SEVERE_MIDCLIP_BLACKOUT_MIN_SEC;
+      if (!isFlaggedCandidate) {
+        // Mid-clip dark scenes (< 1.0s, away from all transition boundaries) are intentionally ignored (0 false positives).
+        continue;
+      }
+
+      // Stage 2 (v5.2.6): Verify candidate frames via full-resolution ffmpeg `signalstats`
+      // so dark-background live infographics (bright text/graphics) never trigger false blackout alarms.
+      const verifyRes = await verifyBlackCandidateWithSignalStats({
+        targetPath,
+        ffmpegBin,
+        startSec,
+        endSec,
+        totalDurSec,
+        runner: params.blackVerifyRunner,
+      });
+      if (verifyRes.isLiveDarkInfographic) {
+        dismissedDarkInfographicCount += 1;
+        continue;
       }
 
       if (matchedBoundary) {
@@ -5813,7 +6067,6 @@ export async function auditRenderedOutputMp4(params: {
         severeMidClipBlackouts.push(entry);
         blackSegments.push(entry);
       }
-      // Mid-clip dark scenes (< 1.0s, away from all transition boundaries) are intentionally ignored (0 false positives).
     }
 
     const blackCheckStatus: 'ok' | 'warn' | 'fail' =
@@ -5845,14 +6098,16 @@ export async function auditRenderedOutputMp4(params: {
       );
     }
 
+    const okDetailTr =
+      dismissedDarkInfographicCount > 0
+        ? `Sahne ve intro birleşimlerinde 0 geçiş kararması (${dismissedDarkInfographicCount} koyu zeminli canlı sahne/infografik signalstats ile doğrulandı).`
+        : 'Sahne ve intro birleşimlerinde 0 geçiş kararması (kliplerin kendi içindeki karanlık sahneler korundu).';
+
     checks.push({
       id: 'black_frames',
       labelTr: 'Geçiş Kararması (Sahne/Intro Birleşimi)',
       status: blackCheckStatus,
-      detailTr:
-        detailParts.length === 0
-          ? 'Sahne ve intro birleşimlerinde 0 geçiş kararması (kliplerin kendi içindeki karanlık sahneler korundu).'
-          : detailParts.join(' '),
+      detailTr: detailParts.length === 0 ? okDetailTr : detailParts.join(' '),
     });
   } else {
     const rawBlackErr = String(blackRes.stderr || '').trim();
@@ -5878,7 +6133,7 @@ export async function auditRenderedOutputMp4(params: {
   const deadSampleStepSec = 1 / deadSampleFps;
   const runDeadFrameScan = params.deadFrameRunner ?? spawnCollectBuffer;
   const deadFrameRes = await runDeadFrameScan(
-    'ffmpeg',
+    ffmpegBin,
     [
       '-nostdin',
       '-hide_banner',
@@ -7181,6 +7436,31 @@ function isSystemHudDesignFalsePositive(issue: QualityAuditIssue): boolean {
   );
 }
 
+const CRYSTAL_PALACE_SCENE_RE =
+  /(?:sebe\s+melikesi|belk[ıi]s|billur\s+k[öo][şs]k|s[üu]leyman[\s'’]*[ıi]n\s+saray[ıi]|queen\s+of\s+sheba|crystal\s+palace)/i;
+
+const CRYSTAL_PALACE_GLASS_FLOOR_ANACHRONISM_RE =
+  /(?:modern\s+(?:cam|mimari|zemin|taban)|cam\s*(?:taban|zemin|d[öo][şs]eme)|billur\s*(?:taban|zemin)|[şs]effaf\s*(?:cam|zemin|taban)|glass\s+floor)/i;
+
+function isCrystalPalaceAnachronismExemption(
+  issue: QualityAuditIssue,
+  scene: AuditTimelineScene
+): boolean {
+  if (issue.source !== 'vision' || issue.category !== 'anachronism') return false;
+  const sceneContext = [
+    scene.cleanTitle || '',
+    scene.title || '',
+    scene.matchedExcerpt || '',
+    scene.transcriptSnippet || '',
+    scene.visualPrompt || '',
+  ].join(' ');
+  const combinedIssue = `${issue.visualObservation} || ${issue.evidence} || ${issue.fixHint}`.normalize('NFC');
+  const isCrystalPalaceContext =
+    CRYSTAL_PALACE_SCENE_RE.test(sceneContext) || CRYSTAL_PALACE_SCENE_RE.test(combinedIssue);
+  if (!isCrystalPalaceContext) return false;
+  return CRYSTAL_PALACE_GLASS_FLOOR_ANACHRONISM_RE.test(combinedIssue);
+}
+
 export function postFilterVisionIssues(params: {
   issues: QualityAuditIssue[];
   scene: AuditTimelineScene;
@@ -7196,7 +7476,8 @@ export function postFilterVisionIssues(params: {
       | 'vision_tr_diacritic'
       | 'cross_era_anchor'
       | 'youtube_safety_symbolic_exemption'
-      | 'system_hud_design_exemption';
+      | 'system_hud_design_exemption'
+      | 'crystal_palace_iconography_exemption';
   }>;
 } {
   const kept: QualityAuditIssue[] = [];
@@ -7208,7 +7489,8 @@ export function postFilterVisionIssues(params: {
       | 'vision_tr_diacritic'
       | 'cross_era_anchor'
       | 'youtube_safety_symbolic_exemption'
-      | 'system_hud_design_exemption';
+      | 'system_hud_design_exemption'
+      | 'crystal_palace_iconography_exemption';
   }> = [];
 
   for (const issue of params.issues) {
@@ -7234,6 +7516,10 @@ export function postFilterVisionIssues(params: {
     }
     if (isSystemHudDesignFalsePositive(issue)) {
       filtered.push({ issue, reason: 'system_hud_design_exemption' });
+      continue;
+    }
+    if (isCrystalPalaceAnachronismExemption(issue, params.scene)) {
+      filtered.push({ issue, reason: 'crystal_palace_iconography_exemption' });
       continue;
     }
     kept.push(issue);

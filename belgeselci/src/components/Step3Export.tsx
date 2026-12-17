@@ -188,6 +188,7 @@ interface Step3ExportProps {
   onRenderJobStateChange?: (job: FinalRenderJobStatus | null) => void;
   qaAuditRefreshNonce?: number;
   onProjectBrandConfigChange?: (config: BrandPackagingConfig) => void;
+  onProjectBrandLogoUrlChange?: (logoUrl: string | null) => void;
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
   culturalMotif?: CulturalMotifId;
@@ -241,6 +242,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   onRenderJobStateChange,
   qaAuditRefreshNonce = 0,
   onProjectBrandConfigChange,
+  onProjectBrandLogoUrlChange,
   motionThemeId,
   visualMoodPreset,
   culturalMotif,
@@ -1146,6 +1148,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         const poolNames = new Set(poolTracks.map((t) => t.filename));
         setBrandHasLogo(status.hasLogo);
         setBrandLogoUrl(status.logoUrl);
+        onProjectBrandLogoUrlChange?.(status.hasLogo ? status.logoUrl : null);
         setBrandMusicPool(poolTracks);
 
         if (status.defaults) {
@@ -1364,6 +1367,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const res = await uploadBrandLogo(file, slug || undefined);
       setBrandHasLogo(res.hasLogo);
       setBrandLogoUrl(res.logoUrl);
+      onProjectBrandLogoUrlChange?.(res.hasLogo ? res.logoUrl : null);
       const autoIntro =
         typeof res.defaults?.introEnabled === 'boolean' ? res.defaults.introEnabled : true;
       const autoOutro =
@@ -1822,8 +1826,9 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const wantsIntro = brandConfig.introEnabled;
       const wantsOutro = brandConfig.outroEnabled;
       const wantsMusic = brandConfig.musicEnabled && activeBrandMusicNames.length > 0;
+      const effectiveChannelName = (brandConfig.channelName || studioDefaults?.channelName || '').trim();
 
-      if (wantsIntro || wantsOutro || wantsMusic) {
+      if (wantsIntro || wantsOutro || wantsMusic || effectiveChannelName) {
         let introVideoPath: string | null = null;
         let outroVideoPath: string | null = null;
 
@@ -1850,6 +1855,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
           : [];
 
         effectiveBrandPackaging = {
+          ...(effectiveChannelName ? { channelName: effectiveChannelName } : {}),
           introEnabled: wantsIntro && Boolean(introVideoPath),
           introSec: brandConfig.introSec,
           introPlacement: effectiveIntroPlacement,
@@ -2816,6 +2822,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 )}
                 <span>{brandHasLogo ? 'Değiştir' : 'Logo Yükle'}</span>
               </button>
+            </div>
+
+            {/* Channel Name (Project-Isolated Brand Identity for YouTube CTAs) */}
+            <div className="rounded-md border border-white/[0.06] bg-[#131924]/70 p-3">
+              <label className="block space-y-1">
+                <span className="block text-xs font-semibold text-[#E2E8F0]">
+                  Kanal Adı (YouTube Etkileşim &amp; Marka Kimliği)
+                </span>
+                <input
+                  type="text"
+                  disabled={isLocalRenderRunning}
+                  value={brandConfig.channelName ?? ''}
+                  onChange={(e) => updateBrandConfig({ channelName: e.target.value })}
+                  placeholder="Kanal adınızı yazın (tüm YouTube etkileşim kartlarına otomatik yansır)"
+                  className="w-full rounded border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1.5 text-xs text-[#F1F5F9] placeholder-[#64748B] focus:border-[#D99B26]/60 focus:outline-none"
+                />
+              </label>
             </div>
 
             {/* Intro Toggle & Duration */}

@@ -373,6 +373,7 @@ interface Step2TimelineProps {
   seekPlayerRequest?: { sec: number; nonce: number } | null;
   onCurrentPlaybackSecChange?: (sec: number) => void;
   channelName?: string;
+  brandLogoUrl?: string | null;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -663,6 +664,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   seekPlayerRequest = null,
   onCurrentPlaybackSecChange,
   channelName,
+  brandLogoUrl = null,
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -6195,6 +6197,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     <YoutubeCtaOverlayCard
                       placement={placement}
                       channelName={channelName}
+                      logoUrl={brandLogoUrl}
                       elapsedSec={elapsedInPlacement}
                       durationSec={placement.durationSec}
                     />

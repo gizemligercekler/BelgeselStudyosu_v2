@@ -11169,6 +11169,8 @@ def _prepare_cached_cta_overlay_files(
     fps: int = 30,
     channel_name_override: str | None = None,
     farewell_text_override: str | None = None,
+    project_dir: Path | None = None,
+    logo_path_override: Path | str | None = None,
 ) -> list[dict]:
     """
     Ensures cached RGBA `.mov` files exist in `brand-assets/cta-cache/` for each planned CTA
@@ -11200,6 +11202,7 @@ def _prepare_cached_cta_overlay_files(
                 brand_dir=repo_root_dir / "brand-assets",
                 studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
                 channel_name=channel_name_override,
+                logo_path=logo_path_override,
                 farewell_text=farewell_text_override,
                 fps=fps,
                 ffmpeg_bin=ffmpeg_bin,
@@ -11212,9 +11215,11 @@ def _prepare_cached_cta_overlay_files(
             rendered_custom_map = render_cta_overlays.ensure_custom_cta_overlays(
                 custom_plans=custom_plans,
                 cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
+                project_dir=project_dir,
                 brand_dir=repo_root_dir / "brand-assets",
                 studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
                 channel_name=channel_name_override,
+                logo_path=logo_path_override,
                 fps=fps,
                 ffmpeg_bin=ffmpeg_bin,
             )
@@ -12578,6 +12583,9 @@ def _run_render_main(args: argparse.Namespace) -> None:
         cta_farewell_override = str(
             data.get("ctaFarewellText") or brand_cfg.get("ctaFarewellText") or ""
         ).strip() or None
+        cta_logo_override = str(
+            data.get("logoPath") or brand_cfg.get("logoPath") or brand_cfg.get("logoFilename") or ""
+        ).strip() or None
         resolved_cta_overlays = _prepare_cached_cta_overlay_files(
             cta_plans=planned_cta_overlays,
             repo_root_dir=repo_root_dir,
@@ -12585,6 +12593,8 @@ def _run_render_main(args: argparse.Namespace) -> None:
             fps=fps,
             channel_name_override=cta_channel_override,
             farewell_text_override=cta_farewell_override,
+            project_dir=base_dir,
+            logo_path_override=cta_logo_override,
         )
         if resolved_cta_overlays and (not args.no_sfx):
             sfx_occupied_for_cta = [

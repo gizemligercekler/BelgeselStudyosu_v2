@@ -134,6 +134,7 @@ import {
   applyBrandConfigPatch,
   deleteProjectMusicTrack,
   ensureSharedBrandDirs,
+  findProjectOrSharedBrandLogo,
   findSharedBrandLogo,
   getProjectBrandStatus,
   isLegacyGobeklitepeSlug,
@@ -32929,9 +32930,20 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
-  app.get('/api/brand/logo', async (_req: Request, res: Response) => {
+  app.get('/api/brand/logo', async (req: Request, res: Response) => {
     try {
-      const logo = await findSharedBrandLogo(BRAND_STORE_CTX);
+      const projectSlug = extractBrandProjectSlug(req);
+      const safeSlug = projectSlug && isSafeBrandProjectSlug(projectSlug) ? projectSlug : undefined;
+      let preferredLogoFilename: string | undefined;
+      if (safeSlug) {
+        const projBrand = await readProjectBrandConfig(BRAND_STORE_CTX, safeSlug).catch(() => null);
+        preferredLogoFilename = projBrand?.config?.logoFilename;
+      }
+      const logo = await findProjectOrSharedBrandLogo(
+        BRAND_STORE_CTX,
+        safeSlug,
+        preferredLogoFilename
+      );
       if (!logo) {
         res.status(404).json({ error: 'Henüz kalıcı kanal logosu yüklenmedi.' });
         return;
@@ -33168,6 +33180,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
       await writeGlobalBrandConfig(BRAND_STORE_CTX, next);
       await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
+        ...(typeof body.channelName === 'string' ? { channelName: next.channelName || '' } : {}),
         ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
         ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'

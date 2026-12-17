@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0" />
-<title>YouTube Etkileşim Katmanı · v5.2.5</title>
+<title>YouTube Etkileşim Katmanı · v5.2.6</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -94,6 +94,78 @@
     justify-content: center;
     flex-shrink: 0;
     box-shadow: 0 6px 18px rgba(255, 0, 51, 0.38);
+  }
+
+  /* v5.2.6: Project Brand Channel Logo Avatar + Mini YouTube Badge (flat 2D, 0px blur) */
+  .brand-avatar-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .brand-avatar {
+    width: 56px;
+    height: 56px;
+    border-radius: 999px;
+    overflow: hidden;
+    border: 2px solid rgba(255, 255, 255, 0.36);
+    background: #0B0E15;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .brand-avatar.compact {
+    width: 48px;
+    height: 48px;
+  }
+
+  .brand-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .brand-yt-mini {
+    position: absolute;
+    right: -3px;
+    bottom: -2px;
+    width: 22px;
+    height: 16px;
+    border-radius: 5px;
+    background: #FF0033;
+    border: 2px solid #0B0E15;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  }
+
+  .brand-monogram {
+    width: 56px;
+    height: 56px;
+    border-radius: 999px;
+    background: #FF0033;
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    color: #FFFFFF;
+    font-size: 20px;
+    font-weight: 900;
+    letter-spacing: 0.02em;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    box-shadow: 0 6px 18px rgba(255, 0, 51, 0.36);
+  }
+
+  .brand-monogram.compact {
+    width: 48px;
+    height: 48px;
+    font-size: 17px;
   }
 
   .text-col {
@@ -307,11 +379,63 @@
 
 <script>
 (function () {
-  var params = new URLSearchParams(window.location.search);
-  var variant = (params.get('variant') || 'subscribe_bell').trim().toLowerCase();
-  var channel = (params.get('channel') || 'Belgesel Kanalı').trim();
-  var titleParam = (params.get('title') || '').trim();
-  var subtitleParam = (params.get('subtitle') || '').trim();
+  var GENERIC_PLACEHOLDERS = {
+    'belgesel kanali': true,
+    'kanal adi': true,
+    'youtube kanali': true,
+    'kanal': true,
+    'kanalim': true,
+    'belgesel': true,
+    'channel name': true,
+    'documentary channel': true,
+    'youtube channel': true,
+    'your channel': true
+  };
+
+  var CHANNEL_BRANDED_VARIANTS = {
+    'subscribe_bell': true,
+    'triple_engage': true,
+    'minimal_badge': true,
+    'subscribe_like_pair': true,
+    'hype_subscribe_bar': true
+  };
+
+  function normalizePlaceholderKey(str) {
+    return String(str || '')
+      .trim()
+      .toLowerCase()
+      .replace(/ı/g, 'i')
+      .replace(/İ/g, 'i')
+      .replace(/ğ/g, 'g')
+      .replace(/ü/g, 'u')
+      .replace(/ş/g, 's')
+      .replace(/ö/g, 'o')
+      .replace(/ç/g, 'c')
+      .replace(/[\s_-]+/g, ' ')
+      .trim();
+  }
+
+  function isGenericPlaceholder(str) {
+    var raw = String(str || '').trim();
+    if (!raw) return false;
+    return Boolean(GENERIC_PLACEHOLDERS[normalizePlaceholderKey(raw)]);
+  }
+
+  function resolveRealChannelName(rawChannel) {
+    var clean = String(rawChannel || '').trim();
+    if (clean && !isGenericPlaceholder(clean)) return clean;
+    return '';
+  }
+
+  function getInitials(name) {
+    var real = resolveRealChannelName(name);
+    if (!real) return '';
+    var parts = real.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase();
+    }
+    return real.slice(0, 2).toUpperCase();
+  }
 
   function esc(str) {
     return String(str || '')
@@ -323,6 +447,7 @@
 
   var ICONS = {
     play: '<svg width="22" height="22" viewBox="0 0 24 24" fill="#FFFFFF"><polygon points="8,5 19,12 8,19"/></svg>',
+    playMini: '<svg width="10" height="10" viewBox="0 0 24 24" fill="#FFFFFF"><polygon points="8,5 19,12 8,19"/></svg>',
     thumb: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>',
     thumbFilled: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h3z"/><path d="M9.5 9.2 12 2a3.13 3.13 0 0 1 3 3.88L14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H9.5V9.2Z"/></svg>',
     bell: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>',
@@ -351,158 +476,39 @@
     );
   }
 
-  var root = document.getElementById('card-root');
-  var t = titleParam;
-  var s = subtitleParam;
-  var html = '';
-
-  if (variant === 'minimal_badge') {
-    var chName = t || channel;
-    var badgeLabel = s || 'ABONE OL';
-    html =
-      '<div class="cta-card pill">' +
-        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
-        '<div class="title" style="font-size:22px;">' + esc(chName) + '</div>' +
-        makeBtn('subscribe', 'btn-red', badgeLabel, 'ABONE OLUNDU', '', '', '') +
-      '</div>';
-  } else if (variant === 'like_support') {
-    html =
-      '<div class="cta-card red-edge">' +
-        '<div class="icon-box">' + ICONS.thumb + '</div>' +
-        '<div class="text-col">' +
-          '<div class="title">' + esc(t || 'Bu Belgeseli Beğendiniz mi?') + '</div>' +
-          '<div class="subtitle">' + esc(s || 'Beğenerek daha fazla kişiye ulaşmasına destek olun') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
-        '</div>' +
-        '<div class="accent-rail"></div>' +
-      '</div>';
-  } else if (variant === 'comment_question') {
-    html =
-      '<div class="cta-card comment-card">' +
-        '<div class="icon-box">' + ICONS.comment + '</div>' +
-        '<div class="text-col" style="flex:1;">' +
-          '<div class="eyebrow">YORUMLARDA BULUŞALIM</div>' +
-          '<div class="title" style="font-size:23px;">' + esc(t || 'Sizce bu olayın asıl sebebi neydi?') + '</div>' +
-          '<div class="subtitle" style="font-size:16px;">' + esc(s || 'Düşüncelerinizi aşağıda yorumlarda paylaşın') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
-        '</div>' +
-      '</div>';
-  } else if (variant === 'triple_engage') {
-    html =
-      '<div class="cta-card pill">' +
-        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
-        '<div class="text-col" style="margin-right:4px;">' +
-          '<div class="title" style="font-size:21px;">' + esc(t || channel) + '</div>' +
-          '<div class="subtitle" style="font-size:14px;">' + esc(s || 'Beğen · Abone Ol · Bildirimleri Aç') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
-          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
-          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
-            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
-            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
-        '</div>' +
-      '</div>';
-  } else if (variant === 'archive_series') {
-    html =
-      '<div class="cta-card red-edge">' +
-        '<div class="icon-box">' + ICONS.tv + '</div>' +
-        '<div class="text-col">' +
-          '<div class="eyebrow">BELGESEL ARŞİVİ</div>' +
-          '<div class="title">' + esc(t || 'Belgesel Serisinin Devamını Kaçırmayın') + '</div>' +
-          '<div class="subtitle">' + esc(s || 'Yeni bölümler için abone olun ve bildirimleri açın') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('subscribe', 'btn-red', 'SERİYİ TAKİP ET', 'TAKİPTE', '', '', '') +
-          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
-            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
-            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
-        '</div>' +
-        '<div class="accent-rail"></div>' +
-      '</div>';
-  } else if (variant === 'subscribe_like_pair') {
-    html =
-      '<div class="cta-card pill">' +
-        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
-        '<div class="text-col" style="margin-right:4px;">' +
-          '<div class="title" style="font-size:22px;">' + esc(t || channel) + '</div>' +
-          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Destek olmak için Abone Ol ve Beğen') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
-          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
-        '</div>' +
-      '</div>';
-  } else if (variant === 'like_comment_pair') {
-    html =
-      '<div class="cta-card red-edge">' +
-        '<div class="text-col" style="margin-right:6px;">' +
-          '<div class="eyebrow">İZLEYİCİ ETKİLEŞİMİ</div>' +
-          '<div class="title" style="font-size:23px;">' + esc(t || 'Videoyu Beğenip Yorumunuzu Yazın') + '</div>' +
-          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Görüşleriniz bir sonraki belgesele yön verir') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
-          makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
-        '</div>' +
-        '<div class="accent-rail"></div>' +
-      '</div>';
-  } else if (variant === 'hype_subscribe_bar') {
-    html =
-      '<div class="cta-card pill">' +
-        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
-        '<div class="text-col" style="margin-right:2px;">' +
-          '<div class="title" style="font-size:21px;">' + esc(t || channel) + '</div>' +
-          '<div class="subtitle" style="font-size:14px;">' + esc(s || 'Hype · Abone Ol · Beğen') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('hype', 'btn-white', 'HYPE', 'HYPE +1', ICONS.flame, ICONS.flame,
-            '<span class="hype-burst" data-role="hype-burst">' + ICONS.hypeBurst + '</span>') +
-          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
-          makeBtn('like', 'btn-ghost', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
-        '</div>' +
-      '</div>';
-  } else if (variant === 'share_save_card') {
-    html =
-      '<div class="cta-card red-edge">' +
-        '<div class="text-col" style="margin-right:6px;">' +
-          '<div class="eyebrow">ARŞİVLE &amp; PAYLAŞ</div>' +
-          '<div class="title" style="font-size:23px;">' + esc(t || 'Bu Belgeseli Kaydet ve Paylaş') + '</div>' +
-          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Sonra tekrar izlemek ve sevdiklerinize göndermek için') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('share', 'btn-white', 'PAYLAŞ', 'PAYLAŞILDI', ICONS.share, ICONS.share, '') +
-          makeBtn('save', 'btn-red', 'KAYDET', 'KAYDEDİLDİ', ICONS.bookmark, ICONS.bookmarkFilled, '') +
-        '</div>' +
-        '<div class="accent-rail"></div>' +
-      '</div>';
-  } else {
-    // subscribe_bell (default)
-    html =
-      '<div class="cta-card pill">' +
-        '<div class="yt-play-mark">' + ICONS.play + '</div>' +
-        '<div class="text-col" style="margin-right:4px;">' +
-          '<div class="title" style="font-size:23px;">' + esc(t || channel) + '</div>' +
-          '<div class="subtitle" style="font-size:15px;">' + esc(s || 'Yeni belgeseller için abone olun') + '</div>' +
-        '</div>' +
-        '<div class="actions-row">' +
-          makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
-          makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
-            '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
-            '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
-        '</div>' +
-      '</div>';
+  function makeFallbackVisualHtml(fallbackIconHtml, realChannel, compact) {
+    if (fallbackIconHtml) {
+      return '<div class="icon-box">' + fallbackIconHtml + '</div>';
+    }
+    var initials = getInitials(realChannel);
+    if (initials) {
+      return '<div class="brand-monogram' + (compact ? ' compact' : '') + '">' + esc(initials) + '</div>';
+    }
+    return '<div class="yt-play-mark">' + ICONS.play + '</div>';
   }
 
-  root.innerHTML = html;
+  function makeBrandSlotHtml(logoSrc, fallbackIconHtml, realChannel, compact) {
+    if (logoSrc) {
+      return (
+        '<div class="brand-avatar-wrap" data-role="brand-slot">' +
+          '<div class="brand-avatar' + (compact ? ' compact' : '') + '">' +
+            '<img id="ctaBrandLogoImg" src="' + esc(logoSrc) + '" alt="' + esc(realChannel || 'Kanal Logosu') + '" />' +
+          '</div>' +
+          '<span class="brand-yt-mini" aria-hidden="true">' + ICONS.playMini + '</span>' +
+        '</div>'
+      );
+    }
+    return '<div data-role="brand-slot">' + makeFallbackVisualHtml(fallbackIconHtml, realChannel, compact) + '</div>';
+  }
 
+  var root = document.getElementById('card-root');
   var wrap = document.getElementById('card-wrap');
   var cursorEl = document.getElementById('cursor-layer');
-  var targets = Array.prototype.slice.call(root.querySelectorAll('[data-target]'));
+
+  var variant = 'subscribe_bell';
+  var targets = [];
+  var layoutInfo = { w: 680, h: 100, pts: [] };
+  var currentDurationSec = 6.0;
 
   function clamp01(v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
   function easeOutCubic(x) { var t = clamp01(x); return 1 - Math.pow(1 - t, 3); }
@@ -521,7 +527,6 @@
     return inv * inv * p0 + 2 * inv * u * p1 + u * u * p2;
   }
 
-  // Compute button center points relative to #card-wrap once layout settles
   function measureTargets() {
     var wrapRect = wrap.getBoundingClientRect();
     var w = wrapRect.width || 680;
@@ -540,10 +545,235 @@
     return { w: w, h: h, pts: pts };
   }
 
-  // Cache layout geometry at scale 1
-  wrap.style.opacity = '1';
-  wrap.style.transform = 'translate3d(-50%, -50%, 0) scale(1)';
-  var layoutInfo = measureTargets();
+  window.initMotion = function (incomingData) {
+    var params = new URLSearchParams(window.location.search);
+    var d = (incomingData && typeof incomingData === 'object')
+      ? incomingData
+      : ((window.__MOTION_DATA__ && typeof window.__MOTION_DATA__ === 'object') ? window.__MOTION_DATA__ : {});
+
+    variant = String(d.variant || d.variantId || params.get('variant') || 'subscribe_bell').trim().toLowerCase();
+    var rawChannel = String(d.channelName || d.channel || params.get('channel') || '').trim();
+    var rawTitle = String(d.customTitle || d.title || params.get('title') || '').trim();
+    var rawSubtitle = String(d.customSubtitle || d.subtitle || params.get('subtitle') || '').trim();
+    var logoSrc = String(d.logoDataUri || d.logoPath || d.imageDataUri || params.get('logo') || '').trim();
+    currentDurationSec = (typeof d.durationSec === 'number' && d.durationSec > 0.5) ? d.durationSec : 6.0;
+
+    var realChannel = resolveRealChannelName(rawChannel);
+    var displayChannel = realChannel || 'Belgesel Kanalı';
+
+    function resolveTitle(defaultActionTitle, isChannelCard) {
+      var customIsPlaceholder = isGenericPlaceholder(rawTitle);
+      if (rawTitle && !customIsPlaceholder) return rawTitle;
+      if (isChannelCard || customIsPlaceholder) return displayChannel;
+      return defaultActionTitle;
+    }
+
+    function formatEyebrow(baseLabel) {
+      return realChannel ? (realChannel + ' · ' + baseLabel) : baseLabel;
+    }
+
+    var fallbackIconForVariant = '';
+    var compactAvatar = variant === 'minimal_badge';
+    var html = '';
+    var resolvedTitle = '';
+
+    if (variant === 'minimal_badge') {
+      resolvedTitle = resolveTitle(displayChannel, true);
+      var badgeLabel = rawSubtitle || 'ABONE OL';
+      html =
+        '<div class="cta-card pill">' +
+          makeBrandSlotHtml(logoSrc, '', realChannel, true) +
+          '<div class="title" style="font-size:22px;">' + esc(resolvedTitle) + '</div>' +
+          makeBtn('subscribe', 'btn-red', badgeLabel, 'ABONE OLUNDU', '', '', '') +
+        '</div>';
+    } else if (variant === 'like_support') {
+      fallbackIconForVariant = ICONS.thumb;
+      resolvedTitle = resolveTitle('Bu Belgeseli Beğendiniz mi?', false);
+      html =
+        '<div class="cta-card red-edge">' +
+          makeBrandSlotHtml(logoSrc, fallbackIconForVariant, realChannel, false) +
+          '<div class="text-col">' +
+            (realChannel ? '<div class="eyebrow">' + esc(realChannel) + '</div>' : '') +
+            '<div class="title">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle">' + esc(rawSubtitle || 'Beğenerek daha fazla kişiye ulaşmasına destek olun') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+          '</div>' +
+          '<div class="accent-rail"></div>' +
+        '</div>';
+    } else if (variant === 'comment_question') {
+      fallbackIconForVariant = ICONS.comment;
+      resolvedTitle = resolveTitle('Sizce bu olayın asıl sebebi neydi?', false);
+      html =
+        '<div class="cta-card comment-card">' +
+          makeBrandSlotHtml(logoSrc, fallbackIconForVariant, realChannel, false) +
+          '<div class="text-col" style="flex:1;">' +
+            '<div class="eyebrow">' + esc(formatEyebrow('YORUMLARDA BULUŞALIM')) + '</div>' +
+            '<div class="title" style="font-size:23px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:16px;">' + esc(rawSubtitle || 'Düşüncelerinizi aşağıda yorumlarda paylaşın') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
+          '</div>' +
+        '</div>';
+    } else if (variant === 'triple_engage') {
+      resolvedTitle = resolveTitle(displayChannel, true);
+      html =
+        '<div class="cta-card pill">' +
+          makeBrandSlotHtml(logoSrc, '', realChannel, false) +
+          '<div class="text-col" style="margin-right:4px;">' +
+            '<div class="title" style="font-size:21px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:14px;">' + esc(rawSubtitle || 'Beğen · Abone Ol · Bildirimleri Aç') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+            makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+            makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+              '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+              '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+          '</div>' +
+        '</div>';
+    } else if (variant === 'archive_series') {
+      fallbackIconForVariant = ICONS.tv;
+      resolvedTitle = resolveTitle('Belgesel Serisinin Devamını Kaçırmayın', false);
+      html =
+        '<div class="cta-card red-edge">' +
+          makeBrandSlotHtml(logoSrc, fallbackIconForVariant, realChannel, false) +
+          '<div class="text-col">' +
+            '<div class="eyebrow">' + esc(formatEyebrow('BELGESEL ARŞİVİ')) + '</div>' +
+            '<div class="title">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle">' + esc(rawSubtitle || 'Yeni bölümler için abone olun ve bildirimleri açın') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('subscribe', 'btn-red', 'SERİYİ TAKİP ET', 'TAKİPTE', '', '', '') +
+            makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+              '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+              '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+          '</div>' +
+          '<div class="accent-rail"></div>' +
+        '</div>';
+    } else if (variant === 'subscribe_like_pair') {
+      resolvedTitle = resolveTitle(displayChannel, true);
+      html =
+        '<div class="cta-card pill">' +
+          makeBrandSlotHtml(logoSrc, '', realChannel, false) +
+          '<div class="text-col" style="margin-right:4px;">' +
+            '<div class="title" style="font-size:22px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:15px;">' + esc(rawSubtitle || 'Destek olmak için Abone Ol ve Beğen') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+            makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+          '</div>' +
+        '</div>';
+    } else if (variant === 'like_comment_pair') {
+      fallbackIconForVariant = ICONS.thumb;
+      resolvedTitle = resolveTitle('Videoyu Beğenip Yorumunuzu Yazın', false);
+      html =
+        '<div class="cta-card red-edge">' +
+          makeBrandSlotHtml(logoSrc, fallbackIconForVariant, realChannel, false) +
+          '<div class="text-col" style="margin-right:6px;">' +
+            '<div class="eyebrow">' + esc(formatEyebrow('İZLEYİCİ ETKİLEŞİMİ')) + '</div>' +
+            '<div class="title" style="font-size:23px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:15px;">' + esc(rawSubtitle || 'Görüşleriniz bir sonraki belgesele yön verir') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('like', 'btn-white', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+            makeBtn('comment', 'btn-red', 'YORUM YAP', 'YORUM YAZ', ICONS.comment, ICONS.comment, '') +
+          '</div>' +
+          '<div class="accent-rail"></div>' +
+        '</div>';
+    } else if (variant === 'hype_subscribe_bar') {
+      resolvedTitle = resolveTitle(displayChannel, true);
+      html =
+        '<div class="cta-card pill">' +
+          makeBrandSlotHtml(logoSrc, '', realChannel, false) +
+          '<div class="text-col" style="margin-right:2px;">' +
+            '<div class="title" style="font-size:21px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:14px;">' + esc(rawSubtitle || 'Hype · Abone Ol · Beğen') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('hype', 'btn-white', 'HYPE', 'HYPE +1', ICONS.flame, ICONS.flame,
+              '<span class="hype-burst" data-role="hype-burst">' + ICONS.hypeBurst + '</span>') +
+            makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+            makeBtn('like', 'btn-ghost', 'BEĞEN', 'BEĞENİLDİ', ICONS.thumb, ICONS.thumbFilled, '') +
+          '</div>' +
+        '</div>';
+    } else if (variant === 'share_save_card') {
+      fallbackIconForVariant = ICONS.bookmark;
+      resolvedTitle = resolveTitle('Bu Belgeseli Kaydet ve Paylaş', false);
+      html =
+        '<div class="cta-card red-edge">' +
+          makeBrandSlotHtml(logoSrc, fallbackIconForVariant, realChannel, false) +
+          '<div class="text-col" style="margin-right:6px;">' +
+            '<div class="eyebrow">' + esc(formatEyebrow('ARŞİVLE & PAYLAŞ')) + '</div>' +
+            '<div class="title" style="font-size:23px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:15px;">' + esc(rawSubtitle || 'Sonra tekrar izlemek ve sevdiklerinize göndermek için') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('share', 'btn-white', 'PAYLAŞ', 'PAYLAŞILDI', ICONS.share, ICONS.share, '') +
+            makeBtn('save', 'btn-red', 'KAYDET', 'KAYDEDİLDİ', ICONS.bookmark, ICONS.bookmarkFilled, '') +
+          '</div>' +
+          '<div class="accent-rail"></div>' +
+        '</div>';
+    } else {
+      variant = 'subscribe_bell';
+      resolvedTitle = resolveTitle(displayChannel, true);
+      html =
+        '<div class="cta-card pill">' +
+          makeBrandSlotHtml(logoSrc, '', realChannel, false) +
+          '<div class="text-col" style="margin-right:4px;">' +
+            '<div class="title" style="font-size:23px;">' + esc(resolvedTitle) + '</div>' +
+            '<div class="subtitle" style="font-size:15px;">' + esc(rawSubtitle || 'Yeni belgeseller için abone olun') + '</div>' +
+          '</div>' +
+          '<div class="actions-row">' +
+            makeBtn('subscribe', 'btn-red', 'ABONE OL', 'ABONE OLUNDU', '', '', '') +
+            makeBtn('bell', 'btn-ghost circle-btn', '', '', ICONS.bell, ICONS.bellFilled,
+              '<span class="bell-wave-left" data-role="bell-wave-l">' + ICONS.bellWavesLeft + '</span>' +
+              '<span class="bell-wave-right" data-role="bell-wave-r">' + ICONS.bellWavesRight + '</span>') +
+          '</div>' +
+        '</div>';
+    }
+
+    root.innerHTML = html;
+
+    // Broken-image-free guard for embedded project channel logo
+    var logoImg = document.getElementById('ctaBrandLogoImg');
+    if (logoImg) {
+      window.__CTA_LOGO_READY__ = Boolean(logoImg.complete && logoImg.naturalWidth > 0);
+      logoImg.addEventListener('load', function () {
+        window.__CTA_LOGO_READY__ = true;
+      });
+      logoImg.addEventListener('error', function () {
+        var slot = root.querySelector('[data-role="brand-slot"]');
+        if (slot) {
+          slot.outerHTML = '<div data-role="brand-slot">' + makeFallbackVisualHtml(fallbackIconForVariant, realChannel, compactAvatar) + '</div>';
+        }
+        window.__CTA_LOGO_READY__ = true;
+      });
+    } else {
+      window.__CTA_LOGO_READY__ = true;
+    }
+
+    targets = Array.prototype.slice.call(root.querySelectorAll('[data-target]'));
+    wrap.style.opacity = '1';
+    wrap.style.transform = 'translate3d(-50%, -50%, 0) scale(1)';
+    layoutInfo = measureTargets();
+
+    window.__YT_CTA_META__ = {
+      variant: variant,
+      channelName: displayChannel,
+      realChannelName: realChannel,
+      resolvedTitle: resolvedTitle,
+      hasLogo: Boolean(logoSrc),
+      isChannelBrandedVariant: Boolean(CHANNEL_BRANDED_VARIANTS[variant])
+    };
+
+    if (typeof window.setTime === 'function') {
+      window.setTime(0, currentDurationSec);
+    }
+  };
 
   window.setTime = function (tSec, durationSec) {
     var dur = (typeof durationSec === 'number' && durationSec > 0.5) ? durationSec : 6.0;
@@ -790,7 +1020,7 @@
     };
   };
 
-  window.setTime(0, 6.0);
+  window.initMotion(window.__MOTION_DATA__ || null);
 })();
 </script>
 </body>
