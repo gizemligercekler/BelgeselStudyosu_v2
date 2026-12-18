@@ -4,6 +4,7 @@ import {
   ArchiveCopyPackResult,
   ArchiveDeduplicateResult,
   ArchiveDeleteResult,
+  ArchiveExportAllProjectsResult,
   ArchiveExportApprovedResult,
   ArchiveListResponse,
   ArchiveManagedItem,
@@ -5547,6 +5548,7 @@ export async function fetchArchiveItemsApi(
       | 'non_16_9'
       | 'duplicate'
       | 'visual_similar'
+      | 'similar_or_duplicate'
       | 'bad_name'
       | 'ok'
       | 'untagged';
@@ -5723,6 +5725,25 @@ export async function exportApprovedProjectMediaToArchiveApi(
       body: JSON.stringify({}),
     },
     'Proje Medyalarını Arşive Aktarma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function exportAllProjectsMediaToArchiveApi(
+  signal?: AbortSignal
+): Promise<ArchiveExportAllProjectsResult> {
+  const result = await runSingleFetch<ArchiveExportAllProjectsResult>(
+    '/api/archive/export-all-projects',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    },
+    'Tüm Projelerdeki Medyaları Kütüphaneye Aktarma',
     signal
   );
   if (!result.ok) {

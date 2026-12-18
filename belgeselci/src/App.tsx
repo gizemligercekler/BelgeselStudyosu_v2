@@ -148,7 +148,7 @@ import {
   resyncTimelineToTranscript,
   ResyncTimelineResult,
 } from './utils/audioResync';
-import { AppView, TopBar } from './components/TopBar';
+import { AppView, ArchiveBackgroundStatus, TopBar } from './components/TopBar';
 import { SettingsModal } from './components/SettingsModal';
 import { Step1Upload } from './components/Step1Upload';
 import { Step2Timeline } from './components/Step2Timeline';
@@ -189,7 +189,9 @@ const autoOpenedGuideSessionKeys = new Set<string>();
 function loadSavedView(): AppView {
   try {
     const raw = window.localStorage.getItem(VIEW_STORAGE_KEY);
-    return raw === 'transcribe' ? 'transcribe' : 'editor';
+    if (raw === 'transcribe') return 'transcribe';
+    if (raw === 'archive') return 'archive';
+    return 'editor';
   } catch {
     return 'editor';
   }
@@ -858,7 +860,11 @@ export default function App() {
     useState<BrandPackagingConfig | null>(null);
   const [activeProjectBrandLogoUrl, setActiveProjectBrandLogoUrl] = useState<string | null>(null);
   const [manualModalOpen, setManualModalOpen] = useState(false);
-  const [archiveManagerOpen, setArchiveManagerOpen] = useState(false);
+  const [hasOpenedArchivePage, setHasOpenedArchivePage] = useState<boolean>(
+    () => loadSavedView() === 'archive'
+  );
+  const [archiveBackgroundStatus, setArchiveBackgroundStatus] =
+    useState<ArchiveBackgroundStatus | null>(null);
   const [studioDefaults, setStudioDefaults] = useState<StudioDefaults>(() => ({
     ...DEFAULT_STUDIO_DEFAULTS,
     ...(typeof savedPrefs?.chapterPauseSec === 'number'
@@ -4607,6 +4613,7 @@ export default function App() {
         isSwitchingProject={isSwitchingProject}
         projectsRefreshNonce={projectsRefreshNonce}
         activeRenderJob={globalRenderJob}
+        archiveBackgroundStatus={archiveBackgroundStatus}
         onSwitchProject={(slug) => void handleSwitchProject(slug)}
         onStartNewProject={(title) => void handleStartNewProject(title)}
         onJumpToRender={() => {
@@ -4614,7 +4621,10 @@ export default function App() {
           setActiveStep(3);
         }}
         onOpenManual={() => setManualModalOpen(true)}
-        onOpenArchive={() => setArchiveManagerOpen(true)}
+        onOpenArchive={() => {
+          setHasOpenedArchivePage(true);
+          setActiveView('archive');
+        }}
         onOpenAssistant={() => setDirectorAssistantOpen(true)}
         onSelectStep={(step) => {
           setActiveView('editor');
@@ -4775,6 +4785,26 @@ export default function App() {
             onTransferHybridPlanToTimeline={handleTransferHybridPlanToTimeline}
           />
         </div>
+
+        {/* v5.2.12: Persistent Full-Page Media Archive View (kept mounted via hidden CSS so background tasks never abort) */}
+        {hasOpenedArchivePage && (
+          <div
+            data-testid="archive-view-container"
+            className={activeView === 'archive' ? 'block' : 'hidden'}
+          >
+            <StockMediaPickerDrawer
+              pageMode
+              isActivePage={activeView === 'archive'}
+              initialTab="manage"
+              projectSlug={projectSlug}
+              editorSettings={settings}
+              onBackgroundBusyChange={setArchiveBackgroundStatus}
+              onArchiveUpdated={() => {
+                void refreshPendingMediaIntake({ force: true });
+              }}
+            />
+          </div>
+        )}
 
         {activeView === 'editor' && activeStep === 1 && (
           <Step1Upload
@@ -5234,20 +5264,6 @@ export default function App() {
         open={manualModalOpen}
         onClose={() => setManualModalOpen(false)}
       />
-
-      {/* v4.9.7 / v5.2.7: Single-Screen Media Archive Management Center (accessible from TopBar) */}
-      {archiveManagerOpen && (
-        <StockMediaPickerDrawer
-          standaloneModal
-          initialTab="manage"
-          projectSlug={projectSlug}
-          editorSettings={settings}
-          onArchiveUpdated={() => {
-            void refreshPendingMediaIntake({ force: true });
-          }}
-          onClose={() => setArchiveManagerOpen(false)}
-        />
-      )}
 
       {/* Safe "Plan & Medyayı Sıfırla" Confirmation Dialog */}
       {planMediaResetConfirmOpen && (

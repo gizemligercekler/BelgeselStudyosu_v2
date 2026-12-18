@@ -43,7 +43,13 @@ import {
   syncServerErrorCount,
 } from '../utils/clientLogger';
 
-export type AppView = 'editor' | 'transcribe';
+export type AppView = 'editor' | 'transcribe' | 'archive';
+
+export interface ArchiveBackgroundStatus {
+  active: boolean;
+  label?: string;
+  percent?: number;
+}
 
 interface TopBarProps {
   activeView: AppView;
@@ -56,6 +62,7 @@ interface TopBarProps {
   isSwitchingProject?: boolean;
   projectsRefreshNonce?: number;
   activeRenderJob?: FinalRenderJobStatus | null;
+  archiveBackgroundStatus?: ArchiveBackgroundStatus | null;
   onSwitchProject?: (targetSlug: string) => void;
   onStartNewProject?: (projectTitle: string) => void;
   onJumpToRender?: () => void;
@@ -102,6 +109,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   isSwitchingProject = false,
   projectsRefreshNonce = 0,
   activeRenderJob = null,
+  archiveBackgroundStatus = null,
   onSwitchProject,
   onStartNewProject,
   onJumpToRender,
@@ -127,6 +135,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   const isTranscribeActive = activeView === 'transcribe';
+  const isArchiveActive = activeView === 'archive';
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isSoundNotificationsEnabled());
   const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(() =>
     isDesktopNotificationsEnabled()
@@ -723,16 +732,43 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
             </button>
 
-            {/* 2.5. Single Sleek Media Archive Center Entry (v4.9.7) */}
+            {/* 2.5. Full-Page Persistent Media Archive Center Entry (v4.9.7 / v5.2.12) */}
             {onOpenArchive && (
               <button
                 type="button"
+                data-testid="topbar-archive-btn"
+                aria-current={isArchiveActive ? 'page' : undefined}
                 onClick={onOpenArchive}
-                title="Medya Arşivi Yönetim Merkezi (media-library/ analiz, tasnif, temizlik & aktarım)"
-                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#131924] px-2.5 text-xs font-medium text-[#CBD5E1] transition-colors hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A]"
+                title={
+                  archiveBackgroundStatus?.active
+                    ? `Arşiv arka planda çalışıyor (${archiveBackgroundStatus.label || 'İşlem sürüyor'}) — Arşiv sayfasına geçmek için tıklayın`
+                    : 'Medya Arşivi Yönetim Merkezi (Tam Sayfa — işlemler başka sekmeye geçseniz de arka planda devam eder)'
+                }
+                className={`flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-medium transition-colors ${
+                  isArchiveActive
+                    ? 'border-[#D99B26]/70 bg-[#D99B26]/20 font-semibold text-[#FDE68A] shadow-sm shadow-[#D99B26]/10'
+                    : archiveBackgroundStatus?.active
+                      ? 'border-[#D99B26]/55 bg-[#D99B26]/14 text-[#FDE68A] hover:border-[#D99B26]/80 hover:bg-[#D99B26]/24'
+                      : 'border-white/[0.08] bg-[#131924] text-[#CBD5E1] hover:border-[#D99B26]/45 hover:bg-[#1A2230] hover:text-[#FDE68A]'
+                }`}
               >
                 <span aria-hidden="true">🗂️</span>
                 <span className="hidden sm:inline">Arşiv</span>
+                {archiveBackgroundStatus?.active && (
+                  <span
+                    data-testid="topbar-archive-busy-badge"
+                    className="inline-flex items-center gap-1 rounded bg-[#D99B26]/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[#FDE68A]"
+                  >
+                    <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin text-[#D99B26]" />
+                    <span>
+                      ·{' '}
+                      {archiveBackgroundStatus.label ||
+                        (typeof archiveBackgroundStatus.percent === 'number'
+                          ? `%${archiveBackgroundStatus.percent}`
+                          : '...')}
+                    </span>
+                  </span>
+                )}
               </button>
             )}
 

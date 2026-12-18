@@ -1605,6 +1605,8 @@ export interface ArchiveListStats {
   duplicateGroups?: number;
   visualSimilarCount?: number;
   visualSimilarGroups?: number;
+  unifiedSimilarCount?: number;
+  unifiedSimilarGroups?: number;
   visualFingerprintsCached?: number;
   deepAuditedCount?: number;
   deepUnauditedCount?: number;
@@ -1701,6 +1703,28 @@ export interface ArchiveExportApprovedResult {
     category: string;
     mediaKind: 'image' | 'video';
   }>;
+  summaryTr: string;
+}
+
+export interface ArchiveExportAllProjectsCopiedItem {
+  projectSlug: string;
+  subFolder: 'images' | 'ai_video' | 'stock';
+  sourceRelPath: string;
+  copiedRelPath: string;
+  mediaKind: 'image' | 'video';
+  sha256: string;
+}
+
+export interface ArchiveExportAllProjectsResult {
+  ok: true;
+  copyOnly: true;
+  scannedProjects: number;
+  scannedProjectSlugs: string[];
+  copiedCount: number;
+  skippedDuplicateCount: number;
+  skippedCorruptOrExcludedCount: number;
+  targetDirRelPath: string;
+  copiedItems: ArchiveExportAllProjectsCopiedItem[];
   summaryTr: string;
 }
 

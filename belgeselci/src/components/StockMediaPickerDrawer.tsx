@@ -40,7 +40,7 @@ import {
   deepAuditArchiveItemsApi,
   deleteArchiveItemsApi,
   downloadStockMedia,
-  exportApprovedProjectMediaToArchiveApi,
+  exportAllProjectsMediaToArchiveApi,
   exportNon169ArchivePackApi,
   fetchArchiveItemsApi,
   fetchPendingMediaIntake,
@@ -63,7 +63,6 @@ type ArchiveFilterChip =
   | 'video'
   | 'problematic'
   | 'non_16_9'
-  | 'duplicate'
   | 'visual_similar'
   | 'bad_name';
 
@@ -107,6 +106,11 @@ interface StockMediaPickerDrawerProps {
   projectUsedMediaKeys?: string[];
   initialTab?: MediaArchiveTab;
   standaloneModal?: boolean;
+  pageMode?: boolean;
+  isActivePage?: boolean;
+  onBackgroundBusyChange?: (
+    status: { active: boolean; label?: string; percent?: number } | null
+  ) => void;
   onEnsureProjectSlug?: () => Promise<string>;
   onSelectDownloaded?: (
     downloaded: StockDownloadResponse,
@@ -114,7 +118,7 @@ interface StockMediaPickerDrawerProps {
     mode: 'replace' | 'append_clip'
   ) => void | Promise<void>;
   onArchiveUpdated?: () => void;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -145,7 +149,7 @@ const QUALITY_FLAG_META: Record<
     className: 'border-amber-500/40 bg-amber-500/15 text-amber-200',
   },
   duplicate: {
-    label: 'Tekrar',
+    label: '%100 Birebir Kopya',
     className: 'border-violet-500/40 bg-violet-500/15 text-violet-200',
   },
   bad_name: {
@@ -725,12 +729,16 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   projectUsedMediaKeys,
   initialTab,
   standaloneModal = false,
+  pageMode = false,
+  isActivePage = true,
+  onBackgroundBusyChange,
   onEnsureProjectSlug,
   onSelectDownloaded,
   onArchiveUpdated,
   onClose,
 }) => {
-  const canPickForScene = Boolean(scene && onSelectDownloaded && !standaloneModal);
+  const isFullLayout = Boolean(pageMode || standaloneModal);
+  const canPickForScene = Boolean(scene && onSelectDownloaded && !standaloneModal && !pageMode);
   const [activeTab, setActiveTab] = useState<MediaArchiveTab>(
     initialTab || (canPickForScene ? 'pick' : 'manage')
   );
@@ -814,14 +822,75 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const visualScanAbortRef = useRef<AbortController | null>(null);
   const deepAuditAbortRef = useRef<AbortController | null>(null);
 
+  const activeBackgroundStatus = useMemo<{
+    active: boolean;
+    label?: string;
+    percent?: number;
+  } | null>(() => {
+    if (intakeProgress !== null) {
+      return {
+        active: true,
+        percent: intakeProgress.percent,
+        label: `%${intakeProgress.percent}`,
+      };
+    }
+    if (isClassifyingIntake) {
+      return { active: true, label: 'Tasnif...' };
+    }
+    if (bulkCleanProgress !== null) {
+      const pct =
+        bulkCleanProgress.total > 0
+          ? Math.min(100, Math.round((bulkCleanProgress.done / bulkCleanProgress.total) * 100))
+          : 0;
+      return { active: true, percent: pct, label: `%${pct}` };
+    }
+    if (visualScanProgress !== null) {
+      return {
+        active: true,
+        percent: visualScanProgress.percent,
+        label: `%${visualScanProgress.percent}`,
+      };
+    }
+    if (deepAuditProgress !== null) {
+      return {
+        active: true,
+        percent: deepAuditProgress.percent,
+        label: `%${deepAuditProgress.percent}`,
+      };
+    }
+    if (isExportingProject) {
+      return { active: true, label: 'Aktarım...' };
+    }
+    if (isDeduplicatingAll) {
+      return { active: true, label: 'Temizlik...' };
+    }
+    return null;
+  }, [
+    intakeProgress,
+    isClassifyingIntake,
+    bulkCleanProgress,
+    visualScanProgress,
+    deepAuditProgress,
+    isExportingProject,
+    isDeduplicatingAll,
+  ]);
+
+  const hasActiveArchiveTask = Boolean(activeBackgroundStatus?.active);
+
+  useEffect(() => {
+    if (!onBackgroundBusyChange) return;
+    onBackgroundBusyChange(activeBackgroundStatus);
+  }, [activeBackgroundStatus, onBackgroundBusyChange]);
+
   useEffect(() => {
     return () => {
+      onBackgroundBusyChange?.(null);
       bulkCleanAbortRef.current?.abort();
       intakeAbortRef.current?.abort();
       visualScanAbortRef.current?.abort();
       deepAuditAbortRef.current?.abort();
     };
-  }, []);
+  }, [onBackgroundBusyChange]);
 
   const loadArchiveItems = useCallback(async () => {
     setArchiveLoading(true);
@@ -834,7 +903,6 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
       const quality =
         archiveFilterChip === 'problematic' ||
         archiveFilterChip === 'non_16_9' ||
-        archiveFilterChip === 'duplicate' ||
         archiveFilterChip === 'visual_similar' ||
         archiveFilterChip === 'bad_name'
           ? archiveFilterChip
@@ -888,6 +956,14 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
       void loadArchiveItems();
     }
   }, [activeTab, loadArchiveItems]);
+
+  const prevIsActivePageRef = useRef<boolean>(isActivePage);
+  useEffect(() => {
+    if (pageMode && isActivePage && !prevIsActivePageRef.current && activeTab === 'manage' && !hasActiveArchiveTask) {
+      void loadArchiveItems();
+    }
+    prevIsActivePageRef.current = isActivePage;
+  }, [pageMode, isActivePage, activeTab, hasActiveArchiveTask, loadArchiveItems]);
 
   const handleToggleArchiveSelect = (id: string) => {
     setSelectedArchiveIds((prev) => {
@@ -1449,18 +1525,21 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     }
   };
 
-  const handleExportProjectToArchive = async () => {
-    if (!projectSlug) return;
+  const handleExportAllProjectsToArchive = async () => {
+    if (isExportingProject) return;
     setIsExportingProject(true);
     setArchiveError(null);
     setArchiveNotice(null);
     try {
-      const res = await exportApprovedProjectMediaToArchiveApi(projectSlug);
+      const res = await exportAllProjectsMediaToArchiveApi();
       setArchiveNotice(`✓ ${res.summaryTr}`);
       await loadArchiveItems();
+      onArchiveUpdated?.();
     } catch (err) {
       setArchiveError(
-        err instanceof Error ? err.message : 'Proje medyaları arşive aktarılamadı.'
+        err instanceof Error
+          ? err.message
+          : 'Tüm projelerdeki medyalar kütüphaneye aktarılamadı.'
       );
     } finally {
       setIsExportingProject(false);
@@ -1682,38 +1761,77 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     return 0;
   }, [archiveStats]);
   const badNamesTotalCount = archiveStats?.badNames ?? 0;
-  const visualSimilarTotalCount = archiveStats?.visualSimilarCount ?? 0;
+  const unifiedSimilarTotalCount = useMemo(() => {
+    if (typeof archiveStats?.unifiedSimilarCount === 'number') {
+      return archiveStats.unifiedSimilarCount;
+    }
+    return (archiveStats?.duplicates ?? 0) + (archiveStats?.visualSimilarCount ?? 0);
+  }, [archiveStats]);
   const deepUnauditedCount = archiveStats?.deepUnauditedCount ?? archiveStats?.total ?? 0;
-  const visualSimilarGroupedItems = useMemo(() => {
+  const unifiedTwinGroups = useMemo(() => {
     if (archiveFilterChip !== 'visual_similar') return [];
-    const map = new Map<
-      string,
-      {
-        groupId: string;
-        similarityPct: number;
-        matchReason: string;
-        items: ArchiveManagedItem[];
-      }
-    >();
+    interface UnifiedTwinGroup {
+      groupId: string;
+      kind: 'exact' | 'perceptual';
+      similarityPct: number;
+      matchReason: string;
+      items: ArchiveManagedItem[];
+    }
+    const exactMap = new Map<string, UnifiedTwinGroup>();
+    const perceptualMap = new Map<string, UnifiedTwinGroup>();
+
     for (const it of archiveItems) {
-      if (!it.visualSimilarGroupId) continue;
-      const existing = map.get(it.visualSimilarGroupId);
-      if (existing) {
-        existing.items.push(it);
-        if ((it.visualSimilarityPct ?? 0) > existing.similarityPct) {
-          existing.similarityPct = it.visualSimilarityPct ?? existing.similarityPct;
+      if (it.isDuplicate) {
+        const key = it.duplicateGroupHash || it.sha256 || it.id;
+        const groupId = `exact_${key}`;
+        const existing = exactMap.get(groupId);
+        if (existing) {
+          existing.items.push(it);
+        } else {
+          exactMap.set(groupId, {
+            groupId,
+            kind: 'exact',
+            similarityPct: 100,
+            matchReason: '%100 Birebir Kopya',
+            items: [it],
+          });
         }
-      } else {
-        map.set(it.visualSimilarGroupId, {
-          groupId: it.visualSimilarGroupId,
-          similarityPct: it.visualSimilarityPct ?? 0,
-          matchReason: it.visualMatchReason || 'Görsel İkiz',
-          items: [it],
-        });
+      }
+      if (it.visualSimilarGroupId) {
+        const existing = perceptualMap.get(it.visualSimilarGroupId);
+        if (existing) {
+          existing.items.push(it);
+          if ((it.visualSimilarityPct ?? 0) > existing.similarityPct) {
+            existing.similarityPct = it.visualSimilarityPct ?? existing.similarityPct;
+          }
+        } else {
+          perceptualMap.set(it.visualSimilarGroupId, {
+            groupId: it.visualSimilarGroupId,
+            kind: 'perceptual',
+            similarityPct: it.visualSimilarityPct ?? 0,
+            matchReason: it.visualMatchReason || 'Görsel İkiz (Format/Boyut)',
+            items: [it],
+          });
+        }
       }
     }
-    const groups = Array.from(map.values());
-    for (const g of groups) {
+
+    const exactGroups = Array.from(exactMap.values());
+    for (const g of exactGroups) {
+      g.items.sort((a, b) => {
+        const aOfficial = a.hasNonOfficialCategory ? 0 : 1;
+        const bOfficial = b.hasNonOfficialCategory ? 0 : 1;
+        if (bOfficial !== aOfficial) return bOfficial - aOfficial;
+        const aClean = a.hasBadName ? 0 : 1;
+        const bClean = b.hasBadName ? 0 : 1;
+        if (bClean !== aClean) return bClean - aClean;
+        return b.mtimeMs - a.mtimeMs;
+      });
+    }
+    exactGroups.sort((a, b) => b.items.length - a.items.length || a.groupId.localeCompare(b.groupId));
+
+    const perceptualGroups = Array.from(perceptualMap.values());
+    for (const g of perceptualGroups) {
       g.items.sort((a, b) => {
         const a169 = a.qualityFlags.includes('non_16_9') ? 0 : 1;
         const b169 = b.qualityFlags.includes('non_16_9') ? 0 : 1;
@@ -1724,8 +1842,11 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         return b.sizeBytes - a.sizeBytes;
       });
     }
-    groups.sort((a, b) => b.similarityPct - a.similarityPct || a.groupId.localeCompare(b.groupId));
-    return groups;
+    perceptualGroups.sort(
+      (a, b) => b.similarityPct - a.similarityPct || a.groupId.localeCompare(b.groupId)
+    );
+
+    return [...exactGroups, ...perceptualGroups];
   }, [archiveFilterChip, archiveItems]);
   const visibleArchiveItems = useMemo(
     () => archiveItems.slice(0, archiveVisibleCount),
@@ -1735,13 +1856,23 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
 
   const content = (
     <div
-      onClick={(e) => e.stopPropagation()}
+      data-testid={pageMode ? 'archive-full-page-root' : undefined}
+      onClick={pageMode ? undefined : (e) => e.stopPropagation()}
       className={
-        standaloneModal
-          ? 'flex h-[90vh] max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#D99B26]/35 bg-[#0F1520] p-4 shadow-2xl shadow-black/70'
-          : 'mt-3 flex flex-col rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5'
+        pageMode
+          ? 'mx-auto flex w-full max-w-[1680px] min-h-[calc(100vh-4.5rem)] flex-col px-4 py-4 xl:px-6'
+          : standaloneModal
+            ? 'flex h-[90vh] max-h-[90vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[#D99B26]/35 bg-[#0F1520] p-4 shadow-2xl shadow-black/70'
+            : 'mt-3 flex flex-col rounded-md border border-[#D99B26]/30 bg-[#0F1520] p-3.5'
       }
     >
+      <div
+        className={
+          pageMode
+            ? 'flex min-h-0 flex-1 flex-col rounded-xl border border-[#D99B26]/25 bg-[#0F1520] p-4 shadow-xl shadow-black/40'
+            : 'flex min-h-0 flex-1 flex-col'
+        }
+      >
       {/* Header + Unified 2-Tab Switcher */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
@@ -1795,14 +1926,24 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98]"
-          aria-label="Medya Arşivini kapat"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        {!pageMode && onClose && (
+          <button
+            type="button"
+            disabled={hasActiveArchiveTask}
+            onClick={() => {
+              if (!hasActiveArchiveTask) onClose();
+            }}
+            title={
+              hasActiveArchiveTask
+                ? 'Aktif arşiv işlemi devam ediyor — kapatmak için önce Durdur düğmesine basın'
+                : 'Medya Arşivini kapat'
+            }
+            className="inline-flex cursor-pointer items-center justify-center rounded-md border border-white/[0.14] bg-white/[0.06] p-1 text-[#94A3B8] transition-all hover:border-white/25 hover:bg-white/[0.12] hover:text-[#F1F5F9] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
+            aria-label="Medya Arşivini kapat"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
       </div>
 
       {/* TAB 1: PICK FOR SCENE */}
@@ -2010,21 +2151,32 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
               </span>
             </div>
 
-            {projectSlug && (
-              <button
-                type="button"
-                disabled={isExportingProject}
-                onClick={() => void handleExportProjectToArchive()}
-                className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/55 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
-              >
-                {isExportingProject ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
-                ) : (
-                  <ArrowUpCircle className="h-3.5 w-3.5 text-[#D99B26]" />
-                )}
-                <span>⬆️ Bu Projenin Kaliteli Medyalarını Arşive Aktar</span>
-              </button>
-            )}
+            <button
+              type="button"
+              data-testid="archive-export-all-projects-btn"
+              disabled={
+                isExportingProject ||
+                isClassifyingIntake ||
+                bulkCleanProgress !== null ||
+                isDeduplicatingAll ||
+                visualScanProgress !== null ||
+                deepAuditProgress !== null
+              }
+              onClick={() => void handleExportAllProjectsToArchive()}
+              title="Copy-Only: projects/ içindeki tüm projelerin images, ai_video ve stock klasörlerini tarar; kütüphanede henüz olmayan yeni medyaları yalnızca KOPYA olarak yeni_kategoriler/ tasnif kutusuna aktarır (projelere ASLA dokunmaz)"
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-[#D99B26]/55 bg-[#D99B26]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/25 disabled:opacity-50"
+            >
+              {isExportingProject ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+              ) : (
+                <ArrowUpCircle className="h-3.5 w-3.5 text-[#D99B26]" />
+              )}
+              <span>
+                {isExportingProject
+                  ? 'Tüm Projeler Taranıyor...'
+                  : '📦 Tüm Projelerdeki Medyaları Kütüphaneye Aktar'}
+              </span>
+            </button>
           </div>
 
           {/* v5.2.7: Single-Screen 3 Bulk Actions Bar (Deduplicate / Categorize Pending / Bulk Clean Names) */}
@@ -2115,13 +2267,13 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                 )
               )}
 
-              {/* 3. Smart 0-Quota Deduplicate All */}
+              {/* 3. Smart 0-Quota Exact SHA-256 Deduplicate All (NEVER touches perceptual dHash twins) */}
               {extraDuplicateCount > 0 &&
                 (confirmDeduplicateAll ? (
                   <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-950/35 px-2.5 py-1">
                     <span className="text-[11px] text-violet-100">
-                      Her gruptan 1 ana kopya korunur; {extraDuplicateCount} fazla kopya yalnızca
-                      arşivden silinsin mi?
+                      Yalnızca %100 SHA-256 birebir kopyalar temizlenir (algısal ikizlere dokunulmaz):{' '}
+                      {extraDuplicateCount} fazla kopya arşivden silinsin mi?
                     </span>
                     <button
                       type="button"
@@ -2138,25 +2290,27 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                       className="flex items-center gap-1 rounded bg-violet-600 px-2.5 py-0.5 text-[10px] font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
                     >
                       {isDeduplicatingAll && <Loader2 className="h-3 w-3 animate-spin" />}
-                      <span>Evet, Dubleleri Sil</span>
+                      <span>Evet, Birebir Kopyaları Sil</span>
                     </button>
                   </div>
                 ) : (
                   <button
                     type="button"
+                    data-testid="archive-dedupe-exact-btn"
                     disabled={
                       isDeduplicatingAll ||
                       isClassifyingIntake ||
                       bulkCleanProgress !== null ||
                       visualScanProgress !== null ||
-                      deepAuditProgress !== null
+                      deepAuditProgress !== null ||
+                      isExportingProject
                     }
                     onClick={() => setConfirmDeduplicateAll(true)}
-                    title="0 Kota: Her birebir SHA-256 duble grubunda kategorili ve temiz başlıklı 1 ana kopyayı koruyup fazla kopyaları güvenle sil"
+                    title="0 Kota: Yalnızca %100 birebir SHA-256 kopyalarda 1 ana kopyayı koruyup fazlaları güvenle siler (algısal dHash ikizlerine ASLA dokunmaz)"
                     className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-2.5 py-1 font-medium text-violet-100 transition-colors hover:bg-violet-500/25 disabled:opacity-45"
                   >
                     <Trash2 className="h-3.5 w-3.5 text-violet-300" />
-                    <span>🧹 Dubleleri Temizle ({extraDuplicateCount})</span>
+                    <span>🧹 Birebir Kopyaları Temizle ({extraDuplicateCount})</span>
                   </button>
                 ))}
 
@@ -2270,10 +2424,9 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                     id: 'problematic',
                     label: `Sorunlu/Düşük Kalite (${archiveStats?.problematic ?? 0})`,
                   },
-                  { id: 'duplicate', label: `Tekrar (${archiveStats?.duplicates ?? 0})` },
                   {
                     id: 'visual_similar',
-                    label: `🪞 Benzer / İkiz (${visualSimilarTotalCount})`,
+                    label: `🪞 Benzer / İkiz (${unifiedSimilarTotalCount})`,
                   },
                   { id: 'bad_name', label: `🏷️ Bozuk İsim (${archiveStats?.badNames ?? 0})` },
                 ] as Array<{ id: ArchiveFilterChip; label: string }>
@@ -2474,69 +2627,95 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
               ref={archiveScrollRef}
               data-testid="archive-visual-twins-container"
               className={
-                standaloneModal
-                  ? 'flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
-                  : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
+                pageMode
+                  ? 'flex-1 min-h-0 space-y-3 pr-0.5'
+                  : standaloneModal
+                    ? 'flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
+                    : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
               }
             >
               <div className="rounded-md border border-cyan-500/30 bg-cyan-950/20 px-3 py-1.5 text-[11px] text-cyan-100">
-                🛡️ <strong>Güvenli Karşılaştırma:</strong> Algısal (<code>dHash</code>) ikizler asla
-                otomatik silinmez. Her gruptaki kopyaları çözünürlük, <code>16:9</code> oranı, süre ve
-                boyutuna göre yan yana inceleyip yalnızca istemediğinize <strong>Eskiyi/Bunu Sil</strong>{' '}
-                diyebilirsiniz.
+                🛡️ <strong>Birleşik Benzer / İkiz Karşılaştırması:</strong> Hem{' '}
+                <strong className="text-violet-200">%100 Birebir Kopyalar (SHA-256)</strong> hem de
+                algısal (<code className="text-cyan-200">dHash</code>) görsel/video ikizleri burada yan
+                yana listelenir. Algısal ikizler asla otomatik silinmez; çözünürlük,{' '}
+                <code>16:9</code> oranı, süre ve boyutuna göre inceleyip yalnızca istemediğinize{' '}
+                <strong>Eskiyi/Bunu Sil</strong> diyebilirsiniz.
               </div>
-              {visualSimilarGroupedItems.map((group, gIdx) => (
-                <div
-                  key={group.groupId}
-                  data-testid="visual-twin-group"
-                  className="rounded-lg border border-cyan-500/25 bg-[#0B0F17]/90 p-3"
-                >
-                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-semibold text-[#F1F5F9]">
-                        🪞 İkiz Grubu #{gIdx + 1} ({group.items.length} öğe)
-                      </span>
-                      <span className="rounded border border-cyan-400/45 bg-cyan-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-100">
-                        %{group.similarityPct} Benzer
-                      </span>
-                      <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                        {group.matchReason}
-                      </span>
+              {unifiedTwinGroups.map((group, gIdx) => {
+                const isExact = group.kind === 'exact';
+                return (
+                  <div
+                    key={group.groupId}
+                    data-testid={isExact ? 'exact-duplicate-group' : 'visual-twin-group'}
+                    className={`rounded-lg border bg-[#0B0F17]/90 p-3 ${
+                      isExact ? 'border-violet-500/35' : 'border-cyan-500/25'
+                    }`}
+                  >
+                    <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-[#F1F5F9]">
+                          {isExact
+                            ? `🪞 Birebir Kopya Grubu #${gIdx + 1}`
+                            : `🪞 İkiz Grubu #${gIdx + 1}`}{' '}
+                          ({group.items.length} öğe)
+                        </span>
+                        <span
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                            isExact
+                              ? 'border-violet-400/50 bg-violet-500/20 text-violet-100'
+                              : 'border-cyan-400/45 bg-cyan-500/20 text-cyan-100'
+                          }`}
+                        >
+                          {isExact ? '%100 Birebir Kopya' : `%${group.similarityPct} Benzer`}
+                        </span>
+                        {!isExact && (
+                          <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                            {group.matchReason}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      className={`grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 ${
+                        pageMode ? 'xl:grid-cols-4 ' : ''
+                      }auto-rows-max content-start`}
+                    >
+                      {group.items.map((item) => (
+                        <ArchiveManagerCard
+                          key={`${group.groupId}_${item.id}`}
+                          item={item}
+                          selected={selectedArchiveIds.has(item.id)}
+                          isDeleting={isDeletingArchive}
+                          isSavingEdit={savingItemId === item.id}
+                          visualTwinMode={true}
+                          onToggleSelect={() => handleToggleArchiveSelect(item.id)}
+                          onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
+                          onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
+                          onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
+                        />
+                      ))}
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                    {group.items.map((item) => (
-                      <ArchiveManagerCard
-                        key={item.id}
-                        item={item}
-                        selected={selectedArchiveIds.has(item.id)}
-                        isDeleting={isDeletingArchive}
-                        isSavingEdit={savingItemId === item.id}
-                        visualTwinMode={true}
-                        onToggleSelect={() => handleToggleArchiveSelect(item.id)}
-                        onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
-                        onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
-                        onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div
               ref={archiveScrollRef}
               data-testid="archive-grid-scroll-container"
               className={
-                standaloneModal
-                  ? 'flex-1 min-h-0 overflow-y-auto pr-1'
-                  : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1'
+                pageMode
+                  ? 'flex-1 min-h-0 pr-0.5'
+                  : standaloneModal
+                    ? 'flex-1 min-h-0 overflow-y-auto pr-1'
+                    : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1'
               }
             >
               <div
                 data-testid="archive-cards-grid"
                 className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 ${
-                  standaloneModal ? 'xl:grid-cols-4 ' : ''
+                  pageMode ? 'xl:grid-cols-4 2xl:grid-cols-5 ' : isFullLayout ? 'xl:grid-cols-4 ' : ''
                 }gap-3 auto-rows-max content-start`}
               >
                 {visibleArchiveItems.map((item) => (
@@ -2591,16 +2770,19 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           )}
         </div>
       )}
+      </div>
     </div>
   );
 
-  if (standaloneModal) {
+  if (standaloneModal && !pageMode) {
     return (
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Medya Arşivi Yönetim Merkezi"
-        onClick={onClose}
+        onClick={() => {
+          if (!hasActiveArchiveTask) onClose?.();
+        }}
         className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-2 sm:p-4 backdrop-blur-sm"
       >
         {content}

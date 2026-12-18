@@ -220,6 +220,7 @@ import {
 import {
   deduplicateArchiveItems,
   deleteArchiveItems,
+  exportAllProjectsMediaToArchive,
   exportApprovedProjectMediaToArchive,
   exportArchiveItemsCopyPack,
   listArchiveItems,
@@ -22156,6 +22157,26 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Arşiv öğeleri silinemedi.';
       console.error('[DELETE /api/archive/items] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.12 — Copy-Only All-Projects Media Collector -> media-library/yeni_kategoriler/
+  // NEVER modifies, moves, or deletes any file inside projects/!
+  app.post('/api/archive/export-all-projects', async (_req: Request, res: Response) => {
+    try {
+      const result = await exportAllProjectsMediaToArchive({
+        projectsRoot: PROJECTS_ROOT,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Tüm projelerdeki medyalar kütüphaneye kopyalanamadı.';
+      console.error('[POST /api/archive/export-all-projects] error:', msg);
       res.status(500).json({ error: msg });
     }
   });

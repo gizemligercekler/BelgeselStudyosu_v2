@@ -217,6 +217,8 @@ export interface ArchiveListStats {
   duplicateGroups: number;
   visualSimilarCount: number;
   visualSimilarGroups: number;
+  unifiedSimilarCount: number;
+  unifiedSimilarGroups: number;
   visualFingerprintsCached: number;
   deepAuditedCount: number;
   deepUnauditedCount: number;
@@ -233,6 +235,7 @@ export interface ArchiveListFilters {
     | 'non_16_9'
     | 'duplicate'
     | 'visual_similar'
+    | 'similar_or_duplicate'
     | 'bad_name'
     | 'ok'
     | 'untagged'
@@ -836,6 +839,9 @@ export async function listArchiveItems(options: {
 
   const non169Count = managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length;
   const visualSimilarCount = managedItems.filter((i) => Boolean(i.visualSimilarGroupId)).length;
+  const unifiedSimilarCount = managedItems.filter(
+    (i) => i.isDuplicate || Boolean(i.visualSimilarGroupId)
+  ).length;
   const deepAuditedCount = managedItems.filter((i) => Boolean(i.deepAuditedAt)).length;
   const stats: ArchiveListStats = {
     total: managedItems.length,
@@ -851,6 +857,8 @@ export async function listArchiveItems(options: {
     duplicateGroups,
     visualSimilarCount,
     visualSimilarGroups: visualSim.groups.length,
+    unifiedSimilarCount,
+    unifiedSimilarGroups: duplicateGroups + visualSim.groups.length,
     visualFingerprintsCached: Object.keys(visualCacheDoc.entries).length,
     deepAuditedCount,
     deepUnauditedCount: Math.max(0, managedItems.length - deepAuditedCount),
@@ -874,8 +882,10 @@ export async function listArchiveItems(options: {
       filteredItems = filteredItems.filter((it) => it.qualityFlags.includes('non_16_9'));
     } else if (quality === 'duplicate') {
       filteredItems = filteredItems.filter((it) => it.isDuplicate);
-    } else if (quality === 'visual_similar') {
-      filteredItems = filteredItems.filter((it) => Boolean(it.visualSimilarGroupId));
+    } else if (quality === 'visual_similar' || quality === 'similar_or_duplicate') {
+      filteredItems = filteredItems.filter(
+        (it) => it.isDuplicate || Boolean(it.visualSimilarGroupId)
+      );
     } else if (quality === 'bad_name') {
       filteredItems = filteredItems.filter((it) => it.hasBadName);
     } else if (quality === 'untagged') {
@@ -1883,6 +1893,286 @@ export async function exportApprovedProjectMediaToArchive(params: {
     skippedDuplicateCount,
     skippedLowQualityOrExcludedCount,
     exportedItems,
+    summaryTr,
+  };
+}
+
+export interface ArchiveExportAllProjectsCopiedItem {
+  projectSlug: string;
+  subFolder: 'images' | 'ai_video' | 'stock';
+  sourceRelPath: string;
+  copiedRelPath: string;
+  mediaKind: 'image' | 'video';
+  sha256: string;
+}
+
+export interface ArchiveExportAllProjectsResult {
+  ok: true;
+  copyOnly: true;
+  scannedProjects: number;
+  scannedProjectSlugs: string[];
+  copiedCount: number;
+  skippedDuplicateCount: number;
+  skippedCorruptOrExcludedCount: number;
+  targetDirRelPath: string;
+  copiedItems: ArchiveExportAllProjectsCopiedItem[];
+  summaryTr: string;
+}
+
+const ALL_PROJECTS_ALLOWED_IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+const ALL_PROJECTS_ALLOWED_VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.mkv']);
+const ALL_PROJECTS_EXCLUDED_SUBDIRS = new Set([
+  'motion',
+  'music',
+  'output',
+  '_trash',
+  '.git',
+  'node_modules',
+  '__pycache__',
+]);
+const ALL_PROJECTS_ALLOWED_SOURCES: ReadonlyArray<{
+  subFolder: 'images' | 'ai_video' | 'stock';
+  relParts: readonly [string, string];
+}> = [
+  { subFolder: 'images', relParts: ['media', 'images'] },
+  { subFolder: 'ai_video', relParts: ['media', 'ai_video'] },
+  { subFolder: 'stock', relParts: ['media', 'stock'] },
+];
+
+/**
+ * v5.2.12 — Copy-Only All-Projects Media Collector.
+ * Scans ALL project folders inside `projectsRoot`, reading ONLY `media/images`, `media/ai_video`,
+ * and `media/stock` (strictly excluding `media/motion/`, `media/music/`, `output/`, and `< 1024 B`
+ * corrupt files). Deduplicates by SHA-256 against all existing files in `media-library/` and
+ * `local_library.json`, and copies ONLY missing new media into `media-library/yeni_kategoriler/`.
+ * NEVER moves, renames, modifies, or deletes ANY file inside `projects/`.
+ */
+export async function exportAllProjectsMediaToArchive(params: {
+  projectsRoot: string;
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<ArchiveExportAllProjectsResult> {
+  const projectsReal = getRealRoot(params.projectsRoot);
+  const archiveReal = getRealRoot(params.mediaLibraryRoot);
+  await fsp.mkdir(archiveReal, { recursive: true });
+
+  // Build SHA-256 index of everything already present in media-library/ (including yeni_kategoriler/)
+  const existingHashes = new Set<string>();
+  const existingDisk = scanMediaFilesRecursive(archiveReal);
+  for (const df of existingDisk) {
+    try {
+      const sha = await computeFileSha256(df.absPath);
+      if (sha) existingHashes.add(sha);
+    } catch {
+      // Ignore unreadable archive file
+    }
+  }
+  const { items: libraryItems } = readLocalLibraryDoc(params.localLibraryJsonPath);
+  for (const rec of libraryItems) {
+    if (typeof rec?.sha256 === 'string' && rec.sha256.trim()) {
+      existingHashes.add(rec.sha256.trim().toLowerCase());
+    }
+  }
+
+  const intakeDirRel = 'yeni_kategoriler';
+  const intakeDirAbs = path.join(archiveReal, intakeDirRel);
+
+  const scannedProjectSlugs: string[] = [];
+  const copiedItems: ArchiveExportAllProjectsCopiedItem[] = [];
+  let skippedDuplicateCount = 0;
+  let skippedCorruptOrExcludedCount = 0;
+
+  if (!fs.existsSync(projectsReal)) {
+    return {
+      ok: true,
+      copyOnly: true,
+      scannedProjects: 0,
+      scannedProjectSlugs: [],
+      copiedCount: 0,
+      skippedDuplicateCount: 0,
+      skippedCorruptOrExcludedCount: 0,
+      targetDirRelPath: intakeDirRel,
+      copiedItems: [],
+      summaryTr: 'projects/ klasörü bulunamadı; taranacak proje yok.',
+    };
+  }
+
+  let projectEntries: fs.Dirent[] = [];
+  try {
+    projectEntries = fs
+      .readdirSync(projectsReal, { withFileTypes: true })
+      .filter((ent) => ent.isDirectory() && !ent.isSymbolicLink() && !ent.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    projectEntries = [];
+  }
+
+  const collectFilesInAllowedDir = (
+    dirAbs: string,
+    projectRealDir: string,
+    depth: number,
+    out: string[]
+  ) => {
+    if (depth > 4 || !fs.existsSync(dirAbs)) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      if (ent.isSymbolicLink()) continue;
+      const fullPath = path.resolve(dirAbs, ent.name);
+      if (!fullPath.startsWith(projectRealDir + path.sep)) continue;
+      if (ent.isDirectory()) {
+        if (ALL_PROJECTS_EXCLUDED_SUBDIRS.has(ent.name.toLowerCase())) continue;
+        collectFilesInAllowedDir(fullPath, projectRealDir, depth + 1, out);
+      } else if (ent.isFile()) {
+        out.push(fullPath);
+      }
+    }
+  };
+
+  for (const projEnt of projectEntries) {
+    const projectSlug = projEnt.name;
+    const projectAbs = path.resolve(projectsReal, projectSlug);
+    if (!projectAbs.startsWith(projectsReal + path.sep)) continue;
+    let projectRealDir: string;
+    try {
+      projectRealDir = fs.realpathSync(projectAbs);
+    } catch {
+      continue;
+    }
+    if (!projectRealDir.startsWith(projectsReal + path.sep)) continue;
+
+    scannedProjectSlugs.push(projectSlug);
+
+    for (const srcSpec of ALL_PROJECTS_ALLOWED_SOURCES) {
+      const subDirAbs = path.resolve(projectRealDir, srcSpec.relParts[0], srcSpec.relParts[1]);
+      if (!subDirAbs.startsWith(projectRealDir + path.sep) || !fs.existsSync(subDirAbs)) {
+        continue;
+      }
+      let subDirReal: string;
+      try {
+        const subSt = fs.lstatSync(subDirAbs);
+        if (subSt.isSymbolicLink() || !subSt.isDirectory()) continue;
+        subDirReal = fs.realpathSync(subDirAbs);
+      } catch {
+        continue;
+      }
+      if (!subDirReal.startsWith(projectRealDir + path.sep)) continue;
+
+      const candidateFiles: string[] = [];
+      collectFilesInAllowedDir(subDirReal, projectRealDir, 0, candidateFiles);
+
+      for (const srcFileAbs of candidateFiles) {
+        let srcFileReal: string;
+        try {
+          const lst = fs.lstatSync(srcFileAbs);
+          if (lst.isSymbolicLink() || !lst.isFile()) {
+            skippedCorruptOrExcludedCount += 1;
+            continue;
+          }
+          srcFileReal = fs.realpathSync(srcFileAbs);
+        } catch {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+        if (!srcFileReal.startsWith(projectRealDir + path.sep)) {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+
+        const ext = path.extname(srcFileReal).toLowerCase();
+        const mediaKind: 'image' | 'video' | null = ALL_PROJECTS_ALLOWED_IMAGE_EXTS.has(ext)
+          ? 'image'
+          : ALL_PROJECTS_ALLOWED_VIDEO_EXTS.has(ext)
+            ? 'video'
+            : null;
+        if (!mediaKind) {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+
+        const st = await fsp.stat(srcFileReal).catch(() => null);
+        if (!st || !st.isFile() || st.size < 1024) {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+
+        const sha = (await computeFileSha256(srcFileReal)).toLowerCase();
+        if (!sha) {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+        if (existingHashes.has(sha)) {
+          skippedDuplicateCount += 1;
+          continue;
+        }
+
+        await fsp.mkdir(intakeDirAbs, { recursive: true });
+        const cleanProjSlug = sanitizeAsciiSlug(projectSlug, 36);
+        const cleanFileBase = sanitizeAsciiSlug(path.basename(srcFileReal, ext), 48);
+        let destFilename = `${cleanProjSlug}_${srcSpec.subFolder}_${cleanFileBase}${ext}`;
+        let destAbs = path.join(intakeDirAbs, destFilename);
+        if (fs.existsSync(destAbs)) {
+          destFilename = `${cleanProjSlug}_${srcSpec.subFolder}_${cleanFileBase}_${sha.slice(0, 6)}${ext}`;
+          destAbs = path.join(intakeDirAbs, destFilename);
+        }
+
+        const safeCheck = resolveStrictlyInsideMediaLibrary(archiveReal, destAbs);
+        if (!safeCheck.safe) {
+          skippedCorruptOrExcludedCount += 1;
+          continue;
+        }
+
+        // STRICTLY COPY-ONLY: never modifies, moves, or deletes any project file!
+        await fsp.copyFile(srcFileReal, safeCheck.absPath);
+        existingHashes.add(sha);
+
+        copiedItems.push({
+          projectSlug,
+          subFolder: srcSpec.subFolder,
+          sourceRelPath: toPosix(path.relative(projectsReal, srcFileReal)),
+          copiedRelPath: safeCheck.relPath,
+          mediaKind,
+          sha256: sha,
+        });
+      }
+    }
+  }
+
+  const scannedProjects = scannedProjectSlugs.length;
+  const copiedCount = copiedItems.length;
+  const summaryTr =
+    scannedProjects === 0
+      ? 'projects/ klasöründe taranacak proje bulunamadı.'
+      : copiedCount > 0
+        ? `${scannedProjects} proje tarandı: ${copiedCount} yeni medya tasnif kutusuna kopyalandı${
+            skippedDuplicateCount > 0
+              ? `, ${skippedDuplicateCount} zaten kütüphanede olduğu için atlandı`
+              : ''
+          }${
+            skippedCorruptOrExcludedCount > 0
+              ? `, ${skippedCorruptOrExcludedCount} bozuk/uygunsuz dosya hariç tutuldu`
+              : ''
+          }.`
+        : skippedDuplicateCount > 0
+          ? `${scannedProjects} proje tarandı: yeni medya bulunamadı (${skippedDuplicateCount} medya zaten kütüphanede olduğu için atlandı).`
+          : `${scannedProjects} proje tarandı: aktarılacak uygun medya bulunamadı.`;
+
+  return {
+    ok: true,
+    copyOnly: true,
+    scannedProjects,
+    scannedProjectSlugs,
+    copiedCount,
+    skippedDuplicateCount,
+    skippedCorruptOrExcludedCount,
+    targetDirRelPath: intakeDirRel,
+    copiedItems,
     summaryTr,
   };
 }
