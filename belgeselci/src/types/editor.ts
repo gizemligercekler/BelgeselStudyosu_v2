@@ -1572,6 +1572,7 @@ export interface ArchiveManagedItem {
   hasNonOfficialCategory?: boolean;
   era: string;
   titleTr: string;
+  descriptionTr?: string;
   tagsTr: string[];
   tagsEn: string[];
   qualityNote: string;
@@ -1629,6 +1630,7 @@ export interface ArchivePatchInput {
   category?: string;
   era?: string;
   titleTr?: string;
+  descriptionTr?: string;
   tagsTr?: string[];
   tagsEn?: string[];
   qualityNote?: string;
@@ -1647,6 +1649,19 @@ export interface ArchiveRenameResponse {
   newFilename: string;
   oldRelPath: string;
   newRelPath: string;
+}
+
+export interface ArchiveReplaceFileResponse {
+  ok: boolean;
+  item: ArchiveManagedItem;
+  oldFilename: string;
+  newFilename: string;
+  oldRelPath: string;
+  newRelPath: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  is16By9: boolean;
 }
 
 export interface ArchiveCleanNameSuggestion {
@@ -1668,7 +1683,14 @@ export interface ArchiveCleanNamesResponse {
   cleanedCount: number;
   suggestions: ArchiveCleanNameSuggestion[];
   updatedItems: ArchiveManagedItem[];
-  errors: Array<{ id: string; reason: string }>;
+  results?: Array<{
+    id: string;
+    ok: boolean;
+    titleTr?: string;
+    filename?: string;
+    errorDetail?: string;
+  }>;
+  errors: Array<{ id: string; reason: string; errorDetail?: string }>;
 }
 
 export interface ArchiveDeleteResult {

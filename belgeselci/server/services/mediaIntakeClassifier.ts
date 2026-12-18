@@ -1267,6 +1267,21 @@ const VALID_TR_SAFE_WORDS = new Set([
   'tapınağı',
   'sunagi',
   'sunağı',
+  'carsisi',
+  'çarşısı',
+  'karsisi',
+  'karşısı',
+  'kisisi',
+  'kişisi',
+  'etkisi',
+  'tepkisi',
+  'iliskisi',
+  'ilişkisi',
+  'yetkisi',
+  'baskisi',
+  'baskısı',
+  'katkisi',
+  'katkısı',
 ]);
 
 const MOJIBAKE_RE = /(?:Ã[\x80-\xBF]|Ä[\x80-\xBF]|Å[\x80-\xBF]|â€|\uFFFD|[ÃÄÅÐÞ])/;
@@ -1570,6 +1585,31 @@ export function detectBrokenArchiveName(input: {
     reasons.add('Ham uzun alt-çizgili dosya adı başlık olarak kalmış');
   }
 
+  // v5.2.15: Flag Turkish titles/stems truncated mid-phrase on a trailing conjunction/preposition
+  // (e.g. "Antik Çağ Çarşısı Ve", "antik_cag_carsisi_ve.png")
+  const titleWords = titleWithoutExt
+    .split(/[\s_\-.,:;!?()/\\]+/)
+    .map((w) => w.trim())
+    .filter(Boolean);
+  const lastTitleWord = titleWords.length >= 2 ? titleWords[titleWords.length - 1] : '';
+  const stemWordsWithoutCopyNum = rawStemTokens.filter((w) => !/^\d{1,3}$/.test(w));
+  const lastStemWord =
+    stemWordsWithoutCopyNum.length >= 2
+      ? stemWordsWithoutCopyNum[stemWordsWithoutCopyNum.length - 1]
+      : '';
+  const isDanglingConjunctionWord = (w: string): boolean => {
+    if (!w) return false;
+    const lowerTr = w.toLocaleLowerCase('tr-TR');
+    const ascii = sanitizeAsciiSlug(w, 32);
+    return (
+      TRAILING_TURKISH_CONJUNCTIONS.has(lowerTr) ||
+      TRAILING_TURKISH_CONJUNCTIONS.has(ascii)
+    );
+  };
+  if (isDanglingConjunctionWord(lastTitleWord) || isDanglingConjunctionWord(lastStemWord)) {
+    reasons.add('Yarım kalmış başlık (bağlaç/edat ile kesilmiş)');
+  }
+
   if (englishHitCount > 0 || nonTurkishLetterHit) {
     reasons.add('İngilizce veya Türkçe dışı kelime karışımı');
   }
@@ -1586,6 +1626,37 @@ export function detectBrokenArchiveName(input: {
   };
 }
 
+const TRAILING_TURKISH_CONJUNCTIONS = new Set<string>([
+  've',
+  'ile',
+  'veya',
+  'yahut',
+  'için',
+  'icin',
+  'gibi',
+  'üzerinde',
+  'uzerinde',
+  'içinde',
+  'icinde',
+  'önünde',
+  'onunde',
+  'altında',
+  'altinda',
+  'arkasında',
+  'arkasinda',
+  'yanında',
+  'yaninda',
+  'arasında',
+  'arasinda',
+  'karşısında',
+  'karsisinda',
+  'doğru',
+  'dogru',
+  'üzere',
+  'uzere',
+  'bir',
+]);
+
 function toTurkishTitleWord(word: string): string {
   const clean = word.trim();
   if (!clean) return '';
@@ -1595,7 +1666,8 @@ function toTurkishTitleWord(word: string): string {
 }
 
 /**
- * Produces a plain, clean 2-4 word Turkish title without extensions, hashes, or mojibake.
+ * Produces a plain, clean 2-4 word Turkish title without extensions, hashes, mojibake,
+ * or dangling trailing Turkish conjunctions/prepositions (e.g. "... Ve").
  */
 export function sanitizeCleanTurkishTitle(raw: string): string {
   const repaired = repairTurkishMojibake(String(raw || ''));
@@ -1612,6 +1684,20 @@ export function sanitizeCleanTurkishTitle(raw: string): string {
     .map((w) => w.trim())
     .filter((w) => w.length >= 2 && !HASH_SEGMENT_RE.test(w))
     .slice(0, 4);
+
+  while (words.length > 1) {
+    const tail = words[words.length - 1];
+    const tailLower = tail.toLocaleLowerCase('tr-TR');
+    const tailAscii = sanitizeAsciiSlug(tail, 32);
+    if (
+      TRAILING_TURKISH_CONJUNCTIONS.has(tailLower) ||
+      TRAILING_TURKISH_CONJUNCTIONS.has(tailAscii)
+    ) {
+      words.pop();
+    } else {
+      break;
+    }
+  }
 
   if (words.length === 0) return 'Belgesel Arşiv Görseli';
   return words.map(toTurkishTitleWord).join(' ');
@@ -2866,7 +2952,7 @@ export function buildIntakeVisionSystemInstruction(existingCategories: string[])
     '- titleTr: Yalın, duru, 2-4 kelimelik temiz Türkçe başlık (örn: "Antik Taş Sunak", "Fırtınalı Deniz Kıyısı").',
     '- slugName: titleTr ile uyumlu küçük harf ASCII snake_case dosya adı (uzantısız, maks 44 karakter; örn: antik_tas_sunak).',
     '- era: YALNIZCA kapalı onaylı Türkçe dönem listesinden biri.',
-    '- descriptionTr: Görselde görülen sahneyi 1 kısa Türkçe cümleyle anlat.',
+    '- descriptionTr: Görselde (veya video orta karesinde) gerçekten görünen ana nesneleri, figür/kıyafetleri, mimariyi, ışığı, gece/gündüz ve atmosferi anlatan 1–2 cümlelik somut Türkçe tasvir.',
     '- tags: 4-6 adet kısa Türkçe arama etiketi.',
     '- tagsEn: 4-6 adet kısa İngilizce arama etiketi.',
     '- confidence: 0.0 ile 1.0 arası sayısal güven skoru.',
@@ -3655,11 +3741,13 @@ export async function classifyAndOrganizeIntake(
   const visionQueue: PendingIntakeFile[] = [];
   const textQueue: PendingIntakeFile[] = [];
   for (const file of toClassify) {
+    if (params.signal?.aborted) break;
     const isOpaqueNoMeta = !file.meta && isMeaninglessFilename(file.filename);
     if (params.visionInvoker && file.mediaKind === 'image' && isOpaqueNoMeta) {
       visionQueue.push(file);
     } else if (params.visionInvoker && file.mediaKind === 'video' && isOpaqueNoMeta) {
       const frame = await frameExtractor(file.filePath, params.signal).catch(() => null);
+      if (params.signal?.aborted) break;
       if (frame && frame.dataBase64) {
         videoPreviewFrames.set(file.id, frame);
         visionQueue.push(file);
@@ -3672,10 +3760,11 @@ export async function classifyAndOrganizeIntake(
   }
 
   // Pass 1: Vision classification for opaque metadata-less images (allowFlashFallback: false enforced by caller)
-  if (visionQueue.length > 0 && params.visionInvoker) {
+  if (!params.signal?.aborted && visionQueue.length > 0 && params.visionInvoker) {
     const visionBatchSize = Math.min(MAX_VISION_BATCH_SIZE, batchSize);
     const totalVisionBatches = Math.ceil(visionQueue.length / visionBatchSize);
     for (let vb = 0; vb < totalVisionBatches; vb++) {
+      if (params.signal?.aborted) break;
       const chunk = visionQueue.slice(vb * visionBatchSize, (vb + 1) * visionBatchSize);
       let decisionsMap: Map<string, RawIntakeLlmDecision>;
       try {
@@ -3709,7 +3798,7 @@ export async function classifyAndOrganizeIntake(
   }
 
   // Pass 2: Standard metadata / filename LLM classification
-  if (!deferredLlmOffline && textQueue.length > 0) {
+  if (!params.signal?.aborted && !deferredLlmOffline && textQueue.length > 0) {
     if (!params.llmInvoker) {
       deferredLlmOffline = true;
       offlineWarning =
@@ -3727,6 +3816,7 @@ export async function classifyAndOrganizeIntake(
     } else {
       const totalBatches = Math.ceil(textQueue.length / batchSize);
       for (let b = 0; b < totalBatches; b++) {
+        if (params.signal?.aborted) break;
         const chunk = textQueue.slice(b * batchSize, (b + 1) * batchSize);
         let decisionsMap: Map<string, RawIntakeLlmDecision>;
         try {
@@ -3898,6 +3988,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
     const systemInstruction = buildArchiveCleanNamesSystemInstruction();
     const batchSize = 8;
     for (let i = 0; i < items.length; i += batchSize) {
+      if (params.signal?.aborted) break;
       const chunk = items.slice(i, i + batchSize);
       const prompt = [
         'Aşağıdaki arşiv öğeleri için kapalı taksonomiye uygun yalın 2–4 kelimelik Türkçe ad, kategori ve dönem öner (JSON dizisi):',
@@ -3942,6 +4033,7 @@ export async function cleanArchiveItemNamesWithLlm(params: {
           }
         }
       } catch (err) {
+        if (params.signal?.aborted) break;
         if (isFlashApprovalErr(err) || isLlmOfflineOrUnreachableErr(err)) {
           // Graceful 0-LLM deterministic fallback when Hydrogen & Colab are offline
           break;
@@ -4056,6 +4148,7 @@ export interface DeepAuditVisionDecision {
   category: string;
   era: string;
   tagsTr: string[];
+  descriptionTr?: string;
   reason: string;
 }
 
@@ -4071,6 +4164,8 @@ interface RawDeepAuditVisionDecision {
   era?: string;
   tagsTr?: string[];
   tags?: string[];
+  descriptionTr?: string;
+  description_tr?: string;
   reason?: string;
 }
 
@@ -4083,11 +4178,12 @@ export function buildDeepArchiveAuditSystemInstruction(): string {
     'YALNIZCA geçerli bir JSON DİZİSİ döndür.',
     'KESİN KURALLAR (İSTİSNASIZ):',
     '1. Mevcut başlık görselle gerçekten uyumlu, temiz duru Türkçe ve doğru resmi kategorideyse "isConsistent": true döndür.',
-    '2. Mevcut başlık görselle çelişiyorsa (ör. eski Qwen halüsinasyonu), anlamsız/İngilizce/bozuksa veya yanlış kategorideyse "isConsistent": false döndür ve görsele tam uyan 2–5 kelimelik temiz Türkçe titleTr, doğru category, era ve 3–6 Türkçe tagsTr üret.',
+    '2. Mevcut başlık görselle çelişiyorsa (ör. eski Qwen halüsinasyonu), anlamsız/İngilizce/bozuksa veya yanlış kategorideyse "isConsistent": false döndür ve görsele tam uyan 2–4 kelimelik temiz Türkçe titleTr, doğru category, era ve 3–6 Türkçe tagsTr üret.',
     `3. category: YALNIZCA şu kapalı 10 resmi listeden bir ID seç: [${approvedCats}].`,
     `4. era: YALNIZCA şu kapalı listeden bir dönem seç: [${approvedEras}].`,
-    '5. Serbest bozuk ek veya İngilizce-Türkçe karışım uydurmak KESİNLİKLE YASAKTIR.',
-    '6. Her eleman şu JSON şemasında olsun: { "index": 0, "id": "...", "isConsistent": true, "titleTr": "...", "category": "...", "era": "...", "tagsTr": ["..."], "reason": "..." }',
+    '5. Serbest bozuk ek, yarım bağlaçlı başlık ("... Ve") veya İngilizce-Türkçe karışım uydurmak KESİNLİKLE YASAKTIR.',
+    '6. descriptionTr: Görselde (veya video orta karesinde) gerçekten görünen ana nesneleri, figür/kıyafetleri, mimariyi, ışığı, gece/gündüz ve atmosferi anlatan 1–2 cümlelik somut Türkçe tasvir üret (isConsistent true olsa bile doldur!).',
+    '7. Her eleman şu JSON şemasında olsun: { "index": 0, "id": "...", "isConsistent": true, "titleTr": "...", "category": "...", "era": "...", "tagsTr": ["..."], "descriptionTr": "...", "reason": "..." }',
     formatIconographyRulesForPrompt('intake'),
   ].join('\n');
 }
@@ -4333,8 +4429,11 @@ export async function auditArchiveItemsWithVision(params: {
       ).slice(0, 6);
 
       const reason = repairTurkishMojibake(String(dec.reason || '').trim()).slice(0, 180);
+      const rawDescriptionTr = repairTurkishMojibake(
+        String(dec.descriptionTr || dec.description_tr || '').trim()
+      ).slice(0, 360);
       const iconMatch = matchIconographyRuleFromText(
-        `${cleanedTitle} ${reason} ${cleanedTags.join(' ')}`
+        `${cleanedTitle} ${rawDescriptionTr} ${reason} ${cleanedTags.join(' ')}`
       );
       const forceIconOverride = Boolean(iconMatch && iconMatch.strictTitleOverride === true);
 
@@ -4347,13 +4446,13 @@ export async function auditArchiveItemsWithVision(params: {
         forceIconOverride && iconMatch
           ? iconMatch.category
           : dec.category || item.category,
-        `${finalTitle} ${reason} ${cleanedTags.join(' ')}`
+        `${finalTitle} ${rawDescriptionTr} ${reason} ${cleanedTags.join(' ')}`
       );
 
       const finalEra = normalizeApprovedArchiveEra(
         (forceIconOverride && iconMatch ? iconMatch.era : dec.era) ||
           item.era ||
-          `${finalTitle} ${reason}`
+          `${finalTitle} ${rawDescriptionTr} ${reason}`
       );
 
       const finalTagsTr =
@@ -4384,6 +4483,7 @@ export async function auditArchiveItemsWithVision(params: {
         category: finalCategory,
         era: finalEra,
         tagsTr: finalTagsTr,
+        ...(rawDescriptionTr ? { descriptionTr: rawDescriptionTr } : {}),
         reason:
           reason ||
           (effectiveConsistent

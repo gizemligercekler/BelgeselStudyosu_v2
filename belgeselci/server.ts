@@ -118,12 +118,15 @@ import {
 import {
   classifyAndOrganizeIntake,
   cleanArchiveItemNamesWithLlm,
+  extractVideoMiddleFrameToBase64,
+  formatIconographyRulesForPrompt,
   isMeaninglessFilename,
   safeMoveFile,
   sanitizeAsciiSlug,
   scanPendingIntake,
   type ClassifyAndOrganizeIntakeResult,
   type IntakeLlmInvoker,
+  type IntakeVideoFrameExtractor,
   type IntakeVisionInvoker,
   type PendingIntakeScanResult,
 } from './server/services/mediaIntakeClassifier.ts';
@@ -218,6 +221,7 @@ import {
   type StockAppropriatenessSceneContext,
 } from './server/stockAppropriatenessShield.ts';
 import {
+  cleanArchiveNames,
   deduplicateArchiveItems,
   deleteArchiveItems,
   dismissArchiveVisualPairs,
@@ -226,6 +230,7 @@ import {
   exportArchiveItemsCopyPack,
   listArchiveItems,
   renameArchiveItem,
+  replaceArchiveItemFile,
   resolveArchiveItemFileById,
   runDeepArchiveAudit,
   scanArchiveVisualDuplicates,
@@ -1197,6 +1202,7 @@ export interface LocalLibraryRecord {
   tagsTr: string[];
   descriptionTr: string;
   qualityDecision?: 'keep' | 'review' | 'reject' | '';
+  deepAuditedAt?: string;
 }
 
 export function isQuarantinedArchivePath(filePath: string): boolean {
@@ -1306,6 +1312,9 @@ export function filterActiveLocalLibraryRecords(
       tagsTr: toStrList(obj.tagsTr ?? obj.tags_tr),
       descriptionTr: String(obj.descriptionTr || obj.description_tr || ''),
       qualityDecision: decision,
+      ...(typeof obj.deepAuditedAt === 'string' && obj.deepAuditedAt.trim()
+        ? { deepAuditedAt: obj.deepAuditedAt.trim() }
+        : {}),
     });
   }
   return active;
@@ -1514,7 +1523,7 @@ function scoreLocalLibraryRecord(
       tokScore += 7;
     }
     if (descNorm.includes(tok)) {
-      tokScore += 5;
+      tokScore += 8;
     }
 
     // Light Turkish/English root/stem fallback when exact token didn't match
@@ -1526,7 +1535,8 @@ function scoreLocalLibraryRecord(
           tagsTrNorm.some((t) => t.split(' ').some((w) => w.startsWith(stem))) ||
           titleNorm.split(' ').some((w) => w.startsWith(stem)) ||
           cleanNorm.split(' ').some((w) => w.startsWith(stem)) ||
-          filenameNorm.split(' ').some((w) => w.startsWith(stem));
+          filenameNorm.split(' ').some((w) => w.startsWith(stem)) ||
+          descNorm.split(' ').some((w) => w.startsWith(stem));
         if (stemInPrimary) {
           tokScore += 7;
           matchedViaRoot = true;
@@ -7849,6 +7859,9 @@ export interface ArchiveCuratorDecision {
   score: number;
   reason: string;
   fallbackToKeyword?: boolean;
+  visionVerified?: boolean;
+  visionScore?: number;
+  visionRejectedIds?: string[];
 }
 
 export type CuratorLlmInvoker = (params: {
@@ -7946,11 +7959,221 @@ function truncateCompactText(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
+const MAX_ARCHIVE_VISION_IMAGE_BYTES = 6 * 1024 * 1024;
+
+export interface ArchiveVisionVerificationResult {
+  approved: boolean;
+  score: number;
+  reason: string;
+  issues: string[];
+  modelUsed: string;
+  mediaKind: StockMediaKind;
+  skippedUnreadable?: boolean;
+}
+
+export function buildArchiveVisionVerificationSystemInstruction(
+  minScore: number = AI_MEDIA_CURATOR_MIN_SCORE
+): string {
+  return [
+    'Sen ödüllü bir belgesel kurgu yönetmeni ve tarihsel doğruluk Vision göz kontrol hakemisin.',
+    'Sana yerel arşivden seçilen bir ADAY MEDYANIN GERÇEK PİKSELLERİ (görsellerde dosyanın kendisi, videolarda orta karesi) ve kullanılacağı sahnenin anlatım / görsel prompt / dönem (eraAnchor) bağlamı verilecek.',
+    'GÖREVİN: Yalnızca başlığa veya metadataya güvenmeden GERÇEK GÖRSELE bakarak bu medyanın sahneye gerçekten uyup uymadığını, modern anakronizm, yanlış din sembolü veya mecaz tuzağı içerip içermediğini doğrulamak!',
+    '',
+    buildStrictCuratorRejectionRulesPrompt(minScore),
+    '',
+    formatIconographyRulesForPrompt('curator'),
+    '',
+    'KATI GÖZ KONTROLÜ KARAR KURALLARI:',
+    '- Modern kol saati, akıllı telefon, modern giysi/turist, asfalt yol, araba, elektrik direği, çağdaş bina, filigran/ekran yazısı, yanlış uygarlık/din sembolü veya mecaz tuzağı (ör. yanlış meslek/fantastik CGI) görüyorsan KESİNLİKLE approved: false ve score <= 3 döndür!',
+    `- Puan ${minScore}/10 altındaysa veya en ufak tarihsel/konusal çelişki varsa approved: false döndür.`,
+    `- Yalnızca görsel/video karesi sahnenin anlatımı, dönemi ve coğrafyasıyla gerçekten örtüşüyorsa approved: true ve score >= ${minScore} döndür.`,
+    'YALNIZCA geçerli tek bir JSON nesnesi döndür: { "approved": true, "score": 9, "reason": "Kısa Türkçe gerekçe", "issues": [] }',
+  ].join('\n');
+}
+
+function getArchiveImageMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/jpeg';
+}
+
+async function loadArchiveCandidateVisualPayload(params: {
+  candidate: LocalLibraryRecord;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
+  signal?: AbortSignal;
+}): Promise<{ mimeType: string; data: string } | null> {
+  const { candidate, signal } = params;
+  const filePath = String(candidate.filePath || '').trim();
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  try {
+    const st = await fsp.stat(filePath);
+    if (!st.isFile() || st.size <= 0) return null;
+
+    if (candidate.mediaKind === 'video') {
+      const extractor = params.extractVideoFrame || extractVideoMiddleFrameToBase64;
+      const frame = await extractor(filePath, signal);
+      if (!frame || !frame.dataBase64) return null;
+      return {
+        mimeType: frame.mimeType || 'image/jpeg',
+        data: frame.dataBase64,
+      };
+    }
+
+    if (st.size > MAX_ARCHIVE_VISION_IMAGE_BYTES) {
+      return null;
+    }
+    const bytes = await fsp.readFile(filePath);
+    if (bytes.length === 0) return null;
+    return {
+      mimeType: getArchiveImageMimeType(filePath),
+      data: bytes.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * v5.2.15 — Real pixel-level Vision gate for local archive selections (images + video middle frame).
+ * Uses the active CuratorLlmInvoker (`gemini-4-hydrogen` -> `gemini-3.8-flash` -> `Colab qwen4`).
+ */
+export async function verifySelectedArchiveMediaWithVision(params: {
+  scene: ArchiveCuratorSceneInput;
+  candidate: LocalLibraryRecord;
+  visionInvoker: CuratorLlmInvoker;
+  projectContext?: string;
+  eraAnchor?: string;
+  minScore?: number;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
+  signal?: AbortSignal;
+}): Promise<ArchiveVisionVerificationResult> {
+  const {
+    scene,
+    candidate,
+    visionInvoker,
+    projectContext = '',
+    eraAnchor = '',
+    minScore = AI_MEDIA_CURATOR_MIN_SCORE,
+    extractVideoFrame,
+    signal,
+  } = params;
+
+  if (signal?.aborted) {
+    throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+  }
+
+  const payload = await loadArchiveCandidateVisualPayload({
+    candidate,
+    extractVideoFrame,
+    signal,
+  });
+  if (!payload) {
+    return {
+      approved: false,
+      score: 0,
+      reason: `Yerel arşiv ${candidate.mediaKind === 'video' ? 'video orta karesi' : 'görseli'} Vision kontrolü için okunamadı.`,
+      issues: ['Medya piksel verisi okunamadı'],
+      modelUsed: '',
+      mediaKind: candidate.mediaKind,
+      skippedUnreadable: true,
+    };
+  }
+
+  const visionSchema = {
+    type: Type.OBJECT,
+    properties: {
+      approved: { type: Type.BOOLEAN },
+      score: { type: Type.INTEGER },
+      reason: { type: Type.STRING },
+      issues: { type: Type.ARRAY, items: { type: Type.STRING } },
+    },
+    required: ['approved', 'score', 'reason'],
+  };
+
+  const promptLines = [
+    projectContext ? `PROJE BAĞLAMI: ${truncateCompactText(projectContext, 180)}` : '',
+    eraAnchor ? `DÖNEM ÇIPASI (EraAnchor): ${truncateCompactText(eraAnchor, 180)}` : '',
+    `SAHNE #${scene.orderNumber}: ${truncateCompactText(scene.title, 100)} (Dönem: ${truncateCompactText(scene.era || 'Belirsiz', 50)})`,
+    `ANLATIM: ${truncateCompactText(scene.matchedExcerpt || scene.title, 320)}`,
+    scene.imagePrompt ? `GÖRSEL PROMPT: ${truncateCompactText(scene.imagePrompt, 260)}` : '',
+    `ADAY MEDYA (${candidate.mediaKind === 'video' ? 'VİDEO ORTA KARESİ' : 'GÖRSEL'}): id="${candidate.id}", başlık="${truncateCompactText(candidate.titleTr || candidate.cleanName || candidate.filename, 80)}", kategori="${candidate.category}", dönem="${candidate.era || '?'}"`,
+    candidate.descriptionTr
+      ? `ARŞİV TASVİRİ (descriptionTr): ${truncateCompactText(candidate.descriptionTr, 240)}`
+      : '',
+    `Bu ${candidate.mediaKind === 'video' ? 'video orta karesi' : 'görsel'} yukarıdaki sahneye gerçekten uyuyor mu? Modern anakronizm (saat, modern kıyafet, asfalt, elektrik direği vb.), yanlış din/uygarlık sembolü veya mecaz tuzağı var mı? 0–10 puan ver ve JSON döndür (onay eşiği: >= ${minScore}/10).`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const llmRes = await visionInvoker({
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: promptLines },
+          {
+            inlineData: {
+              mimeType: payload.mimeType,
+              data: payload.data,
+            },
+          },
+        ],
+      },
+    ],
+    systemInstruction: buildArchiveVisionVerificationSystemInstruction(minScore),
+    responseSchema: visionSchema,
+    label: `archive-vision-verify:scene-${scene.orderNumber}:${candidate.id}`,
+    expectJsonArray: false,
+  });
+
+  const parsedRaw = parseJsonFromLlmResponse<unknown>(llmRes.text || '{}');
+  const obj = (
+    Array.isArray(parsedRaw) ? parsedRaw[0] : parsedRaw
+  ) as Record<string, unknown> | null;
+
+  if (!obj || typeof obj !== 'object') {
+    return {
+      approved: false,
+      score: 0,
+      reason: 'Vision göz kontrolü geçerli JSON yanıtı döndürmedi (RED).',
+      issues: ['Geçersiz Vision JSON yanıtı'],
+      modelUsed: llmRes.modelUsed || '',
+      mediaKind: candidate.mediaKind,
+    };
+  }
+
+  const rawScore = Number(obj.score);
+  const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(10, Math.round(rawScore))) : 0;
+  const rawApproved = obj.approved === true;
+  const approved = rawApproved && score >= minScore;
+  const issues = Array.isArray(obj.issues)
+    ? obj.issues.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+    : [];
+  const reason =
+    String(obj.reason || '').trim() ||
+    (approved
+      ? `Vision göz kontrolü onayladı (${score}/10).`
+      : `Vision göz kontrolü reddetti (${score}/10).`);
+
+  return {
+    approved,
+    score,
+    reason,
+    issues,
+    modelUsed: llmRes.modelUsed || '',
+    mediaKind: candidate.mediaKind,
+  };
+}
+
 /**
  * Evaluates scenes in compact batches (default 3 scenes × top 10 KEEP archive candidates)
  * so total prompt comfortably stays <= 3,500–4,500 tokens on 8K/16K/32K Colab models.
  * Auto-halves any batch that hits CONTEXT_LENGTH_EXCEEDED before falling back, respects
- * instant cancellation, and propagates FLASH_APPROVAL_REQUIRED without swallowing it.
+ * instant cancellation, propagates FLASH_APPROVAL_REQUIRED without swallowing it, and
+ * (v5.2.15) runs real pixel-level Vision verification on selected images & video middle frames
+ * whenever `visionInvoker` is supplied (with `verifyWithVision !== false`).
  */
 export async function curateLocalArchiveInBatches(params: {
   scenes: ArchiveCuratorSceneInput[];
@@ -7959,6 +8182,12 @@ export async function curateLocalArchiveInBatches(params: {
   usedMediaKeys?: Set<string>;
   clusterTracker?: ArchiveVisualClusterTracker;
   llmInvoker: CuratorLlmInvoker;
+  visionInvoker?: CuratorLlmInvoker;
+  verifyWithVision?: boolean;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
+  eraAnchor?: string;
+  visionMinScore?: number;
+  visionConcurrency?: number;
   projectContext?: string;
   curatorMode?: 'primary' | 'multi_clip';
   batchSize?: number;
@@ -7986,6 +8215,12 @@ export async function curateLocalArchiveInBatches(params: {
     usedMediaKeys: providedMediaKeys,
     clusterTracker: providedClusterTracker,
     llmInvoker,
+    visionInvoker,
+    verifyWithVision = Boolean(params.visionInvoker),
+    extractVideoFrame,
+    eraAnchor = '',
+    visionMinScore,
+    visionConcurrency = 3,
     projectContext = '',
     curatorMode = 'primary',
     batchSize = 3,
@@ -7995,6 +8230,12 @@ export async function curateLocalArchiveInBatches(params: {
     signal,
     onBatchProgress,
   } = params;
+
+  const effectiveVisionMinScore =
+    typeof visionMinScore === 'number' && Number.isFinite(visionMinScore)
+      ? Math.max(1, Math.min(10, Math.round(visionMinScore)))
+      : Math.min(minScore, 7);
+  const runVisionGate = Boolean(verifyWithVision && visionInvoker);
 
   const usedMediaKeys = providedMediaKeys || new Set<string>();
   const archiveById = new Map(archiveItems.map((it) => [it.id, it]));
@@ -8061,19 +8302,15 @@ export async function curateLocalArchiveInBatches(params: {
             .map((t) => String(t || '').trim())
             .filter(Boolean)
             .join(', ');
-          const summaryBody = [
-            String(c.descriptionTr || '').trim(),
-            tagsCompact ? `etiket: ${tagsCompact}` : '',
-          ]
-            .filter(Boolean)
-            .join(' · ');
-          const compactSummary = truncateCompactText(summaryBody, 140);
+          const cleanDesc = truncateCompactText(String(c.descriptionTr || '').trim(), 160);
           const durLabel =
             c.mediaKind === 'video' && typeof c.durationSec === 'number' && c.durationSec > 0
               ? ` | süre="${c.durationSec.toFixed(1)}s"`
               : '';
           const titleShort = truncateCompactText(c.titleTr || c.cleanName || c.filename, 64);
-          return `  ${idx + 1}. id="${c.id}"${durLabel} | kat="${c.category}" | dönem="${c.era || '?'}" | ad="${titleShort}" | özet="${compactSummary}"`;
+          const descPart = cleanDesc ? ` | tasvir="${cleanDesc}"` : '';
+          const tagPart = tagsCompact ? ` | etiket="${truncateCompactText(tagsCompact, 90)}"` : '';
+          return `  ${idx + 1}. id="${c.id}"${durLabel} | kat="${c.category}" | dönem="${c.era || '?'}" | ad="${titleShort}"${descPart}${tagPart}`;
         })
         .join('\n');
 
@@ -8100,7 +8337,65 @@ ${candLines}`;
     return `${projectContextHeader}Aşağıdaki ${items.length} sahne için en iyi arşivi seç (0–10 puan; ${minScore}/10 altıysa "NONE"):\n\n${promptSections.join('\n\n')}`;
   };
 
-  const applyParsedRows = (items: PreparedCuratorItem[], rawText: string) => {
+  const isCandidateEligibleForScene = (
+    scene: ArchiveCuratorSceneInput,
+    candIdSet: Set<string>,
+    id: string
+  ): boolean => {
+    if (!id || id.toUpperCase() === 'NONE' || !candIdSet.has(id) || usedArchiveIds.has(id)) {
+      return false;
+    }
+    const rec = archiveById.get(id);
+    if (rec) {
+      if (clusterTracker.isBlocked(rec)) return false;
+      // v4.9.7 0-LLM Stock/Archive Appropriateness Shield
+      const shield = checkStockArchiveAppropriateness(
+        {
+          title: scene.title,
+          era: scene.era,
+          matchedExcerpt: scene.matchedExcerpt,
+          projectContext: cleanProjectContext,
+        },
+        {
+          filename: rec.filename,
+          cleanName: rec.cleanName,
+          titleTr: rec.titleTr,
+          descriptionTr: rec.descriptionTr,
+          category: rec.category,
+          tagsTr: rec.tagsTr,
+          tagsEn: rec.tagsEn,
+          source: 'local',
+        }
+      );
+      if (!shield.allowed) return false;
+      if (
+        isMediaAlreadyUsed(usedMediaKeys, {
+          id: rec.id,
+          source: 'local',
+          filePath: rec.filePath,
+          filename: rec.filename,
+          cleanName: rec.cleanName,
+        })
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const reserveArchiveCandidate = (rec: LocalLibraryRecord) => {
+    usedArchiveIds.add(rec.id);
+    clusterTracker.markUsed(rec);
+    markMediaAsUsed(usedMediaKeys, {
+      id: rec.id,
+      source: 'local',
+      filePath: rec.filePath,
+      filename: rec.filename,
+      cleanName: rec.cleanName,
+    });
+  };
+
+  const applyParsedRows = async (items: PreparedCuratorItem[], rawText: string): Promise<void> => {
     const parsedRows = parseJsonArrayFromLlmResponse<Record<string, unknown>>(rawText || '[]');
     const bySceneId = new Map<string, Record<string, unknown>>();
     const byOrder = new Map<number, Record<string, unknown>>();
@@ -8111,6 +8406,16 @@ ${candLines}`;
       if (sid) bySceneId.set(sid, row);
       if (Number.isFinite(ord)) byOrder.set(ord, row);
     }
+
+    interface PendingVisionCheckItem {
+      item: PreparedCuratorItem;
+      candidateQueue: string[];
+      initialScore: number;
+      initialReason: string;
+    }
+
+    const pendingVisionChecks: PendingVisionCheckItem[] = [];
+    const batchTentativeIds = new Set<string>();
 
     for (const item of items) {
       const { scene, candIdSet } = item;
@@ -8133,45 +8438,8 @@ ${candLines}`;
       const isNone = !rawSelected || rawSelected.toUpperCase() === 'NONE';
 
       const isCandidateAvailable = (id: string): boolean => {
-        if (!id || id.toUpperCase() === 'NONE' || !candIdSet.has(id) || usedArchiveIds.has(id)) {
-          return false;
-        }
-        const rec = archiveById.get(id);
-        if (rec) {
-          if (clusterTracker.isBlocked(rec)) return false;
-          // v4.9.7 0-LLM Stock/Archive Appropriateness Shield
-          const shield = checkStockArchiveAppropriateness(
-            {
-              title: scene.title,
-              era: scene.era,
-              matchedExcerpt: scene.matchedExcerpt,
-              projectContext: cleanProjectContext,
-            },
-            {
-              filename: rec.filename,
-              cleanName: rec.cleanName,
-              titleTr: rec.titleTr,
-              descriptionTr: rec.descriptionTr,
-              category: rec.category,
-              tagsTr: rec.tagsTr,
-              tagsEn: rec.tagsEn,
-              source: 'local',
-            }
-          );
-          if (!shield.allowed) return false;
-          if (
-            isMediaAlreadyUsed(usedMediaKeys, {
-              id: rec.id,
-              source: 'local',
-              filePath: rec.filePath,
-              filename: rec.filename,
-              cleanName: rec.cleanName,
-            })
-          ) {
-            return false;
-          }
-        }
-        return true;
+        if (batchTentativeIds.has(id)) return false;
+        return isCandidateEligibleForScene(scene, candIdSet, id);
       };
 
       const rawApprovedList = Array.isArray(row.approvedIds)
@@ -8180,14 +8448,12 @@ ${candLines}`;
             .filter((id) => isCandidateAvailable(id))
         : [];
       const uniqueApprovedIds = Array.from(
-        new Set(
-          [
-            ...(!isNone && score >= minScore && isCandidateAvailable(rawSelected)
-              ? [rawSelected]
-              : []),
-            ...(score >= minScore ? rawApprovedList : []),
-          ]
-        )
+        new Set([
+          ...(!isNone && score >= minScore && isCandidateAvailable(rawSelected)
+            ? [rawSelected]
+            : []),
+          ...(score >= minScore ? rawApprovedList : []),
+        ])
       );
 
       let chosenId: string | null = uniqueApprovedIds[0] || null;
@@ -8213,27 +8479,40 @@ ${candLines}`;
       }
 
       if (chosenId && score >= minScore && isCandidateAvailable(chosenId)) {
-        usedArchiveIds.add(chosenId);
-        const chosenRec = archiveById.get(chosenId);
-        if (chosenRec) {
-          clusterTracker.markUsed(chosenRec);
-          markMediaAsUsed(usedMediaKeys, {
-            id: chosenRec.id,
-            source: 'local',
-            filePath: chosenRec.filePath,
-            filename: chosenRec.filename,
-            cleanName: chosenRec.cleanName,
+        const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
+
+        if (runVisionGate && visionInvoker) {
+          // Defer final reservation until real pixel-level Vision verification passes!
+          // Build fallback queue: chosenId -> remaining approvedIds -> top remaining shortlist candidates (max 3 attempts)
+          const fallbackShortlistIds = item.candidates
+            .map((c) => c.id)
+            .filter((id) => !orderedApproved.includes(id) && isCandidateAvailable(id));
+          const candidateQueue = Array.from(
+            new Set([...orderedApproved, ...fallbackShortlistIds])
+          ).slice(0, 3);
+          batchTentativeIds.add(chosenId);
+          pendingVisionChecks.push({
+            item,
+            candidateQueue,
+            initialScore: score,
+            initialReason: reason || `AI Arşiv Küratörü ön seçimi (${score}/10).`,
+          });
+        } else {
+          const chosenRec = archiveById.get(chosenId);
+          if (chosenRec) {
+            reserveArchiveCandidate(chosenRec);
+          } else {
+            usedArchiveIds.add(chosenId);
+          }
+          decisions.set(scene.sceneId, {
+            sceneId: scene.sceneId,
+            orderNumber: scene.orderNumber,
+            selectedId: chosenId,
+            approvedIds: orderedApproved,
+            score,
+            reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
           });
         }
-        const orderedApproved = [chosenId, ...uniqueApprovedIds.filter((id) => id !== chosenId)];
-        decisions.set(scene.sceneId, {
-          sceneId: scene.sceneId,
-          orderNumber: scene.orderNumber,
-          selectedId: chosenId,
-          approvedIds: orderedApproved,
-          score,
-          reason: reason || `AI Arşiv Küratörü onayı (${score}/10).`,
-        });
       } else {
         const blockedByCluster = Boolean(
           !isNone && rawSelected && archiveById.get(rawSelected) && clusterTracker.isBlocked(archiveById.get(rawSelected)!)
@@ -8250,6 +8529,136 @@ ${candLines}`;
               ? 'Seçilen arşiv dosyası veya aynı görsel serisi projede başka bir sahnede zaten kullanıldı.'
               : `Arşiv adayları eşik puanı (${minScore}/10) geçemedi.`),
         });
+      }
+    }
+
+    // v5.2.15 Stage 2: Parallel bounded Vision eye-check gate for selected local images & video middle frames
+    if (runVisionGate && visionInvoker && pendingVisionChecks.length > 0) {
+      const chunkConcurrency = Math.max(1, Math.min(4, Math.round(visionConcurrency)));
+      for (let idx = 0; idx < pendingVisionChecks.length; idx += chunkConcurrency) {
+        if (checkCancelled()) {
+          cancelled = true;
+          break;
+        }
+        const slice = pendingVisionChecks.slice(idx, idx + chunkConcurrency);
+        const outcomes = await Promise.all(
+          slice.map(async (entry) => {
+            const { item, candidateQueue, initialScore, initialReason } = entry;
+            const { scene, candIdSet } = item;
+            const rejectedIds: string[] = [];
+            let lastRejectReason = '';
+
+            for (const candId of candidateQueue) {
+              if (checkCancelled()) {
+                return { entry, cancelled: true as const };
+              }
+              if (!isCandidateEligibleForScene(scene, candIdSet, candId)) {
+                continue;
+              }
+              const candRec = archiveById.get(candId);
+              if (!candRec) continue;
+
+              try {
+                const vRes = await verifySelectedArchiveMediaWithVision({
+                  scene,
+                  candidate: candRec,
+                  visionInvoker,
+                  projectContext: cleanProjectContext,
+                  eraAnchor: eraAnchor || scene.era,
+                  minScore: effectiveVisionMinScore,
+                  extractVideoFrame,
+                  signal,
+                });
+                if (vRes.modelUsed) lastModelUsed = vRes.modelUsed;
+                if (vRes.approved && vRes.score >= effectiveVisionMinScore) {
+                  return {
+                    entry,
+                    cancelled: false as const,
+                    approvedRec: candRec,
+                    visionScore: vRes.score,
+                    visionReason: vRes.reason,
+                    rejectedIds,
+                  };
+                }
+                rejectedIds.push(candId);
+                lastRejectReason = vRes.reason;
+              } catch (vErr) {
+                if (isAutopilotCancelledError(vErr) || checkCancelled()) {
+                  return { entry, cancelled: true as const };
+                }
+                if (isFlashApprovalRequiredError(vErr)) {
+                  throw vErr;
+                }
+                const errMsg = vErr instanceof Error ? vErr.message : String(vErr);
+                warnings.push(
+                  `Sahne #${scene.orderNumber} Vision göz kontrolü yanıt veremedi (${errMsg.slice(0, 100)}).`
+                );
+                // Preserve original text decision only if Vision threw transient error?
+                // Safer: reject and mark fallbackToKeyword: false so AI Studio / next fallback can decide cleanly, OR keep text pick if deepAudited.
+                if (candRec.deepAuditedAt && candRec.descriptionTr && initialScore >= minScore) {
+                  return {
+                    entry,
+                    cancelled: false as const,
+                    approvedRec: candRec,
+                    visionScore: initialScore,
+                    visionReason: `${initialReason} (Vision erişim hatası; deepAudited kayıt korundu)`,
+                    rejectedIds,
+                  };
+                }
+                rejectedIds.push(candId);
+                lastRejectReason = `Vision göz kontrolü hata verdi: ${errMsg.slice(0, 100)}`;
+              }
+            }
+
+            return {
+              entry,
+              cancelled: false as const,
+              approvedRec: null,
+              visionScore: 0,
+              visionReason:
+                lastRejectReason ||
+                `Vision göz kontrolü adayları reddetti (< ${effectiveVisionMinScore}/10) → NONE / YZ üretim kuyruğu.`,
+              rejectedIds,
+            };
+          })
+        );
+
+        for (const out of outcomes) {
+          if (out.cancelled) {
+            cancelled = true;
+            continue;
+          }
+          const { scene, candIdSet } = out.entry.item;
+          if (out.approvedRec && isCandidateEligibleForScene(scene, candIdSet, out.approvedRec.id)) {
+            reserveArchiveCandidate(out.approvedRec);
+            const remainingApproved = out.entry.candidateQueue.filter(
+              (id) => id !== out.approvedRec!.id && !out.rejectedIds.includes(id)
+            );
+            decisions.set(scene.sceneId, {
+              sceneId: scene.sceneId,
+              orderNumber: scene.orderNumber,
+              selectedId: out.approvedRec.id,
+              approvedIds: [out.approvedRec.id, ...remainingApproved],
+              score: out.visionScore,
+              reason: `Vision göz kontrolü onayı (${out.visionScore}/10): ${out.visionReason}`,
+              visionVerified: true,
+              visionScore: out.visionScore,
+              ...(out.rejectedIds.length > 0 ? { visionRejectedIds: out.rejectedIds } : {}),
+            });
+          } else {
+            decisions.set(scene.sceneId, {
+              sceneId: scene.sceneId,
+              orderNumber: scene.orderNumber,
+              selectedId: null,
+              approvedIds: [],
+              score: 0,
+              reason: `Vision göz kontrolü RED (${out.rejectedIds.length} aday elendi): ${out.visionReason}`,
+              visionVerified: true,
+              visionScore: 0,
+              visionRejectedIds: out.rejectedIds,
+            });
+          }
+        }
       }
     }
   };
@@ -8274,7 +8683,7 @@ ${candLines}`;
         expectJsonArray: true,
       });
       if (llmRes.modelUsed) lastModelUsed = llmRes.modelUsed;
-      applyParsedRows(items, llmRes.text || '[]');
+      await applyParsedRows(items, llmRes.text || '[]');
       if (checkCancelled()) {
         cancelled = true;
       }
@@ -21422,9 +21831,16 @@ KURALLAR:
         : undefined;
 
       const abortController = new AbortController();
-      res.on('close', () => {
-        if (!res.writableEnded) abortController.abort();
+      const abortOnDisconnect = () => {
+        if (!res.writableEnded && !abortController.signal.aborted) {
+          abortController.abort();
+        }
+      };
+      req.on('aborted', abortOnDisconnect);
+      req.on('close', () => {
+        if (req.destroyed && !res.writableEnded) abortOnDisconnect();
       });
+      res.on('close', abortOnDisconnect);
       const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
       const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(
         req,
@@ -21456,8 +21872,11 @@ KURALLAR:
         },
       });
 
-      res.json(result);
+      if (!res.writableEnded) {
+        res.json(result);
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       const msg =
         err instanceof Error ? err.message : 'Otonom medya tasnifi sırasında hata oluştu.';
       studioLogger.error('POST /api/media/auto-classify-intake', msg, err);
@@ -21735,22 +22154,54 @@ KURALLAR:
   // Strict project isolation: archive deletes NEVER touch `projects/<slug>/`!
   // =========================================================================
   const ARCHIVE_ROOT_DIR = path.dirname(LOCAL_LIBRARY_JSON);
+  const inFlightArchiveListPromises = new Map<string, Promise<Awaited<ReturnType<typeof listArchiveItems>>>>();
+
+  const attachRequestDisconnectAbort = (
+    req: Request,
+    res: Response,
+    abortController: AbortController
+  ): void => {
+    const triggerAbort = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    req.on('aborted', triggerAbort);
+    req.on('close', () => {
+      if (req.destroyed && !res.writableEnded) triggerAbort();
+    });
+    res.on('close', triggerAbort);
+  };
 
   app.get('/api/archive/items', async (req: Request, res: Response) => {
     try {
-      const data = await listArchiveItems({
-        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
-        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
-        filters: {
-          kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
-          quality: typeof req.query.quality === 'string' ? req.query.quality : undefined,
-          category: typeof req.query.category === 'string' ? req.query.category : undefined,
-          era: typeof req.query.era === 'string' ? req.query.era : undefined,
-          search: typeof req.query.search === 'string' ? req.query.search : undefined,
-        },
-      });
-      res.json(data);
+      const filters = {
+        kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
+        quality: typeof req.query.quality === 'string' ? req.query.quality : undefined,
+        category: typeof req.query.category === 'string' ? req.query.category : undefined,
+        era: typeof req.query.era === 'string' ? req.query.era : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+      };
+      const inFlightKey = JSON.stringify(filters);
+      let pending = inFlightArchiveListPromises.get(inFlightKey);
+      if (!pending) {
+        pending = listArchiveItems({
+          mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+          localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+          filters,
+        }).finally(() => {
+          if (inFlightArchiveListPromises.get(inFlightKey) === pending) {
+            inFlightArchiveListPromises.delete(inFlightKey);
+          }
+        });
+        inFlightArchiveListPromises.set(inFlightKey, pending);
+      }
+      const data = await pending;
+      if (!res.writableEnded) {
+        res.json(data);
+      }
     } catch (err) {
+      if (res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Medya arşivi listelenemedi.';
       console.error('[GET /api/archive/items] error:', msg);
       res.status(500).json({ error: msg });
@@ -21823,6 +22274,7 @@ KURALLAR:
         return;
       }
 
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.setHeader('Content-Length', String(fileSize));
       const stream = fs.createReadStream(found.absPath);
       stream.on('error', () => {
@@ -21840,6 +22292,65 @@ KURALLAR:
       res.status(500).json({ error: msg });
     }
   });
+
+  // v5.2.15-hotfix: Single-click 16:9 image replacement strictly inside media-library/ (never touches projects/)
+  app.post(
+    '/api/archive/items/:id/replace-file',
+    express.raw({
+      type: ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/octet-stream'],
+      limit: '40mb',
+    }),
+    async (req: Request, res: Response) => {
+      try {
+        const id = String(req.params.id || '').trim();
+        if (!id || id.includes('..') || id.includes('/') || id.includes('\\') || id.includes('\0')) {
+          res.status(400).json({ error: 'Geçersiz arşiv dosya ID.' });
+          return;
+        }
+
+        let fileBuffer: Buffer | null = null;
+        let originalFilename = '';
+        if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+          fileBuffer = req.body;
+          const rawHeaderName = String(req.headers['x-original-filename'] || '').trim();
+          try {
+            originalFilename = rawHeaderName ? decodeURIComponent(rawHeaderName) : '';
+          } catch {
+            originalFilename = rawHeaderName;
+          }
+        } else if (req.body && typeof req.body === 'object') {
+          const payload = req.body as { base64Data?: unknown; filename?: unknown };
+          const rawB64 = String(payload.base64Data || '').trim();
+          if (rawB64) {
+            const stripped = rawB64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
+            fileBuffer = Buffer.from(stripped, 'base64');
+          }
+          originalFilename = String(payload.filename || '').trim();
+        }
+
+        if (!fileBuffer || fileBuffer.length < 24) {
+          res.status(400).json({ error: 'Geçerli bir PNG/JPG/WebP görsel dosyası gönderilmedi.' });
+          return;
+        }
+
+        const result = await replaceArchiveItemFile({
+          id,
+          fileBuffer,
+          originalFilename,
+          mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+          localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        });
+        inFlightArchiveListPromises.clear();
+        res.json(result);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Arşiv görseli değiştirilemedi.';
+        console.error('[POST /api/archive/items/:id/replace-file] error:', msg);
+        const status =
+          msg.includes('bulunamadı') ? 404 : msg.includes('Geçersiz') || msg.includes('Desteklenmeyen') || msg.includes('bozuk') ? 400 : 500;
+        res.status(status).json({ error: msg });
+      }
+    }
+  );
 
   app.patch('/api/archive/items/:id', async (req: Request, res: Response) => {
     try {
@@ -21886,133 +22397,83 @@ KURALLAR:
     }
   });
 
-  // v5.0.5 + v5.2.9 — Clean Turkish archive naming & broken Qwen name cleanup shield
+  // v5.0.5 + v5.2.15 — Fast, abort-aware Clean Turkish archive naming & broken name cleanup shield
   // Priority: gemini-4-hydrogen -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4 -> deterministic 0-LLM fallback
   app.post('/api/archive/items/clean-names', async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    attachRequestDisconnectAbort(req, res, abortController);
     try {
       const body = (req.body || {}) as {
         ids?: unknown;
         onlySuggest?: unknown;
         renameDiskFile?: unknown;
         useLlm?: unknown;
+        maxItems?: unknown;
       };
       const onlySuggest = body.onlySuggest === true;
       const renameDiskFile = body.renameDiskFile !== false;
       const useLlm = body.useLlm !== false;
+      const rawMax = Number(body.maxItems);
+      const maxItems =
+        Number.isFinite(rawMax) && rawMax > 0 ? Math.max(1, Math.min(25, Math.floor(rawMax))) : 25;
 
       const requestedIds: string[] = Array.isArray(body.ids)
         ? body.ids
             .map((v) => String(v || '').trim())
-            .filter((v) => v.length > 0 && !v.includes('..') && !v.includes('/') && !v.includes('\\') && !v.includes('\0'))
+            .filter(
+              (v) =>
+                v.length > 0 &&
+                !v.includes('..') &&
+                !v.includes('/') &&
+                !v.includes('\\') &&
+                !v.includes('\0')
+            )
         : [];
-
-      const listed = await listArchiveItems({
-        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
-        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
-      });
-
-      const targetItems =
-        requestedIds.length > 0
-          ? listed.items.filter((it) => requestedIds.includes(it.id))
-          : listed.items.filter((it) => it.hasBadName).slice(0, 25);
-
-      if (targetItems.length === 0) {
-        res.json({
-          ok: true,
-          modelUsed: '',
-          usedLlm: false,
-          cleanedCount: 0,
-          suggestions: [],
-          updatedItems: [],
-          errors: [],
-        });
-        return;
-      }
-
-      // Collect existing sibling filenames per folder for collision-safe slug preview
-      const folderSiblings = new Map<string, string[]>();
-      for (const it of listed.items) {
-        const dir = path.dirname(it.relPath);
-        const arr = folderSiblings.get(dir) || [];
-        arr.push(it.filename);
-        folderSiblings.set(dir, arr);
-      }
-
-      const abortController = new AbortController();
-      res.on('close', () => {
-        if (!res.writableEnded) abortController.abort();
-      });
 
       const invokers = useLlm
         ? await buildStrictMediaIntakeInvokers(req, abortController.signal)
         : undefined;
-      const cleaned = await cleanArchiveItemNamesWithLlm({
-        items: targetItems.map((it) => ({
-          id: it.id,
-          filename: it.filename,
-          titleTr: it.titleTr,
-          category: it.category,
-          era: it.era,
-          tagsTr: it.tagsTr,
-          tagsEn: it.tagsEn,
-          relPath: it.relPath,
-          existingFilenames: (folderSiblings.get(path.dirname(it.relPath)) || []).filter(
-            (name) => name.toLowerCase() !== it.filename.toLowerCase()
-          ),
-        })),
+
+      const cleaned = await cleanArchiveNames({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        ids: requestedIds.length > 0 ? requestedIds : undefined,
+        onlyBadNames: requestedIds.length === 0,
+        maxItems,
+        apply: !onlySuggest,
+        renameDiskFile,
         llmInvoker: invokers?.llmInvoker,
         parseJsonArray: parseJsonArrayFromLlmResponse,
         signal: abortController.signal,
       });
 
-      if (onlySuggest) {
+      if (cleaned.errors.length > 0) {
+        studioLogger.warn(
+          'POST /api/archive/items/clean-names',
+          `${cleaned.errors.length} arşiv öğesi yeniden adlandırılamadı: ${cleaned.errors
+            .slice(0, 3)
+            .map((e) => `${e.id}: ${e.errorDetail}`)
+            .join(' | ')}`
+        );
+      }
+
+      if (!res.writableEnded) {
         res.json({
           ok: true,
           modelUsed: cleaned.modelUsed,
           usedLlm: cleaned.usedLlm,
-          cleanedCount: 0,
+          cleanedCount: cleaned.appliedCount,
+          appliedCount: cleaned.appliedCount,
+          remainingBadNamesCount: cleaned.remainingBadNamesCount,
+          ...(cleaned.aborted ? { aborted: true } : {}),
           suggestions: cleaned.suggestions,
-          updatedItems: [],
-          errors: [],
+          updatedItems: cleaned.applied,
+          results: cleaned.results,
+          errors: cleaned.errors,
         });
-        return;
       }
-
-      const updatedItems = [];
-      const errors: Array<{ id: string; reason: string }> = [];
-      for (const sug of cleaned.suggestions) {
-        try {
-          const renamed = await renameArchiveItem({
-            id: sug.id,
-            input: {
-              titleTr: sug.titleTr,
-              category: sug.category,
-              era: sug.era,
-              tagsTr: sug.tagsTr,
-              renameDiskFile,
-            },
-            mediaLibraryRoot: ARCHIVE_ROOT_DIR,
-            localLibraryJsonPath: LOCAL_LIBRARY_JSON,
-          });
-          updatedItems.push(renamed.item);
-        } catch (renameErr) {
-          errors.push({
-            id: sug.id,
-            reason: renameErr instanceof Error ? renameErr.message : 'Yeniden adlandırılamadı.',
-          });
-        }
-      }
-
-      res.json({
-        ok: true,
-        modelUsed: cleaned.modelUsed,
-        usedLlm: cleaned.usedLlm,
-        cleanedCount: updatedItems.length,
-        suggestions: cleaned.suggestions,
-        updatedItems,
-        errors,
-      });
     } catch (err) {
+      if (abortController.signal.aborted || res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Arşiv isim temizleme başarısız oldu.';
       console.error('[POST /api/archive/items/clean-names] error:', msg);
       res.status(500).json({ error: msg });
@@ -22050,6 +22511,7 @@ KURALLAR:
         localLibraryJsonPath: LOCAL_LIBRARY_JSON,
         ...(ids && ids.length > 0 ? { ids } : {}),
         ...(typeof body.onlyImages === 'boolean' ? { onlyImages: body.onlyImages } : {}),
+        onlyNon16By9: true,
       });
       res.json(result);
     } catch (err) {
@@ -22063,9 +22525,7 @@ KURALLAR:
   // NEVER auto-deletes any file; caches fingerprints atomically in `media-library/visual_fingerprints.cache.json`.
   app.post('/api/archive/items/scan-visual-duplicates', async (req: Request, res: Response) => {
     const abortController = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) abortController.abort();
-    });
+    attachRequestDisconnectAbort(req, res, abortController);
     try {
       const body = (req.body || {}) as { maxItems?: unknown; forceRescan?: unknown };
       const rawMax = Number(body.maxItems);
@@ -22126,9 +22586,7 @@ KURALLAR:
   // LLM route: gemini-4-hydrogen (55s fast timeout) -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4
   app.post('/api/archive/items/deep-audit', async (req: Request, res: Response) => {
     const abortController = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) abortController.abort();
-    });
+    attachRequestDisconnectAbort(req, res, abortController);
     try {
       const body = (req.body || {}) as {
         category?: unknown;
@@ -23095,6 +23553,8 @@ KURALLAR:
           usedMediaKeys,
           clusterTracker: archiveClusterTracker,
           llmInvoker: curatorLlmInvoker,
+          visionInvoker: curatorLlmInvoker,
+          verifyWithVision: true,
           projectContext,
           curatorMode: 'primary',
           batchSize: 3,
@@ -24309,6 +24769,8 @@ KURALLAR:
           usedMediaKeys: multiClipUsedMediaKeys,
           clusterTracker: multiClipClusterTracker,
           llmInvoker: curatorLlmInvoker,
+          visionInvoker: curatorLlmInvoker,
+          verifyWithVision: true,
           projectContext,
           curatorMode: 'multi_clip',
           batchSize: 3,
@@ -25121,6 +25583,8 @@ KURALLAR:
           usedMediaKeys: missingAiUsedMediaKeys,
           clusterTracker: missingAiClusterTracker,
           llmInvoker: curatorLlmInvoker,
+          visionInvoker: curatorLlmInvoker,
+          verifyWithVision: true,
           projectContext,
           curatorMode: 'primary',
           batchSize: 3,

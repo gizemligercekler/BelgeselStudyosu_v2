@@ -1,4 +1,4 @@
-# 03 — MEDYA KÜRATÖRÜ & OLASILIKSAL ELEME MATRİSİ (v5.2.8)
+# 03 — MEDYA KÜRATÖRÜ & OLASILIKSAL ELEME MATRİSİ (v5.2.15)
 
 TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (eşleşme olasılığı `< 0.78` veya en ufak şüphede stoğu zorlama, doğrudan `ai_image` üretilsin):
 1. **SIFIR DUBLE MEDYA:** Aynı dosya ID, URL veya tekrarlayan açı iki kez seçilemez.
@@ -30,5 +30,10 @@ TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (eşleşme olasılığı
      10) *Hazreti İsa ve İlk Hristiyanlık* (havariler, antik Kudüs, erken kilise — İslam/İbrahim kıssalarına karıştırılmaz).
    - **Antik Medeniyetler & Mitoloji (11–16):** *Göbeklitepe/Taş Tepeler* (T-sütunlar, yılan/akrep/akbaba/tilki), *Sümer/Babil/Asur* (ziggurat, lamassu, İştar Kapısı, Gılgamış), *Kenan/Ugarit/Baal/Molok/Aşera*, *Antik Mısır* (piramit, hiyeroglif, firavun, Nil), *Antik Yunan/Roma/Pers* (mermer sütun, lejyon, Persepolis), *Türk/Selçuklu/Osmanlı/İslam Mimarisi* (kervansaray, medrese, cami, Göktürk) birbirine ASLA karıştırılmaz.
    - **Yazıt, Bilim, Harita & Modern Çağ (17–20):** *Antik El Yazmaları* (Kumran parşömenleri, kil tablet, papirüs, tezhip), *Evrim/Fosil/Doğa Tarihi* (Arkeopteriks, jeolojik katman, müze fosili), *Astronomi/Kozmoloji* (yıldız haritası, tutulma, uzay) ve *Tarihsel Haritalar / Modern Çağ Toplulukları* (*Bohemian Grove* vb. modern takım elbiseli gizem/siyaset toplantıları → `Modern Çağ`, `Insan_ve_Portre`).
+9. **GERÇEK PİKSEL VISION GÖZ KONTROLÜ & ZENGİN `descriptionTr` ZORUNLULUĞU (`v5.2.15`):**
+   - **Kör Başlık Seçimi Yasağı:** Yerel arşiv küratörü yalnızca `titleTr`, `category`, `era`, `tagsTr` metinlerine güvenip kör seçim yapamaz; ilk kısa liste aşamasında her adayın 1–2 cümlelik somut görsel tasvirini (**`descriptionTr`**: ana nesneler, figür/kıyafetler, mimari, ışık, gece/gündüz, atmosfer) zorunlu olarak değerlendirir.
+   - **2. Kademe Gerçek Göz Onay Kapısı (`verifySelectedArchiveMediaWithVision`):** Seçilen her yerel **resim** (doğrudan `inlineData`) ve her yerel **video** (orta karesi `extractVideoMiddleFrameToBase64` ile çıkarılıp `os.tmpdir()`'da temizlenerek `inlineData`) gerçek Vision göz kontrolünden geçirilir (`gemini-4-hydrogen` → `gemini-3.8-flash` → `Colab qwen4`).
+   - **Kesin Vision Red & Yedek Kuralı:** Gerçek karede **modern anakronizm** (kol saati, telefon, asfalt, modern giysi/elektrik direği, beton), **yanlış din/kültür sembolü**, **İngilizce yazı/filigran** veya **mecaz/alakasız konu tuzağı** saptanırsa ya da Vision onay skoru `< 7/10` (`approved: false`) olursa aday KESİN RED edilir; kısa listedeki bir sonraki temiz adaya geçilir, uygun alternatif yoksa sahne temizce `"selectedId": "NONE"` (AI Studio üretim kuyruğu) olarak bırakılır.
+
 
 

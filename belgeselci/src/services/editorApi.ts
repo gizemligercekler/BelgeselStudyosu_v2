@@ -12,6 +12,7 @@ import {
   ArchivePatchInput,
   ArchiveRenameInput,
   ArchiveRenameResponse,
+  ArchiveReplaceFileResponse,
   ArchiveVisualDuplicateScanResponse,
   AtmosphereFxMode,
   BrandMusicTrackInfo,
@@ -2920,7 +2921,9 @@ export interface AutoClassifyMediaIntakeResponse {
   details: AutoClassifyMediaIntakeDetail[];
 }
 
-export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeResponse> {
+export async function fetchPendingMediaIntake(
+  signal?: AbortSignal
+): Promise<PendingMediaIntakeResponse> {
   const result = await runSingleFetch<PendingMediaIntakeResponse>(
     '/api/media/pending-intake',
     {
@@ -2931,7 +2934,8 @@ export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeRespo
         Pragma: 'no-cache',
       },
     },
-    'Bekleyen medya intake taraması'
+    'Bekleyen medya intake taraması',
+    signal
   );
   if (!result.ok) {
     throw new Error(result.errorMessage);
@@ -5614,6 +5618,34 @@ export async function renameArchiveItemApi(
       body: JSON.stringify(payload),
     },
     'Arşiv Öğesi Yeniden Adlandırma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function replaceArchiveItemFileApi(
+  itemId: string,
+  file: File,
+  signal?: AbortSignal
+): Promise<ArchiveReplaceFileResponse> {
+  const mime =
+    file.type && /^image\/(png|jpeg|jpg|webp)$/i.test(file.type)
+      ? file.type
+      : 'application/octet-stream';
+  const result = await runSingleFetch<ArchiveReplaceFileResponse>(
+    `/api/archive/items/${encodeURIComponent(itemId)}/replace-file`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': mime,
+        'x-original-filename': encodeURIComponent(file.name || 'replaced_image.png'),
+      },
+      body: file,
+    },
+    'Arşiv 16:9 Görsel Değiştirme',
     signal
   );
   if (!result.ok) {
