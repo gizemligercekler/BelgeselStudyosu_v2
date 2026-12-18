@@ -220,6 +220,7 @@ import {
 import {
   deduplicateArchiveItems,
   deleteArchiveItems,
+  dismissArchiveVisualPairs,
   exportAllProjectsMediaToArchive,
   exportApprovedProjectMediaToArchive,
   exportArchiveItemsCopyPack,
@@ -22087,6 +22088,37 @@ KURALLAR:
       const msg = err instanceof Error ? err.message : 'Algısal görsel/video ikiz taraması başarısız oldu.';
       console.error('[POST /api/archive/items/scan-visual-duplicates] error:', msg);
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.14 — Permanently dismiss a visual twin pair/group (`dismissedPairs` in visual_fingerprints.cache.json)
+  app.post('/api/archive/items/dismiss-visual-pair', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { itemIds?: unknown; relPaths?: unknown };
+      const itemIds = Array.isArray(body.itemIds)
+        ? body.itemIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      const relPaths = Array.isArray(body.relPaths)
+        ? body.relPaths.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        : [];
+      if (itemIds.length + relPaths.length < 2) {
+        res
+          .status(400)
+          .json({ error: 'İkiz çifti ayırmak için en az 2 arşiv öğesi (itemIds veya relPaths) gereklidir.' });
+        return;
+      }
+      const result = await dismissArchiveVisualPairs({
+        itemIds,
+        relPaths,
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'İkiz çifti ayırma işlemi başarısız oldu.';
+      const status = msg.includes('en az 2 geçerli arşiv öğesi') ? 400 : 500;
+      console.error('[POST /api/archive/items/dismiss-visual-pair] error:', msg);
+      res.status(status).json({ error: msg });
     }
   });
 

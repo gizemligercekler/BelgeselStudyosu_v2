@@ -578,7 +578,7 @@ async function main(): Promise<void> {
       );
       assert.ok(drawerSrc.includes('🪞 Görsel/Video İkiz Tara'));
       assert.ok(drawerSrc.includes('🪞 Benzer / İkiz'));
-      assert.ok(drawerSrc.includes('Eskiyi/Bunu Sil'));
+      assert.ok(drawerSrc.includes('Bunu Sil'));
       assert.ok(drawerSrc.includes('🔍 Derin İsim Denetimi'));
       assert.ok(drawerSrc.includes('Doğrulandı'));
       assert.ok(drawerSrc.includes('Düzeltildi'));

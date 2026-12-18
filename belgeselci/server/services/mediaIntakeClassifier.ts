@@ -341,6 +341,7 @@ export const APPROVED_ARCHIVE_ERAS_TR: readonly ApprovedTaxonomyEntry[] = [
   { id: 'demir_cagi', label: 'Demir Çağı' },
   { id: 'antik_cag', label: 'Antik Çağ' },
   { id: 'orta_cag', label: 'Orta Çağ' },
+  { id: 'islam_tarihi', label: 'İslam Tarihi' },
   { id: 'yakin_cag', label: 'Yakın Çağ' },
   { id: 'modern_cag', label: 'Modern Çağ' },
   { id: 'doga_atmosfer', label: 'Doğa / Zamansız' },
@@ -508,7 +509,32 @@ export interface IconographyRule {
 }
 
 export const ICONOGRAPHY_RULES: readonly IconographyRule[] = [
-  // --- İbrahimi Kıssalar & Dinler Tarihi (1-10) ---
+  // --- İbrahimi Kıssalar & Dinler Tarihi (1-11) ---
+  {
+    id: 'mirac_burak_ascension',
+    canonicalTitleTr: 'Miraç ve Burak',
+    canonicalFullNameTr: "Miraç ve Burak (Kubbetü's-Sahra Üzerinde Kanatlı Beyaz Binek ve Nur Temsili)",
+    suggestedSlug: 'mirac_ve_burak_kubbetus_sahra',
+    category: 'Dinler_Tarihi',
+    era: 'İslam Tarihi',
+    tagsTr: ['miraç', 'burak', 'isra ve miraç', 'kubbetüs-sahra', 'islam tarihi', 'nur', 'ışık', 'peygamber temsili'],
+    tagsEn: ['miraj', 'isra and miraj', 'al buraq', 'dome of the rock', 'islamic history', 'winged white steed', 'sacred light'],
+    visualSignatureTr:
+      "Kubbetü's-Sahra (Kudüs) üzerinde kanatlı beyaz binek (Burak) ve yüzü/başı nur veya parlak Işık ile kaplı saygın peygamber temsili (Miraç). Doğru Türkçe imla 'Işık'tır (ASLA 'Isık' değil); ASLA 'fantastik sanat' veya 'mitoloji' olarak etiketlenmez.",
+    allowedDomainsTr: 'Yalnızca İslam tarihi, İsra ve Miraç ile doğrudan ilgili dini bağlamlar.',
+    curatorGuardTr:
+      "Kategori kesinlikle Dinler_Tarihi, dönem İslam Tarihi olarak atanır; doğru Türkçe 'Işık' imlası korunur ve ASLA 'fantastik sanat' veya 'mitoloji' etiketi basılmaz. İslam tarihi dışındaki (antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb.) belgesellere sızması KESİNLİKLE engellenir.",
+    qaRuleTr:
+      "Kubbetü's-Sahra üzerinde kanatlı beyaz binek (Burak) ve yüzü/başı nur/Işık kaplı saygın peygamber temsili Miraç ikonografisidir ('fantastik sanat'/'mitoloji' sayılmaz). İslam tarihi dışındaki bir belgeselde görünüyorsa kesin critical (iconography) olarak işaretle.",
+    qaAnachronismExemption: false,
+    strictTitleOverride: true,
+    matchPatterns: [
+      /isra\s+ve\s+mira[çc]|mira[çc]\s+(?:gecesi|mucizesi|yolculu[ğg]u|hadisesi|ve\s+burak|tasviri|sahnesi)|(?:^|[\s_-])mira[çc](?:[\s_-]|$)|al[-\s]?buraq/i,
+      /\bburak\b[\s\S]{0,80}(?:mira[çc]|miraj|kanat|binek|kubbet|kud[üu]s|nur|i[şs][ıi]k|ışık|peygamber|g[öo]k|islam)/i,
+      /(?:kubbet[üu]'?s[-\s]?sahra|dome\s+of\s+the\s+rock)[\s\S]{0,90}(?:burak|buraq|mira[çc]|miraj|kanatl[ıi]|winged|beyaz\s+(?:binek|at)|white\s+(?:steed|horse|mount)|nur|i[şs][ıi]k|ışık|peygamber|prophet)/i,
+      /(?:kanatl[ıi]\s+beyaz\s+(?:binek|at)|winged\s+white\s+(?:steed|horse|mount))[\s\S]{0,90}(?:kubbet|kud[üu]s|jerusalem|dome\s+of\s+the\s+rock|nur|i[şs][ıi]k|ışık|light|mira[çc]|burak|peygamber|islam)/i,
+    ],
+  },
   {
     id: 'islamic_prophet_halo_back',
     canonicalTitleTr: 'Hazreti Muhammed',
@@ -978,6 +1004,7 @@ export function normalizeApprovedArchiveEra(raw?: string): string {
   if (/tunc|bronz|kenan|ugarit|hitit|sumer|babil|akad|ibrahim|musa|yusuf|baal/.test(slug)) return 'Tunç Çağı';
   if (/demir|asur|fenike|urartu|frig|lidya|pers|suleyman|belkis|yunus/.test(slug)) return 'Demir Çağı';
   if (/antik|roma|yunan|hellen|misir|klasik|isa|kumran/.test(slug)) return 'Antik Çağ';
+  if (/islam_tarihi|mirac|burak|isra|kubbetus_sahra/.test(slug)) return 'İslam Tarihi';
   if (/orta_cag|bizans|selcuklu|osmanli|endulus|medieval|muhammed|islam/.test(slug)) return 'Orta Çağ';
   if (/yakin_cag|sanayi|19_yy|18_yy/.test(slug)) return 'Yakın Çağ';
   if (/doga|atmosfer|zamansiz|manzara|firtina|deniz|astronomi|uzay/.test(slug)) return 'Doğa / Zamansız';

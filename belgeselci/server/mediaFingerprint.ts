@@ -692,6 +692,88 @@ export function computeDHashFromGray9x8(pixels: Uint8Array | Buffer): string | n
 }
 
 /**
+ * v5.2.13: Computes a 64-bit vertical difference hash (`vDHash`, top -> bottom)
+ * from an 8x9 (72-byte) 8-bit grayscale frame.
+ *
+ * False-positive shield mirrors `computeDHashFromGray9x8`:
+ *  - Rejects low-contrast frames (`stdDev < DHASH_MIN_GRAY_STDDEV`).
+ *  - Rejects near-monotonic vertical ramps (`onesCount < 4` or `> 60`).
+ */
+export function computeVerticalDHashFromGray8x9(gray8x9: Uint8Array | Buffer): string | null {
+  if (!gray8x9 || gray8x9.length < 72) return null;
+
+  let sum = 0;
+  for (let i = 0; i < 72; i += 1) {
+    sum += gray8x9[i];
+  }
+  const mean = sum / 72;
+
+  let varianceSum = 0;
+  for (let i = 0; i < 72; i += 1) {
+    const diff = gray8x9[i] - mean;
+    varianceSum += diff * diff;
+  }
+  const stdDev = Math.sqrt(varianceSum / 72);
+  if (!Number.isFinite(stdDev) || stdDev < DHASH_MIN_GRAY_STDDEV) {
+    return null;
+  }
+
+  let hash = 0n;
+  let onesCount = 0;
+  for (let row = 0; row < 8; row += 1) {
+    const topOffset = row * 8;
+    const bottomOffset = (row + 1) * 8;
+    for (let col = 0; col < 8; col += 1) {
+      const bit = gray8x9[topOffset + col] > gray8x9[bottomOffset + col] ? 1n : 0n;
+      hash = (hash << 1n) | bit;
+      if (bit === 1n) onesCount += 1;
+    }
+  }
+
+  if (onesCount < DHASH_MIN_ACTIVE_BITS || onesCount > 64 - DHASH_MIN_ACTIVE_BITS) {
+    return null;
+  }
+
+  return hash.toString(16).padStart(16, '0');
+}
+
+const RGB8X8_BYTE_LEN = 8 * 8 * 3; // 192 bytes
+const RGB8X8_HEX_RE = /^[0-9a-f]{384}$/i;
+
+function coerceRgb8x8Bytes(input: Uint8Array | Buffer | string | null | undefined): Uint8Array | null {
+  if (!input) return null;
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!RGB8X8_HEX_RE.test(trimmed)) return null;
+    return Buffer.from(trimmed, 'hex');
+  }
+  if (input instanceof Uint8Array) {
+    return input.length >= RGB8X8_BYTE_LEN ? input : null;
+  }
+  return null;
+}
+
+/**
+ * v5.2.13: Computes Mean Absolute Difference (0..255) between two 8x8 RGB color grids
+ * (192 bytes each, accepted as `Uint8Array`/`Buffer` or 384-char hex string).
+ * Returns `255` when either input is missing or invalid.
+ */
+export function computeRgbMeanAbsDiff(
+  rgbA: Uint8Array | Buffer | string | null | undefined,
+  rgbB: Uint8Array | Buffer | string | null | undefined
+): number {
+  const bytesA = coerceRgb8x8Bytes(rgbA);
+  const bytesB = coerceRgb8x8Bytes(rgbB);
+  if (!bytesA || !bytesB) return 255;
+
+  let diffSum = 0;
+  for (let i = 0; i < RGB8X8_BYTE_LEN; i += 1) {
+    diffSum += Math.abs(bytesA[i] - bytesB[i]);
+  }
+  return Number((diffSum / RGB8X8_BYTE_LEN).toFixed(2));
+}
+
+/**
  * Computes the Hamming distance (0..64) between two 16-char hex 64-bit dHash strings.
  * Returns `64` if either hash is invalid.
  */

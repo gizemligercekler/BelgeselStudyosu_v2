@@ -1608,8 +1608,10 @@ export interface ArchiveListStats {
   unifiedSimilarCount?: number;
   unifiedSimilarGroups?: number;
   visualFingerprintsCached?: number;
+  unscannedVisualCount?: number;
   deepAuditedCount?: number;
   deepUnauditedCount?: number;
+  unauditedDeepCount?: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -1672,9 +1674,17 @@ export interface ArchiveCleanNamesResponse {
 export interface ArchiveDeleteResult {
   ok: boolean;
   deletedCount: number;
+  movedToRecycleBinCount?: number;
   deletedIds: string[];
   deletedRelPaths: string[];
   rejected: Array<{ target: string; reason: string }>;
+}
+
+export interface ArchiveDismissVisualPairResult {
+  ok: boolean;
+  addedPairCount?: number;
+  dismissedPairCount: number;
+  resolvedRelPaths?: string[];
 }
 
 export interface ArchiveDeduplicateResult {

@@ -4,6 +4,7 @@ import {
   ArchiveCopyPackResult,
   ArchiveDeduplicateResult,
   ArchiveDeleteResult,
+  ArchiveDismissVisualPairResult,
   ArchiveExportAllProjectsResult,
   ArchiveExportApprovedResult,
   ArchiveListResponse,
@@ -5792,6 +5793,33 @@ export async function scanVisualDuplicatesApi(
       }),
     },
     'Algısal Görsel/Video İkiz Taraması',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function dismissVisualPairApi(
+  payload: { itemIds?: string[]; relPaths?: string[] },
+  signal?: AbortSignal
+): Promise<ArchiveDismissVisualPairResult> {
+  const result = await runSingleFetch<ArchiveDismissVisualPairResult>(
+    '/api/archive/items/dismiss-visual-pair',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(Array.isArray(payload.itemIds) && payload.itemIds.length > 0
+          ? { itemIds: payload.itemIds }
+          : {}),
+        ...(Array.isArray(payload.relPaths) && payload.relPaths.length > 0
+          ? { relPaths: payload.relPaths }
+          : {}),
+      }),
+    },
+    'İkiz Çiftini Ayrı Tutma',
     signal
   );
   if (!result.ok) {

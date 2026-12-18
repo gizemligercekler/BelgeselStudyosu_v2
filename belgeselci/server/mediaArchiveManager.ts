@@ -8,9 +8,11 @@
  *  - Deleting from the archive ONLY ever unlinks files strictly confined inside `mediaLibraryRoot`
  *    (strict lexical + realpath symlink root-jail; path traversal and `projects/` are unconditionally blocked).
  */
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { writeJsonFileAtomic } from './timelineIo.ts';
 import {
@@ -35,6 +37,8 @@ import {
 } from './services/mediaIntakeClassifier.ts';
 import {
   computeVisualSimilarityGroups,
+  dismissVisualSimilarityPairs,
+  isVisualFingerprintEntryFresh,
   readVisualFingerprintCacheSync,
   scanVisualDuplicatesInArchive,
   ScanVisualDuplicatesResult,
@@ -220,8 +224,10 @@ export interface ArchiveListStats {
   unifiedSimilarCount: number;
   unifiedSimilarGroups: number;
   visualFingerprintsCached: number;
+  unscannedVisualCount: number;
   deepAuditedCount: number;
   deepUnauditedCount: number;
+  unauditedDeepCount: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -279,6 +285,7 @@ export interface ArchiveRenameResult {
 export interface ArchiveDeleteResult {
   ok: boolean;
   deletedCount: number;
+  movedToRecycleBinCount?: number;
   deletedIds: string[];
   deletedRelPaths: string[];
   rejected: Array<{ target: string; reason: string }>;
@@ -824,7 +831,8 @@ export async function listArchiveItems(options: {
       height: it.height,
       durationSec: it.durationSec,
     })),
-    visualCacheDoc.entries
+    visualCacheDoc.entries,
+    visualCacheDoc.dismissedPairs
   );
   for (const it of managedItems) {
     const ann = visualSim.annotationsByRelPath[it.relPath.toLowerCase()];
@@ -843,6 +851,16 @@ export async function listArchiveItems(options: {
     (i) => i.isDuplicate || Boolean(i.visualSimilarGroupId)
   ).length;
   const deepAuditedCount = managedItems.filter((i) => Boolean(i.deepAuditedAt)).length;
+  const unauditedDeepCount = Math.max(0, managedItems.length - deepAuditedCount);
+  const freshVisualFingerprintsCount = managedItems.filter((i) =>
+    isVisualFingerprintEntryFresh(
+      visualCacheDoc.entries[i.relPath.toLowerCase()],
+      i.sizeBytes,
+      Math.round(i.mtimeMs),
+      i.mediaKind
+    )
+  ).length;
+  const unscannedVisualCount = Math.max(0, managedItems.length - freshVisualFingerprintsCount);
   const stats: ArchiveListStats = {
     total: managedItems.length,
     images: managedItems.filter((i) => i.mediaKind === 'image').length,
@@ -859,9 +877,11 @@ export async function listArchiveItems(options: {
     visualSimilarGroups: visualSim.groups.length,
     unifiedSimilarCount,
     unifiedSimilarGroups: duplicateGroups + visualSim.groups.length,
-    visualFingerprintsCached: Object.keys(visualCacheDoc.entries).length,
+    visualFingerprintsCached: freshVisualFingerprintsCount,
+    unscannedVisualCount,
     deepAuditedCount,
-    deepUnauditedCount: Math.max(0, managedItems.length - deepAuditedCount),
+    deepUnauditedCount: unauditedDeepCount,
+    unauditedDeepCount,
     untagged: managedItems.filter((i) => i.qualityFlags.includes('untagged')).length,
     badNames: managedItems.filter((i) => i.hasBadName).length,
     totalSizeBytes: managedItems.reduce((sum, i) => sum + i.sizeBytes, 0),
@@ -1294,15 +1314,108 @@ export async function renameArchiveItem(options: {
   };
 }
 
+function isPathInsideOsTmpDir(targetAbsPath: string, platform: NodeJS.Platform = process.platform): boolean {
+  try {
+    const tmpBase = (() => {
+      const rawTmp = path.resolve(os.tmpdir());
+      try {
+        return fs.realpathSync(rawTmp);
+      } catch {
+        return rawTmp;
+      }
+    })();
+    const candidateReal = (() => {
+      const resolved = path.resolve(targetAbsPath);
+      try {
+        return fs.realpathSync(resolved);
+      } catch {
+        return resolved;
+      }
+    })();
+    const normTmp = platform === 'win32' ? tmpBase.toLowerCase() : tmpBase;
+    const normCand = platform === 'win32' ? candidateReal.toLowerCase() : candidateReal;
+    const prefix = normTmp.endsWith(path.sep) ? normTmp : `${normTmp}${path.sep}`;
+    return normCand === normTmp || normCand.startsWith(prefix);
+  } catch {
+    return false;
+  }
+}
+
+function sendFileToWindowsRecycleBin(targetAbsPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const psScript =
+      "Add-Type -AssemblyName Microsoft.VisualBasic; " +
+      "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(" +
+      "$env:BELGESELCI_TRASH_PATH, " +
+      "[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, " +
+      "[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)";
+
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        env: { ...process.env, BELGESELCI_TRASH_PATH: targetAbsPath },
+        windowsHide: true,
+        timeout: 15_000,
+        maxBuffer: 512 * 1024,
+      },
+      (err, _stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr ? String(stderr).trim() : err.message));
+          return;
+        }
+        resolve();
+      }
+    );
+  });
+}
+
+/**
+ * v5.2.14: Windows Recycle Bin deletion shield for verified archive files.
+ * - On Windows (`win32`), for real archive files outside `os.tmpdir()` (and when `permanentDelete` is false),
+ *   moves the file to Windows Recycle Bin via `Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile`
+ *   (path passed via environment variable with `shell: false` -> zero command injection risk).
+ * - Outside Windows, inside `os.tmpdir()`, or if Recycle Bin fails, safely falls back to `fs.promises.unlink`.
+ */
+export async function moveArchiveFileToTrashOrDelete(
+  absPath: string,
+  options?: {
+    permanentDelete?: boolean;
+    platform?: NodeJS.Platform;
+    recycleBinInvoker?: (targetAbsPath: string) => Promise<void>;
+  }
+): Promise<{ recycleBin: boolean }> {
+  const platform = options?.platform ?? process.platform;
+  const shouldUseRecycleBin =
+    platform === 'win32' && !options?.permanentDelete && !isPathInsideOsTmpDir(absPath, platform);
+
+  if (shouldUseRecycleBin) {
+    try {
+      const invoker = options?.recycleBinInvoker ?? sendFileToWindowsRecycleBin;
+      await invoker(absPath);
+      if (!fs.existsSync(absPath)) {
+        return { recycleBin: true };
+      }
+    } catch {
+      // Safe fallback to direct unlink below
+    }
+  }
+
+  await fsp.unlink(absPath);
+  return { recycleBin: false };
+}
+
 /**
  * Safely deletes one or more files STRICTLY inside `media-library/`.
  * Unconditionally blocks path traversal, symlink escapes, and any `projects/` path.
+ * Uses Windows Recycle Bin for real local archive deletions on `win32` (with safe unlink fallback).
  */
 export async function deleteArchiveItems(options: {
   ids?: string[];
   relPaths?: string[];
   mediaLibraryRoot: string;
   localLibraryJsonPath: string;
+  permanentDelete?: boolean;
 }): Promise<ArchiveDeleteResult> {
   const rootReal = getRealRoot(options.mediaLibraryRoot);
   const { rawDoc, items } = readLocalLibraryDoc(options.localLibraryJsonPath);
@@ -1315,6 +1428,7 @@ export async function deleteArchiveItems(options: {
   const deletedIds: string[] = [];
   const deletedRelPaths: string[] = [];
   const rejected: Array<{ target: string; reason: string }> = [];
+  let movedToRecycleBinCount = 0;
 
   const byId = new Map<string, ArchiveLibraryRecord>();
   for (const it of items) {
@@ -1346,7 +1460,12 @@ export async function deleteArchiveItems(options: {
       rejected.push({ target: label, reason: 'Yalnızca normal arşiv dosyaları silinebilir.' });
       return;
     }
-    await fsp.unlink(check.absPath);
+    const delRes = await moveArchiveFileToTrashOrDelete(check.absPath, {
+      permanentDelete: options.permanentDelete,
+    });
+    if (delRes.recycleBin) {
+      movedToRecycleBinCount += 1;
+    }
     removedRelSet.add(check.relPath.toLowerCase());
     if (itemId) {
       removedIdSet.add(itemId);
@@ -1396,6 +1515,7 @@ export async function deleteArchiveItems(options: {
   return {
     ok: deletedRelPaths.length > 0 && rejected.length === 0,
     deletedCount: deletedRelPaths.length,
+    movedToRecycleBinCount,
     deletedIds,
     deletedRelPaths,
     rejected,
@@ -2365,6 +2485,90 @@ export async function scanArchiveVisualDuplicates(options: {
   return {
     ...scanRes,
     summaryTr,
+  };
+}
+
+export interface ArchiveDismissVisualPairResult {
+  ok: true;
+  addedPairCount: number;
+  dismissedPairCount: number;
+  resolvedRelPaths: string[];
+}
+
+/**
+ * v5.2.14: Resolves `itemIds` and/or `relPaths` strictly inside `mediaLibraryRoot`
+ * and permanently persists all pairwise combinations into `visual_fingerprints.cache.json`
+ * (`dismissedPairs`) so they never re-appear as visual twins.
+ */
+export async function dismissArchiveVisualPairs(options: {
+  itemIds?: string[];
+  relPaths?: string[];
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+}): Promise<ArchiveDismissVisualPairResult> {
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const { items } = readLocalLibraryDoc(options.localLibraryJsonPath);
+
+  const byId = new Map<string, ArchiveLibraryRecord>();
+  for (const it of items) {
+    if (it?.id) byId.set(it.id, it);
+  }
+  const diskFiles = scanMediaFilesRecursive(rootReal);
+  const fsIdToRel = new Map<string, string>();
+  for (const df of diskFiles) {
+    fsIdToRel.set(buildDeterministicFsId(df.relPath), df.relPath);
+  }
+
+  const resolvedRelPaths: string[] = [];
+  const seen = new Set<string>();
+  const pushSafeRel = (candidate: string) => {
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, candidate);
+    if (!check.safe) return;
+    const key = check.relPath.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      resolvedRelPaths.push(check.relPath);
+    }
+  };
+
+  const targetIds = Array.isArray(options.itemIds)
+    ? options.itemIds.slice(0, 200).map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  for (const id of targetIds) {
+    if (id.includes('..') || id.includes('/') || id.includes('\\') || id.includes('\0')) continue;
+    const rec = byId.get(id);
+    const recPath = getRecordPath(rec);
+    if (recPath) {
+      pushSafeRel(recPath);
+      continue;
+    }
+    const unindexedRel = fsIdToRel.get(id);
+    if (unindexedRel) {
+      pushSafeRel(unindexedRel);
+    }
+  }
+
+  const targetRels = Array.isArray(options.relPaths)
+    ? options.relPaths.slice(0, 200).map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  for (const rel of targetRels) {
+    pushSafeRel(rel);
+  }
+
+  if (resolvedRelPaths.length < 2) {
+    throw new Error('İkiz çifti ayırmak için en az 2 geçerli arşiv öğesi belirtilmelidir.');
+  }
+
+  const res = await dismissVisualSimilarityPairs({
+    mediaLibraryRoot: rootReal,
+    relPaths: resolvedRelPaths,
+  });
+
+  return {
+    ok: true,
+    addedPairCount: res.addedPairCount,
+    dismissedPairCount: res.dismissedPairCount,
+    resolvedRelPaths,
   };
 }
 
