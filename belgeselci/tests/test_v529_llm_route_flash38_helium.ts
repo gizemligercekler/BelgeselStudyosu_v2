@@ -55,8 +55,8 @@ async function main(): Promise<void> {
     {
       assert.deepEqual(
         [...GEMINI_MODEL_FAILOVER_CHAIN],
-        ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash'],
-        'GEMINI_MODEL_FAILOVER_CHAIN must be [gemini-4-hydrogen, gemini-4-helium, gemini-3.8-flash]'
+        ['gemini-4-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+        'GEMINI_MODEL_FAILOVER_CHAIN must be [gemini-4-helium, gemini-4-hydrogen, gemini-3.8-flash]'
       );
       assert.ok(
         !(GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-3.1-flash-lite'),
@@ -64,7 +64,7 @@ async function main(): Promise<void> {
       );
       assert.ok(
         (GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-4-helium'),
-        'gemini-4-helium must be 2nd in default failover chain (v5.2.18)'
+        'gemini-4-helium must be 1st in default failover chain (v5.2.19)'
       );
       assert.ok(
         (SELECTABLE_GEMINI_MODELS as readonly string[]).includes('gemini-4-helium'),
@@ -135,7 +135,7 @@ async function main(): Promise<void> {
       // Client headers propagation
       const defaultHeaders = buildLlmJsonHeaders(DEFAULT_EDITOR_SETTINGS);
       assert.equal(defaultHeaders['x-allow-flash-fallback'], 'true');
-      assert.equal(defaultHeaders['x-gemini-model'], 'gemini-4-hydrogen');
+      assert.equal(defaultHeaders['x-gemini-model'], 'gemini-4-helium');
 
       const disabledHeaders = buildLlmJsonHeaders({
         ...DEFAULT_EDITOR_SETTINGS,

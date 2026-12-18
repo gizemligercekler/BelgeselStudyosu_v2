@@ -970,21 +970,11 @@ export default function App() {
   );
 
   const [zoomSpeedPerSec, setZoomSpeedPerSec] = useState<number>(initialZoomSpeed);
-  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(
-    typeof savedPrefs?.burnSubtitles === 'boolean'
-      ? savedPrefs.burnSubtitles
-      : typeof saved?.burnSubtitles === 'boolean'
-        ? saved.burnSubtitles
-        : Array.isArray(saved?.selectiveSubtitles) && saved.selectiveSubtitles.length > 0
-  );
+  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(false);
   const [kineticSubtitleMode, setKineticSubtitleMode] = useState<KineticSubtitleMode>(() => {
     const prefMode = savedPrefs?.kineticSubtitleMode;
     if (prefMode === 'off' || prefMode === 'highlights' || prefMode === 'all') {
       return prefMode;
-    }
-    const sessMode = saved?.kineticSubtitleMode;
-    if (sessMode === 'off' || sessMode === 'highlights' || sessMode === 'all') {
-      return sessMode;
     }
     return DEFAULT_STUDIO_DEFAULTS.kineticSubtitleMode;
   });
@@ -1001,22 +991,9 @@ export default function App() {
     return DEFAULT_SUBTITLE_SYNC_OFFSET_SEC;
   });
   const [kineticHighlightSelection, setKineticHighlightSelection] =
-    useState<KineticHighlightSelectionMap>(() => {
-      const raw = saved?.kineticHighlightSelection;
-      return raw && typeof raw === 'object' ? { ...raw } : {};
-    });
-  const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>(
-    Array.isArray(saved?.selectiveSubtitles) ? saved.selectiveSubtitles : []
-  );
-  const [subtitleSourceMode, setSubtitleSourceMode] = useState<SubtitleSourceMode>(
-    savedPrefs?.subtitleSourceMode === 'selective' || savedPrefs?.subtitleSourceMode === 'full'
-      ? savedPrefs.subtitleSourceMode
-      : saved?.subtitleSourceMode === 'selective' || saved?.subtitleSourceMode === 'full'
-        ? saved.subtitleSourceMode
-        : Array.isArray(saved?.selectiveSubtitles) && saved.selectiveSubtitles.length > 0
-          ? 'selective'
-          : 'full'
-  );
+    useState<KineticHighlightSelectionMap>({});
+  const [selectiveSubtitles, setSelectiveSubtitles] = useState<DialogueSubtitleEntry[]>([]);
+  const [subtitleSourceMode, setSubtitleSourceMode] = useState<SubtitleSourceMode>('selective');
   const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleConfig>({
     ...DEFAULT_SUBTITLE_STYLE,
     ...(saved?.subtitleStyle || {}),
@@ -1293,7 +1270,20 @@ export default function App() {
         const nextZoomSpeed = resolveEffectiveZoomSpeed(
           Number(((mergedDefaults.zoomRate || 0.65) / 100).toFixed(6))
         );
-        setKineticSubtitleMode(mergedDefaults.kineticSubtitleMode);
+        // v5.2.19: Only apply global subtitle defaults when no active project is already mounted;
+        // active projects always hydrate their own subtitle/kinetic state from disk files.
+        if (!projectSlug.trim()) {
+          setKineticSubtitleMode(mergedDefaults.kineticSubtitleMode);
+          if (typeof mergedDefaults.burnSubtitles === 'boolean') {
+            setBurnSubtitles(mergedDefaults.burnSubtitles);
+          }
+          if (
+            mergedDefaults.subtitleSourceMode === 'selective' ||
+            mergedDefaults.subtitleSourceMode === 'full'
+          ) {
+            setSubtitleSourceMode(mergedDefaults.subtitleSourceMode);
+          }
+        }
         if (typeof mergedDefaults.subtitleSyncOffsetSec === 'number') {
           setSubtitleSyncOffsetSec(clampSubtitleSyncOffsetSec(mergedDefaults.subtitleSyncOffsetSec));
         }
@@ -1301,15 +1291,6 @@ export default function App() {
         setZoomSpeedPerSec(nextZoomSpeed);
         setPlayerVolume(mergedDefaults.playerVolume);
         setPlayerMuted(mergedDefaults.playerMuted);
-        if (typeof mergedDefaults.burnSubtitles === 'boolean') {
-          setBurnSubtitles(mergedDefaults.burnSubtitles);
-        }
-        if (
-          mergedDefaults.subtitleSourceMode === 'selective' ||
-          mergedDefaults.subtitleSourceMode === 'full'
-        ) {
-          setSubtitleSourceMode(mergedDefaults.subtitleSourceMode);
-        }
         setStudioFlow((prev) => ({
           ...prev,
           enableAiVideoAudio: prev.enableAiVideoAudio === true,
@@ -1634,10 +1615,12 @@ export default function App() {
     (
       nextScenes: TimelineScene[],
       nextChapters: ChapterTitleEntry[],
-      nextPlacements: YoutubeCtaPlacement[]
+      nextPlacements: YoutubeCtaPlacement[],
+      nextKineticHighlightSelection?: KineticHighlightSelectionMap
     ) => {
       const activeSlug = projectSlug.trim();
       if (!activeSlug) return;
+      const effectiveKineticSel = nextKineticHighlightSelection ?? kineticHighlightSelection;
       const payload = buildTimelineJson(
         audioFileName || 'anlatim.mp3',
         totalAudioDuration,
@@ -1663,7 +1646,8 @@ export default function App() {
         culturalMotif,
         subtitleSyncOffsetSec,
         'auto',
-        nextPlacements
+        nextPlacements,
+        effectiveKineticSel
       );
       void saveProjectTimeline(activeSlug, { timeline: payload }).catch(() => undefined);
     },
@@ -1679,6 +1663,7 @@ export default function App() {
       sfxTrack,
       studioFlow,
       kineticSubtitleMode,
+      kineticHighlightSelection,
       studioDefaults.youtubeCtaEnabled,
       studioDefaults.atmosphereFxMode,
       studioDefaults.ambienceAudioEnabled,
@@ -1688,6 +1673,23 @@ export default function App() {
       culturalMotif,
       subtitleSyncOffsetSec,
     ]
+  );
+
+  const handleChangeKineticHighlightSelection = useCallback(
+    (next: KineticHighlightSelectionMap) => {
+      const cleanNext: KineticHighlightSelectionMap = {};
+      if (next && typeof next === 'object' && !Array.isArray(next)) {
+        for (const [k, v] of Object.entries(next)) {
+          if (k && typeof v === 'boolean') cleanNext[k] = v;
+        }
+      }
+      setKineticHighlightSelection(cleanNext);
+      const activeSlug = projectSlug.trim();
+      if (activeSlug && scenes.length > 0) {
+        persistSnapshotToDisk(scenes, chapterTitles, youtubeCtaPlacements, cleanNext);
+      }
+    },
+    [projectSlug, scenes, chapterTitles, youtubeCtaPlacements, persistSnapshotToDisk]
   );
 
   const handleChangeYoutubeCtaPlacements = useCallback(
@@ -1783,28 +1785,37 @@ export default function App() {
     };
   }, []);
 
-  // Automatically bind saved project audio (.mp3/.wav/etc.) via backend Range stream when project opens
+  const diskSubtitlesHydratedSlugRef = useRef<string>('');
+
+  // v5.2.19: Strictly hydrate active project's own audio, transcript.json, selective subtitles,
+  // burnSubtitles, kineticSubtitleMode, and kineticHighlightSelection from disk on project mount/change
+  // so zero stale localStorage data ever leaks across projects.
   useEffect(() => {
     const slug = projectSlug.trim();
     if (!slug) {
       setProjectAudioStatus(audioObjectUrl ? 'found' : 'missing');
       return;
     }
-    if (audioFile) {
-      setProjectAudioStatus('found');
-      return;
-    }
+
     const expectedPrefix = `/api/projects/${encodeURIComponent(slug)}/audio`;
-    if (audioObjectUrl && (audioObjectUrl.startsWith('blob:') || audioObjectUrl.startsWith(expectedPrefix))) {
+    const audioAlreadyBound = Boolean(
+      audioFile ||
+        (audioObjectUrl &&
+          (audioObjectUrl.startsWith('blob:') || audioObjectUrl.startsWith(expectedPrefix)))
+    );
+    if (audioAlreadyBound && diskSubtitlesHydratedSlugRef.current === slug) {
       setProjectAudioStatus('found');
       return;
     }
 
     let cancelled = false;
-    setProjectAudioStatus('checking');
+    if (!audioAlreadyBound) {
+      setProjectAudioStatus('checking');
+    }
     void loadProjectTimeline(slug)
       .then((res) => {
         if (cancelled) return;
+        diskSubtitlesHydratedSlugRef.current = slug;
         const diskHasAudio = Boolean(res.hasServerAudio || res.detectedAudioFile);
         setHasServerAudio(diskHasAudio);
         if (isValidMotionThemeId(res.motionThemeId)) {
@@ -1818,17 +1829,44 @@ export default function App() {
         if (nextMotif) {
           setCulturalMotif(nextMotif);
         }
-        const diskSelective =
-          Array.isArray(res.selectiveSubtitles) && res.selectiveSubtitles.length > 0
-            ? res.selectiveSubtitles
-            : Array.isArray(res.dialogueSubtitles) && res.dialogueSubtitles.length > 0
-              ? res.dialogueSubtitles
-              : [];
+
+        // Clean project-isolated subtitle & kinetic hydration directly from disk
+        const diskSelective = Array.isArray(res.selectiveSubtitles)
+          ? res.selectiveSubtitles
+          : Array.isArray(res.dialogueSubtitles)
+            ? res.dialogueSubtitles
+            : [];
+        setSelectiveSubtitles(diskSelective);
+        setSelectiveSrtFileName(res.hasDiskSubtitlesSrt ? 'subtitles.srt' : '');
         if (diskSelective.length > 0) {
-          setSelectiveSubtitles((prev) => (prev.length > 0 ? prev : diskSelective));
           setSubtitleSourceMode('selective');
           setBurnSubtitles(true);
+        } else {
+          setSubtitleSourceMode('selective');
+          setBurnSubtitles(Boolean(res.burnSubtitles));
         }
+
+        const diskTranscript = Array.isArray(res.transcriptSegments) ? res.transcriptSegments : [];
+        if (diskTranscript.length > 0) {
+          setTranscriptSegments(diskTranscript);
+        }
+
+        if (
+          res.kineticSubtitleMode === 'off' ||
+          res.kineticSubtitleMode === 'highlights' ||
+          res.kineticSubtitleMode === 'all'
+        ) {
+          setKineticSubtitleMode(res.kineticSubtitleMode);
+        }
+
+        const diskKineticSel =
+          res.kineticHighlightSelection &&
+          typeof res.kineticHighlightSelection === 'object' &&
+          !Array.isArray(res.kineticHighlightSelection)
+            ? { ...res.kineticHighlightSelection }
+            : {};
+        setKineticHighlightSelection(diskKineticSel);
+
         const diskTl =
           res.timeline && typeof res.timeline === 'object' && !Array.isArray(res.timeline)
             ? (res.timeline as Record<string, unknown>)
@@ -1839,7 +1877,9 @@ export default function App() {
             setYoutubeCtaPlacements((prev) => (prev.length > 0 ? prev : hydratedCtas));
           }
         }
-        if (diskHasAudio) {
+        if (audioFile) {
+          setProjectAudioStatus('found');
+        } else if (diskHasAudio) {
           const streamUrl = res.audioStreamUrl || buildProjectAudioUrl(slug);
           setAudioObjectUrl((prev) => {
             if (prev && prev.startsWith('blob:')) return prev;
@@ -1852,7 +1892,7 @@ export default function App() {
         }
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!cancelled && !audioAlreadyBound) {
           setHasServerAudio(false);
           setProjectAudioStatus('missing');
         }
@@ -2999,35 +3039,45 @@ export default function App() {
             ? snap.session.chapterTitles
             : [];
 
+      // v5.2.19: Strict project isolation — ALWAYS hydrate subtitle, transcript, kinetic mode & highlight
+      // selection cleanly from the target project's own disk files (zero localStorage cross-project leakage).
       const hydratedSelective: DialogueSubtitleEntry[] =
-        Array.isArray(tl?.selectiveSubtitles) && tl.selectiveSubtitles.length > 0
-          ? (tl.selectiveSubtitles as DialogueSubtitleEntry[])
-          : Array.isArray(tl?.dialogueSubtitles) && tl.dialogueSubtitles.length > 0
-            ? (tl.dialogueSubtitles as DialogueSubtitleEntry[])
-            : Array.isArray(diskRes.selectiveSubtitles) && diskRes.selectiveSubtitles.length > 0
-              ? diskRes.selectiveSubtitles
-              : Array.isArray(diskRes.dialogueSubtitles) && diskRes.dialogueSubtitles.length > 0
-                ? diskRes.dialogueSubtitles
-                : Array.isArray(snap.session?.selectiveSubtitles)
-                  ? snap.session.selectiveSubtitles
-                  : [];
+        Array.isArray(diskRes.selectiveSubtitles) && diskRes.selectiveSubtitles.length > 0
+          ? diskRes.selectiveSubtitles
+          : Array.isArray(diskRes.dialogueSubtitles) && diskRes.dialogueSubtitles.length > 0
+            ? diskRes.dialogueSubtitles
+            : Array.isArray(tl?.selectiveSubtitles) && tl.selectiveSubtitles.length > 0
+              ? (tl.selectiveSubtitles as DialogueSubtitleEntry[])
+              : [];
 
       const hydratedTranscript: TranscriptSegment[] =
-        Array.isArray(tl?.transcriptSegments) && tl.transcriptSegments.length > 0
-          ? (tl.transcriptSegments as TranscriptSegment[])
-          : Array.isArray(snap.session?.transcriptSegments)
-            ? snap.session.transcriptSegments
+        Array.isArray(diskRes.transcriptSegments) && diskRes.transcriptSegments.length > 0
+          ? diskRes.transcriptSegments
+          : Array.isArray(tl?.transcriptSegments) && tl.transcriptSegments.length > 0
+            ? (tl.transcriptSegments as TranscriptSegment[])
             : [];
 
       const hydratedKineticSelection: KineticHighlightSelectionMap =
-        tl?.kineticHighlightSelection &&
-        typeof tl.kineticHighlightSelection === 'object' &&
-        !Array.isArray(tl.kineticHighlightSelection)
-          ? { ...(tl.kineticHighlightSelection as KineticHighlightSelectionMap) }
-          : snap.session?.kineticHighlightSelection &&
-              typeof snap.session.kineticHighlightSelection === 'object'
-            ? { ...snap.session.kineticHighlightSelection }
+        diskRes.kineticHighlightSelection &&
+        typeof diskRes.kineticHighlightSelection === 'object' &&
+        !Array.isArray(diskRes.kineticHighlightSelection)
+          ? { ...diskRes.kineticHighlightSelection }
+          : tl?.kineticHighlightSelection &&
+              typeof tl.kineticHighlightSelection === 'object' &&
+              !Array.isArray(tl.kineticHighlightSelection)
+            ? { ...(tl.kineticHighlightSelection as KineticHighlightSelectionMap) }
             : {};
+
+      const hydratedKineticMode: KineticSubtitleMode =
+        diskRes.kineticSubtitleMode === 'off' ||
+        diskRes.kineticSubtitleMode === 'highlights' ||
+        diskRes.kineticSubtitleMode === 'all'
+          ? diskRes.kineticSubtitleMode
+          : tl?.kineticSubtitleMode === 'off' ||
+              tl?.kineticSubtitleMode === 'highlights' ||
+              tl?.kineticSubtitleMode === 'all'
+            ? (tl.kineticSubtitleMode as KineticSubtitleMode)
+            : studioDefaults.kineticSubtitleMode;
 
       const detectedAudio =
         diskRes.detectedAudioFile ||
@@ -3095,18 +3145,18 @@ export default function App() {
       setTimingPlanFileName('');
       setTimingPlanEntries([]);
       setTranscriptSegments(hydratedTranscript);
+      setKineticSubtitleMode(hydratedKineticMode);
       setKineticHighlightSelection(hydratedKineticSelection);
       setSelectiveSubtitles(hydratedSelective);
-      setSelectiveSrtFileName(
-        snap.session?.selectiveSrtFileName ||
-          (diskRes.hasDiskSubtitlesSrt ? 'subtitles.srt' : '')
-      );
+      setSelectiveSrtFileName(diskRes.hasDiskSubtitlesSrt ? 'subtitles.srt' : '');
       if (hydratedSelective.length > 0) {
         setSubtitleSourceMode('selective');
         setBurnSubtitles(true);
-      } else if (typeof diskRes.burnSubtitles === 'boolean') {
-        setBurnSubtitles(diskRes.burnSubtitles);
+      } else {
+        setSubtitleSourceMode('selective');
+        setBurnSubtitles(Boolean(diskRes.burnSubtitles ?? tl?.burnSubtitles ?? false));
       }
+      diskSubtitlesHydratedSlugRef.current = targetSlug;
       const nextSubtitleSyncOffsetSec =
         typeof diskRes.subtitleSyncOffsetSec === 'number' &&
         Number.isFinite(diskRes.subtitleSyncOffsetSec)
@@ -3219,9 +3269,13 @@ export default function App() {
       setTimingPlanFileName('');
       setTimingPlanEntries([]);
       setTranscriptSegments([]);
+      setKineticSubtitleMode(studioDefaults.kineticSubtitleMode);
       setKineticHighlightSelection({});
       setSelectiveSubtitles([]);
       setSelectiveSrtFileName('');
+      setBurnSubtitles(false);
+      setSubtitleSourceMode('selective');
+      diskSubtitlesHydratedSlugRef.current = initializedSlug;
       setChapterTitles([]);
       setChapterTitlesFileName('');
       setAlignmentModelUsed('');
@@ -5005,7 +5059,7 @@ export default function App() {
             onChangeAudioFileName={setAudioFileName}
             onToggleSubtitles={handleToggleClassicSubtitles}
             onChangeKineticSubtitleMode={handleChangeKineticSubtitleMode}
-            onChangeKineticHighlightSelection={setKineticHighlightSelection}
+            onChangeKineticHighlightSelection={handleChangeKineticHighlightSelection}
             onChangeSubtitleSyncOffsetSec={(next) =>
               setSubtitleSyncOffsetSec(clampSubtitleSyncOffsetSec(next))
             }

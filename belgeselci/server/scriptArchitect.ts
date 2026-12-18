@@ -709,7 +709,7 @@ export async function generateScriptWithArchitect(params: {
     const health = analyzeScriptHealth(script, compiled.targetWords);
     return {
       script,
-      modelUsed: res.modelUsed || 'gemini-4-hydrogen',
+      modelUsed: res.modelUsed || 'gemini-4-helium',
       targetWords: compiled.targetWords,
       estimatedMinutes: compiled.estimatedMinutes,
       health,

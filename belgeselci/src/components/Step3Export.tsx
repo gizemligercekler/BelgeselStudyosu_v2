@@ -84,6 +84,7 @@ import {
   extractTimedWordsFromSegments,
   generateKineticAss,
   getKineticHighlightCandidates,
+  hasKineticAssDialogueEvents,
 } from '../utils/kineticSubtitles';
 import { chaptersToTxt, segmentsToSrt } from '../utils/mediaUtils';
 import {
@@ -1668,6 +1669,13 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   ]);
 
   // Kinetic & classic subtitle calculations
+  const isUsingSelective =
+    subtitleSourceMode === 'selective' && selectiveSubtitles.length > 0;
+  const effectiveSelectiveForKinetic = useMemo(
+    () => (burnSubtitles && isUsingSelective ? selectiveSubtitles : undefined),
+    [burnSubtitles, isUsingSelective, selectiveSubtitles]
+  );
+
   const kineticSourceSegments = useMemo(
     () => (transcriptSegments.length > 0 ? transcriptSegments : activeSubtitleSegments),
     [transcriptSegments, activeSubtitleSegments]
@@ -1684,15 +1692,14 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
-      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
+      selectiveSubtitles: effectiveSelectiveForKinetic,
     });
   }, [
     kineticSourceSegments,
     scenes,
     chapterTitles,
     kineticHighlightSelection,
-    burnSubtitles,
-    activeSubtitleSegments,
+    effectiveSelectiveForKinetic,
   ]);
 
   const kineticCueGroups = useMemo(() => {
@@ -1702,7 +1709,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
-      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
+      selectiveSubtitles: effectiveSelectiveForKinetic,
     });
   }, [
     kineticSubtitleMode,
@@ -1710,8 +1717,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     scenes,
     chapterTitles,
     kineticHighlightSelection,
-    burnSubtitles,
-    activeSubtitleSegments,
+    effectiveSelectiveForKinetic,
   ]);
 
   const kineticHighlightOverrideCount = useMemo(
@@ -1746,13 +1752,11 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const hasSubtitlesAvailable = activeSubtitleSegments.length > 0;
   const hasKineticAvailable = kineticSourceSegments.length > 0;
   const effectiveKineticSubtitles =
-    kineticSubtitleMode !== 'off' && kineticAssStr.trim().length > 0;
+    kineticSubtitleMode !== 'off' && hasKineticAssDialogueEvents(kineticAssStr);
   const effectiveBurnSubtitles = burnSubtitles && hasSubtitlesAvailable;
   const hasChaptersAvailable = chapterTitles.length > 0;
   const effectiveBurnChapters = burnChapterTitles && hasChaptersAvailable;
   const { fadeInMs: chFadeInMs, fadeOutMs: chFadeOutMs } = getChapterFadeTiming(chapterTitleStyle);
-  const isUsingSelective =
-    subtitleSourceMode === 'selective' && selectiveSubtitles.length > 0;
 
   const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
 
@@ -2060,7 +2064,8 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         culturalMotif,
         safeSubtitleSyncOffsetSec,
         videoEncoderMode,
-        youtubeCtaPlacements
+        youtubeCtaPlacements,
+        kineticHighlightSelection
       );
 
       const startedRes = await startFinalProjectRender(slug, {
@@ -3580,17 +3585,31 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     type="button"
                     role="switch"
                     aria-checked={brandConfig.musicEnabled}
+                    aria-label="Fon müziğini aç veya kapat"
+                    data-testid="brand-music-toggle"
                     disabled={isLocalRenderRunning}
                     onClick={() =>
                       updateBrandConfig({ musicEnabled: !brandConfig.musicEnabled })
                     }
-                    className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    className={`inline-flex cursor-pointer items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-semibold transition-all active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 ${
                       brandConfig.musicEnabled
-                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
-                        : 'border-white/[0.1] bg-[#131924] text-[#94A3B8] hover:text-[#F1F5F9]'
+                        ? 'border-emerald-400/55 bg-emerald-500/15 text-emerald-100'
+                        : 'border-white/[0.12] bg-[#131924] text-[#94A3B8] hover:border-white/[0.22] hover:text-[#F1F5F9]'
                     }`}
                   >
-                    {brandConfig.musicEnabled ? 'Açık' : 'Kapalı'}
+                    <span
+                      aria-hidden="true"
+                      className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors duration-200 ${
+                        brandConfig.musicEnabled ? 'bg-emerald-500' : 'bg-white/20'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                          brandConfig.musicEnabled ? 'translate-x-3.5' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </span>
+                    <span>{brandConfig.musicEnabled ? 'Açık' : 'Kapalı'}</span>
                   </button>
                 </div>
               </div>

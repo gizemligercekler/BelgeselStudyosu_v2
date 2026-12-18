@@ -121,6 +121,7 @@ import {
   buildKineticCueGroups,
   findActiveKineticState,
   generateKineticAss,
+  hasKineticAssDialogueEvents,
 } from '../utils/kineticSubtitles';
 import { sceneSuppressesOverlaySubtitles } from '../utils/subtitleOverlapShield';
 import { formatEtaLabel } from '../utils/autopilotProgress';
@@ -614,7 +615,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     customApiKey: '',
     deepgramApiKey: '',
     deepgramModel: 'nova-3',
-    alignmentModel: 'gemini-4-hydrogen',
+    alignmentModel: 'gemini-4-helium',
     llmProvider: 'gemini',
   } as EditorSettings,
   isRealigning,
@@ -1768,6 +1769,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     };
   }, [subtitleMenuOpen]);
 
+  const effectiveSelectiveForKinetic = useMemo(
+    () =>
+      burnSubtitles && Array.isArray(selectiveSubtitles) && selectiveSubtitles.length > 0
+        ? selectiveSubtitles
+        : undefined,
+    [burnSubtitles, selectiveSubtitles]
+  );
+
   const kineticSourceSegments = useMemo(
     () => (transcriptSegments.length > 0 ? transcriptSegments : activeSubtitleSegments),
     [transcriptSegments, activeSubtitleSegments]
@@ -1780,7 +1789,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       scenes,
       chapterTitles,
       highlightSelection: kineticHighlightSelection,
-      selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
+      selectiveSubtitles: effectiveSelectiveForKinetic,
     });
   }, [
     kineticSubtitleMode,
@@ -1788,8 +1797,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     scenes,
     chapterTitles,
     kineticHighlightSelection,
-    burnSubtitles,
-    activeSubtitleSegments,
+    effectiveSelectiveForKinetic,
   ]);
 
   const isKineticActive = kineticSubtitleMode !== 'off' && kineticCueGroups.length > 0;
@@ -2328,7 +2336,8 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       themeOverrides?.culturalMotif ?? activeCulturalMotifMeta.id,
       safeSubtitleSyncOffsetSec,
       'auto',
-      youtubeCtaPlacements
+      youtubeCtaPlacements,
+      kineticHighlightSelection
     );
   };
 
@@ -2576,12 +2585,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           scenes: scenesOverride,
           chapterTitles,
           highlightSelection: kineticHighlightSelection,
-          selectiveSubtitles: burnSubtitles ? activeSubtitleSegments : undefined,
+          selectiveSubtitles: effectiveSelectiveForKinetic,
         })
       : kineticCueGroups;
     if (groups.length === 0) return null;
     const ass = generateKineticAss(groups);
-    return ass.trim().length > 0 ? ass : null;
+    return hasKineticAssDialogueEvents(ass) ? ass : null;
   };
 
   const clearMotionBatchPolling = useCallback(() => {
@@ -4778,28 +4787,34 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
 
       {/* v4.7.0 RADICALLY SIMPLIFIED STUDIO HEADER BAR (4 Hero Actions + Categorized Araçlar Dropdown) */}
       <section className="space-y-3 rounded-xl border border-white/[0.08] bg-[#131924] p-4 sm:p-5">
-        {/* Compact Project Meta & Categorized Araçlar Dropdown Strip */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-white/[0.07] pb-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs">
-              <FolderOpen className="h-3.5 w-3.5 text-[#D99B26]" />
-              <span className="font-mono font-medium text-[#F1F5F9]">
+        {/* Compact Project Meta & Categorized Araçlar Dropdown Strip (v5.2.19 single-row desktop alignment) */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3 xl:flex-nowrap">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 xl:flex-nowrap">
+            <div className="flex min-w-0 items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs">
+              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#D99B26]" />
+              <span className="max-w-[210px] truncate font-mono font-medium text-[#F1F5F9]">
                 {projectSlug ? `projects/${projectSlug}` : 'Yeni Proje'}
               </span>
             </div>
             {(editorSettings || activeLlmLabel || alignmentModelUsed) && (() => {
-              const computedRouteBadge = editorSettings
+              const fullRouteBadge = editorSettings
                 ? formatActiveLlmRouteBadge(editorSettings)
                 : activeLlmLabel || alignmentModelUsed;
+              const compactRouteBadge = editorSettings
+                ? formatActiveLlmRouteBadge(editorSettings, { compact: true })
+                : `⚡ ${activeLlmLabel || alignmentModelUsed}`;
               return (
-                <div className="hidden items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs md:flex">
-                  <span className="text-[#64748B]">Model:</span>
+                <div
+                  data-testid="step2-llm-route-badge"
+                  title={`Aktif YZ Rotası: ${fullRouteBadge}`}
+                  className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs md:flex"
+                >
                   <span
                     className={`font-mono font-medium ${
-                      computedRouteBadge.includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
+                      fullRouteBadge.includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
                     }`}
                   >
-                    {computedRouteBadge}
+                    {compactRouteBadge}
                   </span>
                 </div>
               );
@@ -4808,21 +4823,21 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
               <button
                 type="button"
                 onClick={() => void onEnsureProjectSlug()}
-                className="rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
+                className="shrink-0 rounded-md border border-white/[0.1] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#CBD5E1] transition-colors hover:border-[#D99B26]/50 hover:text-[#F1F5F9]"
               >
                 Klasör Oluştur
               </button>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 text-xs text-[#94A3B8]">
-            <span className="font-mono tabular-nums text-[#CBD5E1]">
+          <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2 text-xs text-[#94A3B8] xl:flex-nowrap">
+            <span className="whitespace-nowrap font-mono tabular-nums text-[#CBD5E1]">
               {formatMMSS(totalAudioDuration)}
             </span>
             <span className="text-white/15">·</span>
-            <span className="font-mono tabular-nums text-[#CBD5E1]">{scenes.length} sahne</span>
-            <span className="hidden text-white/15 sm:inline">·</span>
-            <span className="hidden font-mono tabular-nums text-[#94A3B8] sm:inline">
+            <span className="whitespace-nowrap font-mono tabular-nums text-[#CBD5E1]">{scenes.length} sahne</span>
+            <span className="hidden text-white/15 2xl:inline">·</span>
+            <span className="hidden whitespace-nowrap font-mono tabular-nums text-[#94A3B8] 2xl:inline">
               {dissolveSec.toFixed(1)}s dissolve
             </span>
 
@@ -6945,7 +6960,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                   chip.key === 'music'
                     ? liveAudio.bgmTrack
                       ? `${chip.hint} — ${liveAudio.bgmTrack.filename}${liveAudio.bgmStatus === 'error' ? ' (dosya yüklenemedi)' : ''}`
-                      : 'Bu projede aktif fon müziği yok (Dışa Aktar → Marka Paketi)'
+                      : 'Bu projede aktif fon müziği yok — 03 Dışa Aktar → Fon Müziği alanına gitmek için tıklayın'
                     : isChapters
                       ? chapterTitles.length > 0
                         ? `Sol alt köşedeki ${chapterTitles.length} bölüm başlığını önizleme ve dışa aktarımda aç/kapat`
@@ -6961,10 +6976,20 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                     key={chip.key}
                     type="button"
                     role="checkbox"
-                    aria-checked={on}
+                    aria-checked={musicMissing ? false : on}
                     data-testid={`live-layer-${chip.key}`}
                     title={chipTitle}
-                    onClick={() => handleToggleLiveLayer(chip.key)}
+                    onClick={() => {
+                      if (musicMissing) {
+                        notifyWarning(
+                          'Fon müziği ekleyin',
+                          '03 Dışa Aktar → Fon Müziği bölümünden .mp3 / .wav parçanızı ekleyip açabilirsiniz.'
+                        );
+                        onProceedToExport();
+                        return;
+                      }
+                      handleToggleLiveLayer(chip.key);
+                    }}
                     className={`inline-flex cursor-pointer items-center gap-2 whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.97] ${
                       on
                         ? 'border-[#D99B26]/55 bg-[#D99B26]/12 text-[#F1F5F9]'

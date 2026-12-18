@@ -867,21 +867,21 @@ export type LlmProviderMode =
 export interface EditorSettings {
   deepgramApiKey: string; // Optional Deepgram API key override (console.deepgram.com)
   deepgramModel: DeepgramModel; // Deepgram Pre-Recorded Audio model ('nova-3' | 'nova-2')
-  alignmentModel: string; // Semantic image-to-transcript alignment model, default 'gemini-4-hydrogen'
+  alignmentModel: string; // Semantic image-to-transcript alignment model, default 'gemini-4-helium'
   customApiKey: string; // Optional Gemini API key override for image alignment
   llmProvider?: LlmProviderMode; // 'gemini' | 'custom_openai' | 'custom_with_gemini_fallback'
   customLlmBaseUrl?: string; // e.g. https://xxxx.trycloudflare.com or http://127.0.0.1:11434
   customLlmModel?: string; // e.g. qwen3:30b-a3b-instruct-2507-q4_K_M, gemma3:27b, qwen3:14b
   customLlmApiKey?: string; // Optional Bearer token for OpenAI-compatible server
-  allowFlashFallback?: boolean; // v5.2.18: Default true (Hydrogen -> Helium -> gemini-3.8-flash -> Colab qwen4:latest)
+  allowFlashFallback?: boolean; // v5.2.19: Default true (Helium -> Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest)
 }
 
 export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string {
   const provider = settings?.llmProvider || 'gemini';
   const customModel = (settings?.customLlmModel || '').trim();
   const customUrl = (settings?.customLlmBaseUrl || '').trim();
-  const rawGeminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
-  const geminiModel = /flash-lite/i.test(rawGeminiModel) ? 'gemini-4-hydrogen' : rawGeminiModel;
+  const rawGeminiModel = (settings?.alignmentModel || 'gemini-4-helium').trim() || 'gemini-4-helium';
+  const geminiModel = /flash-lite/i.test(rawGeminiModel) ? 'gemini-4-helium' : rawGeminiModel;
   const allowFlashFallback = settings?.allowFlashFallback !== false;
 
   if (provider === 'custom_openai') {
@@ -900,12 +900,12 @@ export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string
   };
 
   if (!allowFlashFallback && /flash/i.test(geminiModel)) {
-    pushUnique('gemini-4-hydrogen');
+    pushUnique('gemini-4-helium');
   } else {
     pushUnique(geminiModel);
   }
-  pushUnique('gemini-4-hydrogen');
   pushUnique('gemini-4-helium');
+  pushUnique('gemini-4-hydrogen');
   if (allowFlashFallback) {
     pushUnique('gemini-3.8-flash');
   }
@@ -939,7 +939,7 @@ export const MIN_SCENE_DURATION_SEC = 2.0;
 export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   deepgramApiKey: '',
   deepgramModel: 'nova-3',
-  alignmentModel: 'gemini-4-hydrogen',
+  alignmentModel: 'gemini-4-helium',
   customApiKey: '',
   llmProvider: 'gemini',
   customLlmBaseUrl: '',

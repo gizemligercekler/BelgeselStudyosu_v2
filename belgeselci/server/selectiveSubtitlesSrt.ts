@@ -30,6 +30,43 @@ const VALID_PROJECT_SLUG_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/;
 const MAX_SUBTITLE_ENTRIES = 2000;
 const MAX_SUBTITLE_TEXT_LEN = 500;
 const MAX_TIMESTAMP_SEC = 86400; // 24 hours
+export const LEGACY_FULL_TRANSCRIPT_SRT_MIN_ENTRIES = 100;
+export const LEGACY_FULL_TRANSCRIPT_SRT_RATIO = 0.7;
+
+/**
+ * v5.2.19: Detects legacy full-transcript `subtitles.srt` files (e.g., 378 full narration cues)
+ * so they are NEVER mistakenly hydrated as `Seçme Altyazı` or allowed to force `burnSubtitles: true`.
+ * Genuine selective verse/quote `.srt` files (typically 5–40 rows) or explicitly populated
+ * `timeline.selectiveSubtitles` continue loading normally.
+ */
+export function isLegacyFullTranscriptSrt(options: {
+  diskEntryCount: number;
+  timelineBurnSubtitles?: unknown;
+  timelineSelectiveCount?: number;
+  transcriptSegmentCount?: number;
+}): boolean {
+  const {
+    diskEntryCount,
+    timelineBurnSubtitles,
+    timelineSelectiveCount = 0,
+    transcriptSegmentCount = 0,
+  } = options;
+  if (timelineSelectiveCount > 0) return false;
+  if (!Number.isFinite(diskEntryCount) || diskEntryCount < LEGACY_FULL_TRANSCRIPT_SRT_MIN_ENTRIES) {
+    return false;
+  }
+  if (timelineBurnSubtitles === false) {
+    return true;
+  }
+  if (
+    Number.isFinite(transcriptSegmentCount) &&
+    transcriptSegmentCount > 0 &&
+    diskEntryCount >= transcriptSegmentCount * LEGACY_FULL_TRANSCRIPT_SRT_RATIO
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export function isValidSelectiveSlug(slug: string): boolean {
   const s = String(slug || '').trim();

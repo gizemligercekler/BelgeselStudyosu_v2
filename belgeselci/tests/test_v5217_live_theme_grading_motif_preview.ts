@@ -343,7 +343,7 @@ async function main(): Promise<void> {
         expected: string;
       }> = [
         {
-          desc: 'Default (Hydrogen + Helium + Flash 3.8 + Colab qwen4:latest)',
+          desc: 'Default (Helium + Hydrogen + Flash 3.8 + Colab qwen4:latest)',
           settings: {
             ...DEFAULT_EDITOR_SETTINGS,
             llmProvider: 'gemini_with_custom_fallback',
@@ -351,7 +351,7 @@ async function main(): Promise<void> {
             customLlmBaseUrl: 'http://127.0.0.1:11434',
             allowFlashFallback: true,
           },
-          expected: 'gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)',
+          expected: 'gemini-4-helium → gemini-4-hydrogen → gemini-3.8-flash → Colab (qwen4:latest)',
         },
         {
           desc: 'Default allowFlashFallback undefined behaves as true',
@@ -363,14 +363,14 @@ async function main(): Promise<void> {
           expected: 'gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)',
         },
         {
-          desc: 'Flash 3.8 disabled -> Hydrogen -> Helium -> Colab (0 Flash)',
+          desc: 'Flash 3.8 disabled -> Helium -> Hydrogen -> Colab (0 Flash)',
           settings: {
             ...DEFAULT_EDITOR_SETTINGS,
             llmProvider: 'gemini_with_custom_fallback',
             customLlmModel: 'qwen4:latest',
             allowFlashFallback: false,
           },
-          expected: 'gemini-4-hydrogen → gemini-4-helium → Colab (qwen4:latest)',
+          expected: 'gemini-4-helium → gemini-4-hydrogen → Colab (qwen4:latest)',
         },
         {
           desc: 'Helium primary with Flash enabled + Colab',
@@ -408,7 +408,7 @@ async function main(): Promise<void> {
             customLlmModel: 'qwen4:latest',
             allowFlashFallback: true,
           },
-          expected: 'gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)',
+          expected: 'gemini-4-helium → gemini-4-hydrogen → gemini-3.8-flash → Colab (qwen4:latest)',
         },
       ];
 

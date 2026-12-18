@@ -70,8 +70,8 @@ const DEEPGRAM_MODEL_OPTIONS: Array<{ id: DeepgramModel; label: string; note: st
 ];
 
 export const ALIGNMENT_MODEL_OPTIONS = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (1. Öncelik · Varsayılan)' },
-  { id: 'gemini-4-helium', label: 'gemini-4-helium (2. Sıra Akıllı Yedek)' },
+  { id: 'gemini-4-helium', label: 'gemini-4-helium (1. Öncelik · Varsayılan)' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (2. Sıra Akıllı Yedek)' },
   { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (3. Sıra Hızlı Yedek)' },
 ] as const;
 
@@ -237,7 +237,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.deepgramModel === 'nova-2' ? 'nova-2' : 'nova-3'
   );
   const [alignmentModel, setAlignmentModel] = useState(
-    settings.alignmentModel || 'gemini-4-hydrogen'
+    settings.alignmentModel || 'gemini-4-helium'
   );
   const [customApiKey, setCustomApiKey] = useState(settings.customApiKey || '');
   const [llmProvider, setLlmProvider] = useState<LlmProviderMode>(
@@ -326,7 +326,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (open) {
       setDeepgramApiKey(settings.deepgramApiKey || '');
       setDeepgramModel(settings.deepgramModel === 'nova-2' ? 'nova-2' : 'nova-3');
-      setAlignmentModel(settings.alignmentModel || 'gemini-4-hydrogen');
+      setAlignmentModel(settings.alignmentModel || 'gemini-4-helium');
       setCustomApiKey(settings.customApiKey || '');
       setLlmProvider(settings.llmProvider || 'gemini');
       setCustomLlmBaseUrl(settings.customLlmBaseUrl || '');
@@ -430,7 +430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const nextSettings: EditorSettings = {
       deepgramApiKey: deepgramApiKey.trim(),
       deepgramModel,
-      alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
+      alignmentModel: alignmentModel.trim() || 'gemini-4-helium',
       customApiKey: customApiKey.trim(),
       llmProvider,
       customLlmBaseUrl: customLlmBaseUrl.trim(),
@@ -605,7 +605,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="text"
                     value={alignmentModel}
                     onChange={(e) => setAlignmentModel(e.target.value)}
-                    placeholder="gemini-4-hydrogen"
+                    placeholder="gemini-4-helium"
                     className="w-full rounded-md border border-white/[0.1] bg-[#0B0F17] px-3 py-2 font-mono text-sm text-[#F1F5F9] placeholder-[#475569] focus:border-[#D99B26]/60 focus:outline-none"
                   />
                   <div className="flex flex-wrap gap-1.5 pt-0.5">
@@ -646,20 +646,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <p className="text-[11px] leading-relaxed text-[#64748B]">
                     Resmi 4 kademeli otomatik rota:{' '}
                     <span className="font-mono text-[#94A3B8]">
-                      gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)
+                      gemini-4-helium → gemini-4-hydrogen → gemini-3.8-flash → Colab (qwen4:latest)
                     </span>
-                    . İsterseniz <span className="font-mono text-[#94A3B8]">gemini-4-helium</span> modelini tek tıkla 1. öncelik olarak da seçebilirsiniz.
+                    . İsterseniz <span className="font-mono text-[#94A3B8]">gemini-4-hydrogen</span> modelini tek tıkla 1. öncelik olarak da seçebilirsiniz.
                   </p>
                 </div>
 
-                {/* v5.2.18 — User-controlled gemini-3.8-flash 3rd-tier fallback toggle (default ON) */}
+                {/* v5.2.19 — User-controlled gemini-3.8-flash 3rd-tier fallback toggle (default ON) */}
                 <div className="flex items-start justify-between gap-3 rounded-md border border-white/[0.08] bg-[#0B0F17]/75 px-3 py-2.5">
                   <div className="space-y-0.5">
                     <label
                       htmlFor="allow-flash-fallback-toggle"
                       className="block cursor-pointer text-xs font-medium text-[#E2E8F0]"
                     >
-                      Hydrogen ve Helium sonrası 3. sıra yedek olarak{' '}
+                      Helium ve Hydrogen sonrası 3. sıra yedek olarak{' '}
                       <span className="font-mono text-[#FDE68A]">gemini-3.8-flash</span> dene
                       (Hızlı/Akıllı, Colab qwen4 öncesi)
                     </label>
@@ -670,7 +670,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <span className="font-mono text-[#CBD5E1]">
                             {formatActiveLlmLabel({
                               llmProvider: 'gemini_with_custom_fallback',
-                              alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
+                              alignmentModel: alignmentModel.trim() || 'gemini-4-helium',
                               customLlmModel: customLlmModel.trim() || 'qwen4:latest',
                               allowFlashFallback: true,
                             })}
@@ -683,7 +683,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <span className="font-mono text-[#CBD5E1]">
                             {formatActiveLlmLabel({
                               llmProvider: 'gemini_with_custom_fallback',
-                              alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
+                              alignmentModel: alignmentModel.trim() || 'gemini-4-helium',
                               customLlmModel: customLlmModel.trim() || 'qwen4:latest',
                               allowFlashFallback: false,
                             })}
@@ -763,25 +763,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         id: 'gemini',
                         label: 'Gemini API',
                         sub: allowFlashFallback
-                          ? 'Hydrogen → Helium → 3.8-flash'
-                          : 'Hydrogen → Helium (Flash kapalı)',
+                          ? 'Helium → Hydrogen → 3.8-flash'
+                          : 'Helium → Hydrogen (Flash kapalı)',
                       },
                       { id: 'custom_openai', label: 'Colab / Özel Sunucu', sub: 'Sadece özel GPU' },
                       {
                         id: 'custom_with_gemini_fallback',
                         label: 'Önce Colab → Gemini',
                         sub: allowFlashFallback
-                          ? 'Colab kapalıysa Hydrogen → Helium → 3.8-flash'
-                          : 'Colab kapalıysa Hydrogen → Helium (Flash kapalı)',
+                          ? 'Colab kapalıysa Helium → Hydrogen → 3.8-flash'
+                          : 'Colab kapalıysa Helium → Hydrogen (Flash kapalı)',
                       },
                       {
                         id: 'gemini_with_custom_fallback',
                         label: allowFlashFallback
-                          ? 'Hydrogen → Helium → 3.8-flash → Colab'
-                          : 'Hydrogen → Helium → Colab',
+                          ? 'Helium → Hydrogen → 3.8-flash → Colab'
+                          : 'Helium → Hydrogen → Colab',
                         sub: allowFlashFallback
                           ? 'Akıllı 4 kademeli rota (Colab qwen4 son kale)'
-                          : 'Hydrogen → Helium → Colab (Flash kapalı)',
+                          : 'Helium → Hydrogen → Colab (Flash kapalı)',
                       },
                     ] as const
                   ).map((opt) => (

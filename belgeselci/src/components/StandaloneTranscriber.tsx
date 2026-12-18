@@ -2307,10 +2307,15 @@ export const StandaloneTranscriber: React.FC<StandaloneTranscriberProps> = ({
     const provider = String(settings.llmProvider || 'gemini');
     const customModel = (settings.customLlmModel || '').trim();
     const customUrl = (settings.customLlmBaseUrl || '').trim();
-    const geminiModel = (settings.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+    const geminiModel = (settings.alignmentModel || 'gemini-4-helium').trim() || 'gemini-4-helium';
+    const isHelium = geminiModel.toLowerCase().includes('helium');
     const isHydrogen = geminiModel.toLowerCase().includes('hydrogen');
-    const geminiDisplay = isHydrogen ? 'Gemini 4 Hydrogen' : geminiModel;
-    const geminiShort = isHydrogen ? 'Hydrogen' : geminiModel;
+    const geminiDisplay = isHelium
+      ? 'Gemini 4 Helium'
+      : isHydrogen
+        ? 'Gemini 4 Hydrogen'
+        : geminiModel;
+    const geminiShort = isHelium ? 'Helium' : isHydrogen ? 'Hydrogen' : geminiModel;
 
     let descriptionModelLabel = geminiDisplay;
     let primaryEngineName = geminiShort;

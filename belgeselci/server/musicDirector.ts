@@ -197,7 +197,7 @@ export async function generateMusicPromptWithAi(params: {
 
     return {
       musicPromptText,
-      modelUsed: res.modelUsed || 'gemini-4-hydrogen',
+      modelUsed: res.modelUsed || 'gemini-4-helium',
       projectTitle: compiled.projectTitle,
       eraEthnicityNote: compiled.eraEthnicityNote,
     };

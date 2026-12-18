@@ -105,6 +105,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   zoomRate: 0.65,
   playerVolume: 1.0,
   playerMuted: false,
+  alignmentModel: 'gemini-4-helium',
   allowFlashFallback: true,
 });
 

@@ -56,9 +56,23 @@ import {
   writeJsonFileAtomic,
 } from './server/timelineIo.ts';
 import {
+  isLegacyFullTranscriptSrt,
   readProjectSelectiveSubtitles,
   writeProjectSelectiveSubtitles,
 } from './server/selectiveSubtitlesSrt.ts';
+import {
+  getKineticHighlightCandidates,
+  hasKineticAssDialogueEvents,
+  parseKineticCapsuleWindowsFromAss,
+  recoverKineticHighlightSelectionFromAss,
+} from './src/utils/kineticSubtitles.ts';
+import type {
+  ChapterTitleEntry,
+  KineticHighlightSelectionMap,
+  KineticSubtitleMode,
+  TimelineScene,
+  TranscriptSegment,
+} from './src/types/editor.ts';
 import { scoreAndNormalizeScenePlan } from './server/preFlightPlanScorer.ts';
 import {
   normalizePlannedVisualFxList,
@@ -424,20 +438,20 @@ const LOCAL_LIBRARY_JSON = path.resolve(WORKSPACE_ROOT, 'media-library', 'local_
 const STUDIO_DEFAULTS_FILE = path.resolve(__dirname, 'studio-defaults.json');
 const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
 export const GEMINI_MODEL_FAILOVER_CHAIN = [
-  'gemini-4-hydrogen',
   'gemini-4-helium',
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
 ] as const;
 
 /**
- * Available selectable Gemini models in SettingsModal (v5.2.18).
+ * Available selectable Gemini models in SettingsModal (v5.2.19).
  * Official 4-tier failover order:
- * `gemini-4-hydrogen` -> `gemini-4-helium` -> `gemini-3.8-flash` (when allowFlashFallback !== false) -> Colab (`qwen4:latest`).
+ * `gemini-4-helium` -> `gemini-4-hydrogen` -> `gemini-3.8-flash` (when allowFlashFallback !== false) -> Colab (`qwen4:latest`).
  * `gemini-3.1-flash-lite` is strictly excluded from automatic failover.
  */
 export const SELECTABLE_GEMINI_MODELS = [
-  'gemini-4-hydrogen',
   'gemini-4-helium',
+  'gemini-4-hydrogen',
   'gemini-3.8-flash',
 ] as const;
 
@@ -4164,7 +4178,7 @@ export function buildGeminiModelFailoverChain(
     pushModel(m);
   }
   if (chain.length === 0) {
-    chain.push('gemini-4-hydrogen');
+    chain.push('gemini-4-helium');
   }
   return chain;
 }
@@ -4867,7 +4881,7 @@ export function resolvePrimaryGeminiModelFromRequest(
       return candidate;
     }
   }
-  return 'gemini-4-hydrogen';
+  return 'gemini-4-helium';
 }
 
 export function hasCustomLlmConfigured(cfg?: ResolvedLlmRequestConfig): boolean {
@@ -6500,7 +6514,7 @@ export async function generateContentWithKeyAndModelFailover(
         const customErrMsg = customErr instanceof Error ? customErr.message : String(customErr);
         customFailedDetail = customErrMsg;
         const fallbackGeminiModel =
-          buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback })[0] || 'gemini-4-hydrogen';
+          buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback })[0] || 'gemini-4-helium';
         fallbackFrom = `custom/${llmConfig.customModel}`;
         fallbackReason = customErrMsg.slice(0, 120);
         studioLogger.llm(
@@ -6526,9 +6540,10 @@ export async function generateContentWithKeyAndModelFailover(
   );
   let customFallbackAlreadyTried = false;
 
-  // v5.2.18: 90s Hydrogen Circuit Breaker (`skipPrimaryGemini`):
-  // When Hydrogen is on 90s cooldown, try `gemini-4-helium` FIRST, then `gemini-3.8-flash`
-  // (when `allowFlashFallback !== false`), and only fall back to last-resort Colab `qwen4:latest`
+  // v5.2.19: 90s Primary Gemini Circuit Breaker (`skipPrimaryGemini`):
+  // When the 1st-tier primary (`gemini-4-helium` by default, or `gemini-4-hydrogen` if selected) is on 90s cooldown,
+  // try the 2nd-tier Gemini model FIRST (`gemini-4-hydrogen` when Helium is primary, `gemini-4-helium` when Hydrogen is primary),
+  // then `gemini-3.8-flash` (when `allowFlashFallback !== false`), and only fall back to last-resort Colab `qwen4:latest`
   // if those Gemini backups also fail or no Gemini keys exist.
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
     if (useGeminiThenCustomFallback) {
@@ -6552,11 +6567,12 @@ export async function generateContentWithKeyAndModelFailover(
   const fullModelChain = buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback });
   let modelChain = fullModelChain;
   if (skipPrimaryGemini) {
-    const withoutHydrogen = fullModelChain.filter((m) => m !== 'gemini-4-hydrogen');
-    if (withoutHydrogen.length > 0) {
-      fallbackFrom = fallbackFrom || fullModelChain[0] || requestedModel || 'gemini-4-hydrogen';
-      fallbackReason = fallbackReason || '90sn Hydrogen devre kesici aktif';
-      modelChain = withoutHydrogen;
+    const primaryModelToSkip = fullModelChain[0] || requestedModel || 'gemini-4-helium';
+    const withoutPrimary = fullModelChain.filter((m) => m !== primaryModelToSkip);
+    if (withoutPrimary.length > 0) {
+      fallbackFrom = fallbackFrom || primaryModelToSkip;
+      fallbackReason = fallbackReason || `90sn ${primaryModelToSkip} devre kesici aktif`;
+      modelChain = withoutPrimary;
     } else if (useGeminiThenCustomFallback) {
       try {
         return await tryInvokeCustomOpenAi();
@@ -6654,18 +6670,20 @@ export async function generateContentWithKeyAndModelFailover(
 
     let primaryRetryableFailures = 0;
 
-    // v5.2.10 + v5.2.16 + v5.2.18:
-    // - Smart fast timeout (`55s` / `110s`) when `gemini-4-hydrogen` is active AND a Gemini backup
-    //   (`gemini-4-helium` or allowed `gemini-3.8-flash`) follows next in the chain (works even when
-    //   `allowFlashFallback: false` because `gemini-4-helium` is not a Flash model!).
+    // v5.2.10 + v5.2.16 + v5.2.18 + v5.2.19:
+    // - Smart fast timeout (`55s` short / `110s` long) when 1st-tier `gemini-4-helium` OR 2nd-tier
+    //   `gemini-4-hydrogen` is active AND a permitted Gemini backup (`gemini-4-hydrogen`, `gemini-4-helium`,
+    //   or allowed `gemini-3.8-flash`) follows next in the chain (works even when `allowFlashFallback: false`
+    //   for Helium -> Hydrogen / Hydrogen -> Helium because neither is a Flash model!).
     // - Universal per-key attempt timeout shield (`65s` short / `150s` long) for ALL other Gemini
-    //   calls (`gemini-4-helium`, `gemini-3.8-flash`, or single-model calls)
+    //   calls (last Gemini model in chain, `gemini-3.8-flash`, or single-model calls)
     //   so no single API key can ever hang silently for 5+ minutes without advancing to `#k+1/N`.
     const nextGeminiModelForAttempt = hasNextGeminiModel ? modelChain[mIdx + 1] : '';
     const canUseHydrogenFastFailover =
-      currentModel === 'gemini-4-hydrogen' &&
+      (currentModel === 'gemini-4-helium' || currentModel === 'gemini-4-hydrogen') &&
       hasNextGeminiModel &&
-      (nextGeminiModelForAttempt === 'gemini-4-helium' ||
+      (nextGeminiModelForAttempt === 'gemini-4-hydrogen' ||
+        nextGeminiModelForAttempt === 'gemini-4-helium' ||
         (allowFlashFallback && isFlashModelName(nextGeminiModelForAttempt)));
     const {
       effectiveAttemptTimeoutMs,
@@ -6869,7 +6887,7 @@ export async function generateContentWithKeyAndModelFailover(
           );
           fallbackFrom = fallbackFrom || currentModel;
           fallbackReason = `${currentModel} ${timeoutSecDisplay}sn hızlı timeout`;
-          const fastFailMsg = `[LLM] gemini-4-hydrogen ${timeoutSecDisplay}sn yanıt vermedi (hızlı timeout) → ${nextGeminiModelForAttempt} yedeğine geçiliyor`;
+          const fastFailMsg = `[LLM] ${currentModel} ${timeoutSecDisplay}sn yanıt vermedi (hızlı timeout) → ${nextGeminiModelForAttempt} yedeğine geçiliyor`;
           console.warn(fastFailMsg);
           studioLogger.llm(label, fastFailMsg, {
             context: {
@@ -7143,12 +7161,12 @@ export async function generateContentWithKeyAndModelFailover(
     }
   }
 
-  // v5.2.18: Last-resort fortress — after ALL permitted Gemini models in `modelChain` fail
-  // (i.e. Hydrogen -> Helium -> gemini-3.8-flash when enabled, or Hydrogen -> Helium when Flash disabled),
+  // v5.2.19: Last-resort fortress — after ALL permitted Gemini models in `modelChain` fail
+  // (i.e. Helium -> Hydrogen -> gemini-3.8-flash when enabled, or Helium -> Hydrogen when Flash disabled),
   // fall back to Colab (`qwen4:latest`).
   if (useGeminiThenCustomFallback && !customFallbackAlreadyTried) {
     customFallbackAlreadyTried = true;
-    fallbackFrom = fallbackFrom || modelChain[modelChain.length - 1] || 'gemini-4-hydrogen';
+    fallbackFrom = fallbackFrom || modelChain[modelChain.length - 1] || 'gemini-4-helium';
     fallbackReason =
       fallbackReason ||
       (lastErr instanceof Error ? lastErr.message.slice(0, 100) : 'Gemini modelleri erişilemedi');
@@ -7681,6 +7699,189 @@ export async function loadDiskSelectiveSubtitles(
   }
 }
 
+export function sanitizeKineticHighlightSelection(raw: unknown): KineticHighlightSelectionMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: KineticHighlightSelectionMap = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = String(k || '').trim();
+    if (key && typeof v === 'boolean') {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
+export function normalizeDiskTranscriptSegments(raw: unknown): TranscriptSegment[] {
+  const rawList: unknown[] = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object'
+      ? Array.isArray((raw as Record<string, unknown>).segments)
+        ? ((raw as Record<string, unknown>).segments as unknown[])
+        : Array.isArray((raw as Record<string, unknown>).transcriptSegments)
+          ? ((raw as Record<string, unknown>).transcriptSegments as unknown[])
+          : []
+      : [];
+
+  const out: TranscriptSegment[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const text = String(rec.text || '').replace(/\s+/g, ' ').trim();
+    const startVal = Number(rec.startSec ?? rec.start);
+    const endVal = Number(rec.endSec ?? rec.end);
+    if (!text || !Number.isFinite(startVal) || startVal < 0) continue;
+    const startSec = Number(Math.max(0, startVal).toFixed(3));
+    const endSec = Number(
+      Math.max(startSec + 0.05, Number.isFinite(endVal) ? endVal : startSec + 0.5).toFixed(3)
+    );
+    const wordsRaw = Array.isArray(rec.words) ? rec.words : undefined;
+    out.push({
+      startSec,
+      endSec,
+      text,
+      ...(wordsRaw && wordsRaw.length > 0 ? { words: wordsRaw as TranscriptSegment['words'] } : {}),
+    });
+  }
+  return out;
+}
+
+export async function loadDiskTranscriptSegments(projectDir: string): Promise<TranscriptSegment[]> {
+  const transcriptPath = resolveSafePathWithin(projectDir, 'transcript.json');
+  if (!transcriptPath) return [];
+  try {
+    const stat = await fsp.stat(transcriptPath);
+    if (!stat.isFile() || stat.size <= 0) return [];
+    const raw = await fsp.readFile(transcriptPath, 'utf-8');
+    if (!raw.trim()) return [];
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as unknown;
+    return normalizeDiskTranscriptSegments(parsed);
+  } catch {
+    return [];
+  }
+}
+
+export async function loadDiskKineticSubtitlesAss(projectDir: string): Promise<string> {
+  const assPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
+  if (!assPath) return '';
+  try {
+    const stat = await fsp.stat(assPath);
+    if (!stat.isFile() || stat.size <= 0) return '';
+    return await fsp.readFile(assPath, 'utf-8');
+  } catch {
+    return '';
+  }
+}
+
+export function resolveProjectSubtitlesAndKineticHydration(params: {
+  diskSelectiveSubtitles: DiskSelectiveSubtitleEntry[];
+  diskTranscriptSegments: TranscriptSegment[];
+  diskKineticAssText: string;
+  timelineRecord?: Record<string, unknown> | null;
+}): {
+  selectiveSubtitles: unknown[];
+  hasDiskSubtitlesSrt: boolean;
+  legacyFullTranscriptSrtIgnored: boolean;
+  burnSubtitles: boolean;
+  transcriptSegments: TranscriptSegment[];
+  kineticSubtitleMode?: KineticSubtitleMode;
+  kineticHighlightSelection: KineticHighlightSelectionMap;
+  hasDiskKineticSubtitlesAss: boolean;
+  recoveredKineticHighlightCount: number;
+} {
+  const tl = params.timelineRecord || null;
+  const tlSelective = Array.isArray(tl?.selectiveSubtitles)
+    ? (tl!.selectiveSubtitles as unknown[])
+    : [];
+  const tlDialogue = Array.isArray(tl?.dialogueSubtitles)
+    ? (tl!.dialogueSubtitles as unknown[])
+    : [];
+  const explicitTlSelectiveCount = Math.max(tlSelective.length, tlDialogue.length);
+
+  const tlTranscript = normalizeDiskTranscriptSegments(tl?.transcriptSegments);
+  const transcriptSegments =
+    tlTranscript.length > 0 ? tlTranscript : params.diskTranscriptSegments;
+
+  const legacyFullTranscriptSrtIgnored = isLegacyFullTranscriptSrt({
+    diskEntryCount: params.diskSelectiveSubtitles.length,
+    timelineBurnSubtitles: tl?.burnSubtitles,
+    timelineSelectiveCount: explicitTlSelectiveCount,
+    transcriptSegmentCount: transcriptSegments.length,
+  });
+
+  const filteredDiskSelective = legacyFullTranscriptSrtIgnored
+    ? []
+    : params.diskSelectiveSubtitles;
+
+  const selectiveSubtitles =
+    tlSelective.length > 0
+      ? tlSelective
+      : tlDialogue.length > 0
+        ? tlDialogue
+        : filteredDiskSelective;
+
+  const burnSubtitles =
+    selectiveSubtitles.length > 0
+      ? true
+      : typeof tl?.burnSubtitles === 'boolean'
+        ? tl.burnSubtitles
+        : false;
+
+  const diskCapsuleCount = parseKineticCapsuleWindowsFromAss(params.diskKineticAssText).length;
+  const hasDiskKineticSubtitlesAss = diskCapsuleCount > 0;
+
+  let kineticHighlightSelection = sanitizeKineticHighlightSelection(tl?.kineticHighlightSelection);
+  let recoveredKineticHighlightCount = 0;
+
+  if (
+    Object.keys(kineticHighlightSelection).length === 0 &&
+    hasDiskKineticSubtitlesAss &&
+    transcriptSegments.length > 0
+  ) {
+    const tlScenes = Array.isArray(tl?.scenes) ? (tl!.scenes as TimelineScene[]) : undefined;
+    const tlChapters = Array.isArray(tl?.chapterTitles)
+      ? (tl!.chapterTitles as ChapterTitleEntry[])
+      : undefined;
+    const candidates = getKineticHighlightCandidates(transcriptSegments, {
+      scenes: tlScenes,
+      chapterTitles: tlChapters,
+      selectiveSubtitles:
+        burnSubtitles && selectiveSubtitles.length > 0
+          ? (selectiveSubtitles as Array<{ startSec: number; endSec: number; text?: string }>)
+          : undefined,
+    });
+    const recovered = recoverKineticHighlightSelectionFromAss(
+      params.diskKineticAssText,
+      candidates
+    );
+    if (recovered.matchedCount > 0) {
+      kineticHighlightSelection = recovered.selection;
+      recoveredKineticHighlightCount = recovered.matchedCount;
+    }
+  }
+
+  const rawTlKineticMode = tl?.kineticSubtitleMode;
+  const kineticSubtitleMode: KineticSubtitleMode | undefined =
+    rawTlKineticMode === 'off' ||
+    rawTlKineticMode === 'highlights' ||
+    rawTlKineticMode === 'all'
+      ? rawTlKineticMode
+      : hasDiskKineticSubtitlesAss
+        ? 'highlights'
+        : undefined;
+
+  return {
+    selectiveSubtitles,
+    hasDiskSubtitlesSrt: filteredDiskSelective.length > 0,
+    legacyFullTranscriptSrtIgnored,
+    burnSubtitles,
+    transcriptSegments,
+    ...(kineticSubtitleMode ? { kineticSubtitleMode } : {}),
+    kineticHighlightSelection,
+    hasDiskKineticSubtitlesAss,
+    recoveredKineticHighlightCount,
+  };
+}
+
 /**
  * v4.9.3: Applies 0-LLM Broadcast Theme + 0px Sharp Opening deterministically to project custom_html
  * files on disk (strictly confined inside `projectDir`; never touches brand_intro.html).
@@ -8043,7 +8244,7 @@ export function createDefaultCuratorLlmInvoker(params: {
 }): CuratorLlmInvoker {
   const {
     keyPool,
-    requestedModel = 'gemini-4-hydrogen',
+    requestedModel = 'gemini-4-helium',
     llmConfig,
     prioritizeFirstKey = false,
     allowVisionGeminiFallback = true,
@@ -14854,7 +15055,7 @@ export function createMotionBatchManager(options?: CreateMotionBatchManagerOptio
             : [];
           const llmInvoker = createDefaultCuratorLlmInvoker({
             keyPool: workerContext.keyPool,
-            requestedModel: 'gemini-4-hydrogen',
+            requestedModel: 'gemini-4-helium',
             llmConfig: resolvedWorkerLlmConfig,
             prioritizeFirstKey: Boolean(workerContext.prioritizeFirstKey),
             allowVisionGeminiFallback: true,
@@ -16924,7 +17125,7 @@ async function startServer() {
         images = [],
         timingPlan = [],
         totalAudioDuration = 0,
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
       } = req.body as {
         transcriptSegments?: Array<{ startSec: number; endSec: number; text: string }>;
         images?: Array<{ orderNumber: number; filename: string; cleanTitle: string }>;
@@ -17338,7 +17539,7 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
         styleDirection = '',
         targetSceneCount = 0,
         maxSceneDurationSec = 60,
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
         studioFlow,
       } = payload;
 
@@ -19803,8 +20004,8 @@ ${enrichPayloadText}`;
         llmConfig.provider === 'custom_openai'
           ? `Colab ${llmConfig.customModel || 'qwen4'}`
           : llmConfig.customBaseUrl
-            ? `gemini-4-hydrogen / Colab ${llmConfig.customModel || 'qwen4'}`
-            : 'gemini-4-hydrogen';
+            ? `gemini-4-helium / Colab ${llmConfig.customModel || 'qwen4'}`
+            : 'gemini-4-helium';
 
       const startElapsedMs = Math.max(0, Date.now() - planStartedAt);
       const startPct = Math.round(((blockIndex - 1) / totalBlocks) * 100);
@@ -19949,7 +20150,7 @@ ${enrichPayloadText}`;
         previousConsecutiveStaticCount = 0,
         previousSceneSummary = '',
         documentaryContext = '',
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
       } = req.body as {
         segments?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
         transcript?: Array<{ segIdx?: number; idx?: number; startSec: number; endSec: number; text: string }>;
@@ -20147,7 +20348,7 @@ ${enrichPayloadText}`;
         indexedSegments = [],
         segments: rawSegments = [],
         documentaryContext = '',
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
         mode = 'offline',
       } = req.body as {
         indexedSegments?: Array<{ idx?: number; startSec: number; endSec: number; text: string }>;
@@ -20502,7 +20703,7 @@ GÖREVİN: Yukarıdaki #${firstSegIdx} ile #${lastSegIdx} arasındaki TÜM satı
         defaultDurationSec = 7,
         chapterSilenceThresholdSec,
         minSilenceGapSec: rawMinSilenceGapSec,
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
         mode = 'offline',
         ttsCleanedScript,
       } = req.body as {
@@ -20942,7 +21143,7 @@ Yukarıdaki belgesel transkripti için ana bölüm geçişlerini (${minChapters}
         minSilenceGapSec: rawAuditSilenceGapSec,
         maxSceneSec,
         maxVisualDuration,
-        model = 'gemini-4-hydrogen',
+        model = 'gemini-4-helium',
         mode,
         skipAi = false,
       } = req.body as {
@@ -21138,7 +21339,7 @@ KURALLAR:
 
             const { response, modelUsed: used } = await generateContentWithKeyAndModelFailover({
               keyPool,
-              requestedModel: model || 'gemini-4-hydrogen',
+              requestedModel: model || 'gemini-4-helium',
               contents: refereePrompt,
               label: `audit-sync:batch-${Math.floor(bStart / BATCH_SIZE) + 1}`,
               prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
@@ -21661,8 +21862,25 @@ KURALLAR:
         ? resolveSafePathWithin(projectDir, 'transcript.json')
         : null;
 
-      // v4.0-D + v4.6.3: serialise per project + atomic temp->rename for both timeline.json & transcript.json
+      // v4.0-D + v4.6.3 + v5.2.19: serialise per project + atomic temp->rename for both timeline.json & transcript.json
+      // Preserve existing project-isolated kineticHighlightSelection on disk when omitted in incoming save payload.
       await withProjectTimelineLock(rawSlug, async () => {
+        if (
+          timelineToSave.kineticHighlightSelection === undefined &&
+          fs.existsSync(timelinePath)
+        ) {
+          try {
+            const existingRaw = await readJsonWithRetry<Record<string, unknown>>(timelinePath);
+            const existingSel = sanitizeKineticHighlightSelection(
+              existingRaw?.kineticHighlightSelection
+            );
+            if (Object.keys(existingSel).length > 0) {
+              timelineToSave.kineticHighlightSelection = existingSel;
+            }
+          } catch {
+            // ignore unreadable prior timeline.json
+          }
+        }
         await writeJsonFileAtomic(timelinePath, timelineToSave);
         if (transcriptPayloadToWrite && transcriptPath) {
           await writeJsonFileAtomic(transcriptPath, transcriptPayloadToWrite);
@@ -21678,12 +21896,12 @@ KURALLAR:
         typeof body.subtitlesSrt === 'string' && body.subtitlesSrt.trim().length > 0
           ? body.subtitlesSrt
           : '';
-      // v4.9.3: Do NOT overwrite an existing project subtitles.srt (e.g. selective verse/quote .SRT)
-      // with full transcript fallback when body.subtitlesSrt was omitted.
+      // v4.9.3 + v5.2.19: Do NOT overwrite an existing project subtitles.srt, and NEVER auto-create a
+      // legacy full-transcript subtitles.srt when `burnSubtitles` is not explicitly enabled.
       const existingDiskSrtNonEmpty = Boolean(
         srtPath && fs.existsSync(srtPath) && fs.statSync(srtPath).size > 0
       );
-      if (!srtToWrite && !existingDiskSrtNonEmpty) {
+      if (!srtToWrite && !existingDiskSrtNonEmpty && timelineToSave.burnSubtitles === true) {
         const fallbackSegments =
           extractTranscriptSegmentsList(body.transcriptSegments).length > 0
             ? extractTranscriptSegmentsList(body.transcriptSegments)
@@ -21706,7 +21924,11 @@ KURALLAR:
         }
       }
 
-      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+      // v5.2.19: Never overwrite an existing non-empty kinetic_subtitles.ass with an empty / 0-cue script
+      if (
+        typeof body.kineticSubtitlesAss === 'string' &&
+        hasKineticAssDialogueEvents(body.kineticSubtitlesAss)
+      ) {
         const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
         if (kineticAssPath) {
           await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
@@ -23181,7 +23403,7 @@ KURALLAR:
       const pixabayKey = resolvePixabayKey(req);
       const keyPool = resolveGeminiKeyPool(req);
       const llmConfig = resolveLlmConfigFromRequest(req);
-      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const requestedModel = String(body.model || 'gemini-4-helium').trim() || 'gemini-4-helium';
       const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
       const curatorLlmInvoker = canUseAiCurator
         ? createDefaultCuratorLlmInvoker({
@@ -24733,7 +24955,7 @@ KURALLAR:
       const aiMediaCuratorEnabled = body.aiMediaCuratorEnabled !== false;
       const keyPool = resolveGeminiKeyPool(req);
       const llmConfig = resolveLlmConfigFromRequest(req);
-      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const requestedModel = String(body.model || 'gemini-4-helium').trim() || 'gemini-4-helium';
       const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
       const curatorLlmInvoker = canUseAiCurator
         ? createDefaultCuratorLlmInvoker({
@@ -25670,7 +25892,7 @@ KURALLAR:
 
       const keyPool = resolveGeminiKeyPool(req);
       const llmConfig = resolveLlmConfigFromRequest(req);
-      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const requestedModel = String(body.model || 'gemini-4-helium').trim() || 'gemini-4-helium';
       const canUseAiCurator = aiMediaCuratorEnabled && hasActiveLlmBackend(keyPool, llmConfig);
       const curatorLlmInvoker = canUseAiCurator
         ? createDefaultCuratorLlmInvoker({
@@ -26340,7 +26562,7 @@ KURALLAR:
 
       const keyPool = resolveGeminiKeyPool(req);
       const llmConfig = resolveLlmConfigFromRequest(req);
-      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim();
+      const requestedModel = String(body.model || 'gemini-4-helium').trim();
 
       interface VisionTarget {
         sceneId: string;
@@ -26665,7 +26887,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         req,
         keyPool,
         llmConfig,
-        requestedModel: String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen',
+        requestedModel: String(body.model || 'gemini-4-helium').trim() || 'gemini-4-helium',
         title,
         era: String(body.era || '').trim(),
         transcriptExcerpt: String(body.transcriptExcerpt || '').trim(),
@@ -27214,7 +27436,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
       const keyPool = resolveGeminiKeyPool(req);
       const llmConfig = resolveLlmConfigFromRequest(req);
-      const requestedModel = String(body.model || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+      const requestedModel = String(body.model || 'gemini-4-helium').trim() || 'gemini-4-helium';
 
       if (!hasActiveLlmBackend(keyPool, llmConfig)) {
         res.status(400).json({
@@ -27432,7 +27654,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
 
           const llmInvoker = createDefaultCuratorLlmInvoker({
             keyPool,
-            requestedModel: 'gemini-4-hydrogen',
+            requestedModel: 'gemini-4-helium',
             llmConfig,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
             allowVisionGeminiFallback: true,
@@ -28485,7 +28707,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       const detectedAudioFile = await findExistingProjectAudioFile(projectDir);
-      const diskSelectiveSubtitles = await loadDiskSelectiveSubtitles(projectDir);
+      const [diskSelectiveSubtitles, diskTranscriptSegments, diskKineticAssText] =
+        await Promise.all([
+          loadDiskSelectiveSubtitles(projectDir),
+          loadDiskTranscriptSegments(projectDir),
+          loadDiskKineticSubtitlesAss(projectDir),
+        ]);
       let rawText: string | null = null;
       try {
         rawText = await fsp.readFile(timelinePath, 'utf-8');
@@ -28523,6 +28750,12 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           projectBrandMoodPreset ?? DEFAULT_VISUAL_MOOD_PRESET;
         const resolvedCulturalMotif: CulturalMotifId =
           projectBrandCulturalMotif ?? DEFAULT_CULTURAL_MOTIF_ID;
+        const hydrated = resolveProjectSubtitlesAndKineticHydration({
+          diskSelectiveSubtitles,
+          diskTranscriptSegments,
+          diskKineticAssText,
+          timelineRecord: null,
+        });
         res.json({
           ok: true,
           projectSlug: rawSlug,
@@ -28536,10 +28769,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           motionThemeId: resolvedThemeId,
           visualMoodPreset: resolvedMoodPreset,
           culturalMotif: resolvedCulturalMotif,
-          selectiveSubtitles: diskSelectiveSubtitles,
-          dialogueSubtitles: diskSelectiveSubtitles,
-          hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
-          burnSubtitles: diskSelectiveSubtitles.length > 0,
+          selectiveSubtitles: hydrated.selectiveSubtitles,
+          dialogueSubtitles: hydrated.selectiveSubtitles,
+          hasDiskSubtitlesSrt: hydrated.hasDiskSubtitlesSrt,
+          legacyFullTranscriptSrtIgnored: hydrated.legacyFullTranscriptSrtIgnored,
+          burnSubtitles: hydrated.burnSubtitles,
+          transcriptSegments: hydrated.transcriptSegments,
+          ...(hydrated.kineticSubtitleMode
+            ? { kineticSubtitleMode: hydrated.kineticSubtitleMode }
+            : {}),
+          kineticHighlightSelection: hydrated.kineticHighlightSelection,
+          hasDiskKineticSubtitlesAss: hydrated.hasDiskKineticSubtitlesAss,
+          recoveredKineticHighlightCount: hydrated.recoveredKineticHighlightCount,
           audioStreamUrl: detectedAudioFile
             ? `/api/projects/${encodeURIComponent(rawSlug)}/audio`
             : null,
@@ -28798,30 +29039,31 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         projectBrandCulturalMotif ??
         DEFAULT_CULTURAL_MOTIF_ID;
 
-      // v4.9.3: Auto-hydrate selective subtitles from projects/<slug>/subtitles.srt on disk when timeline has none
+      // v4.9.3 + v5.2.19: Safe project-isolated hydration of selective subtitles, transcript.json & kinetic_subtitles.ass
+      const hydrated = resolveProjectSubtitlesAndKineticHydration({
+        diskSelectiveSubtitles,
+        diskTranscriptSegments,
+        diskKineticAssText,
+        timelineRecord: tlRecord,
+      });
+
       const tlSelective = Array.isArray(tlRecord.selectiveSubtitles)
         ? (tlRecord.selectiveSubtitles as unknown[])
         : [];
       const tlDialogue = Array.isArray(tlRecord.dialogueSubtitles)
         ? (tlRecord.dialogueSubtitles as unknown[])
         : [];
-      const resolvedSelectiveSubtitles =
-        tlSelective.length > 0
-          ? tlSelective
-          : tlDialogue.length > 0
-            ? tlDialogue
-            : diskSelectiveSubtitles;
-
-      if (resolvedSelectiveSubtitles.length > 0) {
+      if (hydrated.selectiveSubtitles.length > 0) {
         if (tlSelective.length === 0) {
-          tlRecord.selectiveSubtitles = resolvedSelectiveSubtitles;
+          tlRecord.selectiveSubtitles = hydrated.selectiveSubtitles;
         }
         if (tlDialogue.length === 0) {
-          tlRecord.dialogueSubtitles = resolvedSelectiveSubtitles;
+          tlRecord.dialogueSubtitles = hydrated.selectiveSubtitles;
         }
       }
-      const resolvedBurnSubtitles =
-        resolvedSelectiveSubtitles.length > 0 ? true : Boolean(tlRecord.burnSubtitles);
+      if (Object.keys(hydrated.kineticHighlightSelection).length > 0) {
+        tlRecord.kineticHighlightSelection = hydrated.kineticHighlightSelection;
+      }
       const rawSubSync = tlRecord.subtitleSyncOffsetSec;
       const resolvedSubtitleSyncOffsetSec =
         typeof rawSubSync === 'number' && Number.isFinite(rawSubSync)
@@ -28841,10 +29083,18 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         motionThemeId: resolvedThemeId,
         visualMoodPreset: resolvedMoodPreset,
         culturalMotif: resolvedCulturalMotif,
-        selectiveSubtitles: resolvedSelectiveSubtitles,
-        dialogueSubtitles: resolvedSelectiveSubtitles,
-        hasDiskSubtitlesSrt: diskSelectiveSubtitles.length > 0,
-        burnSubtitles: resolvedBurnSubtitles,
+        selectiveSubtitles: hydrated.selectiveSubtitles,
+        dialogueSubtitles: hydrated.selectiveSubtitles,
+        hasDiskSubtitlesSrt: hydrated.hasDiskSubtitlesSrt,
+        legacyFullTranscriptSrtIgnored: hydrated.legacyFullTranscriptSrtIgnored,
+        burnSubtitles: hydrated.burnSubtitles,
+        transcriptSegments: hydrated.transcriptSegments,
+        ...(hydrated.kineticSubtitleMode
+          ? { kineticSubtitleMode: hydrated.kineticSubtitleMode }
+          : {}),
+        kineticHighlightSelection: hydrated.kineticHighlightSelection,
+        hasDiskKineticSubtitlesAss: hydrated.hasDiskKineticSubtitlesAss,
+        recoveredKineticHighlightCount: hydrated.recoveredKineticHighlightCount,
         ...(resolvedSubtitleSyncOffsetSec !== undefined
           ? { subtitleSyncOffsetSec: Object.is(resolvedSubtitleSyncOffsetSec, -0) ? 0 : resolvedSubtitleSyncOffsetSec }
           : {}),
@@ -29947,7 +30197,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         }
       }
 
-      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+      if (
+        typeof body.kineticSubtitlesAss === 'string' &&
+        hasKineticAssDialogueEvents(body.kineticSubtitlesAss)
+      ) {
         const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
         if (kineticAssPath) {
           await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
@@ -31470,7 +31723,10 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const assPath = resolveSafePathWithin(projectDir, 'chapters.ass');
         if (assPath) await fsp.writeFile(assPath, body.chaptersAss, 'utf-8');
       }
-      if (typeof body.kineticSubtitlesAss === 'string' && body.kineticSubtitlesAss.trim().length > 0) {
+      if (
+        typeof body.kineticSubtitlesAss === 'string' &&
+        hasKineticAssDialogueEvents(body.kineticSubtitlesAss)
+      ) {
         const kineticAssPath = resolveSafePathWithin(projectDir, 'kinetic_subtitles.ass');
         if (kineticAssPath) await fsp.writeFile(kineticAssPath, body.kineticSubtitlesAss, 'utf-8');
       }

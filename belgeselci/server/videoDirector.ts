@@ -905,7 +905,7 @@ export async function generateVideoJobsWithAi(params: {
 
     return {
       jobs,
-      modelUsed: res.modelUsed || 'gemini-4-hydrogen',
+      modelUsed: res.modelUsed || 'gemini-4-helium',
       projectTitle: compiled.projectTitle,
       selectedScenes: compiled.selectedScenes,
       ...(savedPath ? { savedPath } : {}),

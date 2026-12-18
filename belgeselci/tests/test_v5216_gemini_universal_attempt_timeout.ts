@@ -311,10 +311,10 @@ async function main(): Promise<void> {
       });
 
       assert.equal(resCascade.modelUsed, 'Colab · qwen4:latest');
+      // v5.2.19: Both Hydrogen and Helium use fast timeout (55s/110s) when another Gemini model follows next!
       assert.deepEqual(traceCascade, [
         'gemini:gemini-4-hydrogen:CASCADE_K1',
         'gemini:gemini-4-helium:CASCADE_K1',
-        'gemini:gemini-4-helium:CASCADE_K2',
         'gemini:gemini-3.8-flash:CASCADE_K1',
         'gemini:gemini-3.8-flash:CASCADE_K2',
         'colab:qwen4:latest',

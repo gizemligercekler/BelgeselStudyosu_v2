@@ -18,6 +18,7 @@ import {
   DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   EffectsConfidence,
   FIXED_DISSOLVE_SEC,
+  KineticHighlightSelectionMap,
   KineticSubtitleMode,
   KineticSubtitleSceneOverride,
   MAX_SCENE_EXTRA_SFX,
@@ -71,6 +72,7 @@ export interface ExportTimelinePayload {
   subtitleSyncOffsetSec?: number;
   kineticSubtitleMode?: KineticSubtitleMode;
   kineticSubtitlesFile?: string | null;
+  kineticHighlightSelection?: KineticHighlightSelectionMap;
   burnChapterTitles: boolean;
   chapterTitlesFile: string | null;
   chapterTitleStyle?: ChapterTitleStyleConfig;
@@ -349,9 +351,23 @@ export function buildTimelineJson(
   culturalMotif?: CulturalMotifId,
   subtitleSyncOffsetSec: number = DEFAULT_SUBTITLE_SYNC_OFFSET_SEC,
   videoEncoderMode: VideoEncoderMode = 'auto',
-  youtubeCtaPlacements?: YoutubeCtaPlacement[]
+  youtubeCtaPlacements?: YoutubeCtaPlacement[],
+  kineticHighlightSelection?: KineticHighlightSelectionMap
 ): ExportTimelinePayload {
   const normalizedYoutubeCtaPlacements = normalizeYoutubeCtaPlacements(youtubeCtaPlacements);
+  const sanitizedKineticHighlightSelection: KineticHighlightSelectionMap | undefined =
+    kineticHighlightSelection &&
+    typeof kineticHighlightSelection === 'object' &&
+    !Array.isArray(kineticHighlightSelection)
+      ? Object.fromEntries(
+          Object.entries(kineticHighlightSelection).filter(
+            ([k, v]) => typeof k === 'string' && k.trim().length > 0 && typeof v === 'boolean'
+          )
+        )
+      : undefined;
+  const hasKineticHighlightSelection = Boolean(
+    sanitizedKineticHighlightSelection && Object.keys(sanitizedKineticHighlightSelection).length > 0
+  );
   const safeSubtitleSyncOffsetSec = clampSubtitleSyncOffsetSec(subtitleSyncOffsetSec);
   const includeChapters = burnChapterTitles && chapterTitles.length > 0;
   const includeKinetic = kineticSubtitleMode !== 'off' && hasKineticSubtitles;
@@ -520,6 +536,9 @@ export function buildTimelineJson(
           kineticSubtitleMode: 'off' as KineticSubtitleMode,
           kineticSubtitlesFile: null,
         }),
+    ...(hasKineticHighlightSelection
+      ? { kineticHighlightSelection: sanitizedKineticHighlightSelection }
+      : {}),
     burnChapterTitles: includeChapters,
     chapterTitlesFile: includeChapters ? 'chapters.ass' : null,
     ...(includeChapters

@@ -53,12 +53,12 @@ async function main(): Promise<void> {
     {
       assert.deepEqual(
         [...GEMINI_MODEL_FAILOVER_CHAIN],
-        ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash'],
-        'GEMINI_MODEL_FAILOVER_CHAIN must be [gemini-4-hydrogen, gemini-4-helium, gemini-3.8-flash]'
+        ['gemini-4-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash'],
+        'GEMINI_MODEL_FAILOVER_CHAIN must be [gemini-4-helium, gemini-4-hydrogen, gemini-3.8-flash]'
       );
       assert.deepEqual(
         [...SELECTABLE_GEMINI_MODELS],
-        ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash']
+        ['gemini-4-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash']
       );
       assert.equal(
         (GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-3.1-flash-lite'),
@@ -564,14 +564,14 @@ async function main(): Promise<void> {
           expected: 'gemini-4-helium → gemini-4-hydrogen → Colab (qwen4:latest)',
         },
         {
-          name: 'Stale flash-lite sanitized to 4-tier Hydrogen route',
+          name: 'Stale flash-lite sanitized to 4-tier Helium-first route',
           settings: {
             llmProvider: 'gemini_with_custom_fallback',
             alignmentModel: 'gemini-3.1-flash-lite',
             customLlmModel: 'qwen4:latest',
             allowFlashFallback: true,
           },
-          expected: 'gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)',
+          expected: 'gemini-4-helium → gemini-4-hydrogen → gemini-3.8-flash → Colab (qwen4:latest)',
         },
       ];
 
@@ -597,11 +597,11 @@ async function main(): Promise<void> {
         'utf-8'
       );
       assert.ok(
-        settingsModalSrc.includes('gemini-4-helium (2. Sıra Akıllı Yedek)'),
-        'SettingsModal must mark gemini-4-helium as 2nd-tier backup'
+        settingsModalSrc.includes('gemini-4-helium (1. Öncelik · Varsayılan)'),
+        'SettingsModal must mark gemini-4-helium as 1st-tier default'
       );
       assert.ok(
-        settingsModalSrc.includes('gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)'),
+        settingsModalSrc.includes('gemini-4-helium → gemini-4-hydrogen → gemini-3.8-flash → Colab (qwen4:latest)'),
         'SettingsModal must display the official 4-tier route'
       );
       assert.ok(

@@ -317,9 +317,16 @@ export function extractTimedWordsFromSegments(
     const seg = segments[segIdx];
     if (!seg) continue;
 
-    const segStart = Number.isFinite(seg.startSec) ? Math.max(0, seg.startSec) : 0;
-    const segEnd = Number.isFinite(seg.endSec)
-      ? Math.max(segStart + 0.05, seg.endSec)
+    const segRaw = seg as TranscriptSegment & { start?: number; end?: number };
+    const rawStartSec = Number.isFinite(segRaw.startSec)
+      ? segRaw.startSec
+      : Number(segRaw.start);
+    const rawEndSec = Number.isFinite(segRaw.endSec)
+      ? segRaw.endSec
+      : Number(segRaw.end);
+    const segStart = Number.isFinite(rawStartSec) ? Math.max(0, rawStartSec) : 0;
+    const segEnd = Number.isFinite(rawEndSec)
+      ? Math.max(segStart + 0.05, rawEndSec)
       : segStart + 0.5;
 
     const nativeWords = Array.isArray(seg.words) ? seg.words : [];
@@ -803,7 +810,16 @@ export function getKineticHighlightCandidates(
   const maxAutoHighlights = Math.max(1, Math.min(24, options.maxAutoHighlights ?? 18));
   const closingFarewellGuardSec = Math.max(0, options.closingFarewellGuardSec ?? 15.0);
   const selectionMap = options.highlightSelection || {};
-  const selectiveSubtitles = options.selectiveSubtitles;
+  // v5.2.19: Guard against legacy full-transcript .srt arrays accidentally passed as `selectiveSubtitles`
+  // (which cover 70%+ of all segments and would otherwise wipe out every kinetic candidate to `0 aday`).
+  const rawSelective = options.selectiveSubtitles;
+  const selectiveSubtitles =
+    Array.isArray(rawSelective) &&
+    rawSelective.length >= 100 &&
+    segments.length > 0 &&
+    rawSelective.length >= segments.length * 0.7
+      ? undefined
+      : rawSelective;
 
   const { words } = extractTimedWordsFromSegments(segments);
   if (words.length === 0) return [];
@@ -1008,6 +1024,15 @@ export function buildKineticCueGroups(
   const results: KineticCueGroup[] = [];
   let groupCounter = 0;
 
+  const rawSelectiveForAll = options.selectiveSubtitles;
+  const effectiveSelectiveForAll =
+    Array.isArray(rawSelectiveForAll) &&
+    rawSelectiveForAll.length >= 100 &&
+    segments.length > 0 &&
+    rawSelectiveForAll.length >= segments.length * 0.7
+      ? undefined
+      : rawSelectiveForAll;
+
   for (const utterance of utterances) {
     const chunks = partitionUtteranceIntoCleanChunks(utterance, minWords, maxWords, maxChars);
 
@@ -1028,7 +1053,7 @@ export function buildKineticCueGroups(
       const text = joinWordsText(chunk);
       if (
         !forceOn &&
-        overlapsSelectiveSubtitles(startSec, endSec, options.selectiveSubtitles, 0.15)
+        overlapsSelectiveSubtitles(startSec, endSec, effectiveSelectiveForAll, 0.15)
       ) {
         continue;
       }
@@ -1632,4 +1657,140 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`
 
   if (events.length === 0) return '';
   return `${header}\n${events.join('\n')}\n`;
+}
+
+export interface KineticAssCapsuleWindow {
+  startSec: number;
+  endSec: number;
+}
+
+function parseAssTimestampToSec(raw: string): number | null {
+  const m = String(raw || '')
+    .trim()
+    .match(/^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$/);
+  if (!m) return null;
+  const h = Number.parseInt(m[1], 10);
+  const min = Number.parseInt(m[2], 10);
+  const sec = Number.parseInt(m[3], 10);
+  const fracRaw = m[4];
+  const frac =
+    fracRaw.length === 1
+      ? Number.parseInt(fracRaw, 10) / 10
+      : fracRaw.length === 2
+        ? Number.parseInt(fracRaw, 10) / 100
+        : Number.parseInt(fracRaw.slice(0, 3), 10) / 1000;
+  if (!Number.isFinite(h) || !Number.isFinite(min) || !Number.isFinite(sec) || !Number.isFinite(frac)) {
+    return null;
+  }
+  return roundMs(h * 3600 + min * 60 + sec + frac);
+}
+
+/**
+ * v5.2.19: Pure helper that extracts original `KineticCapsule` display windows
+ * (`{ startSec, endSec }[]`) from an existing `kinetic_subtitles.ass` script.
+ */
+export function parseKineticCapsuleWindowsFromAss(assText: string): KineticAssCapsuleWindow[] {
+  if (typeof assText !== 'string' || !assText.trim()) return [];
+  const lines = assText.split(/\r?\n/);
+  const windows: KineticAssCapsuleWindow[] = [];
+
+  for (const line of lines) {
+    if (!line.startsWith('Dialogue:')) continue;
+    const body = line.slice('Dialogue:'.length);
+    const parts = body.split(',');
+    if (parts.length < 4) continue;
+    const style = (parts[3] || '').trim();
+    if (style !== 'KineticCapsule') continue;
+    const startSec = parseAssTimestampToSec(parts[1] || '');
+    const endSec = parseAssTimestampToSec(parts[2] || '');
+    if (startSec === null || endSec === null || endSec <= startSec) continue;
+    windows.push({ startSec, endSec });
+  }
+
+  windows.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  return windows;
+}
+
+/**
+ * v5.2.19: Returns true iff the given `.ass` content contains at least one real
+ * `Dialogue:` event (e.g. `KineticCapsule`), protecting existing non-empty disk `.ass`
+ * files from ever being overwritten by an empty/header-only `.ass`.
+ */
+export function hasKineticAssDialogueEvents(assText: string | null | undefined): boolean {
+  if (typeof assText !== 'string' || !assText.trim()) return false;
+  if (parseKineticCapsuleWindowsFromAss(assText).length > 0) return true;
+  return /^Dialogue:\s*\d+,/m.test(assText);
+}
+
+/**
+ * v5.2.19: Recovers a project's `KineticHighlightSelectionMap` by matching original
+ * `KineticCapsule` time windows from `kinetic_subtitles.ass` against
+ * `getKineticHighlightCandidates(...)`.
+ */
+export function recoverKineticHighlightSelectionFromAss(
+  assText: string,
+  candidates: ReadonlyArray<KineticHighlightCandidate>,
+  toleranceSec = 0.45
+): {
+  selection: KineticHighlightSelectionMap;
+  matchedCount: number;
+  totalCapsules: number;
+} {
+  const windows = parseKineticCapsuleWindowsFromAss(assText);
+  if (windows.length === 0 || !Array.isArray(candidates) || candidates.length === 0) {
+    return { selection: {}, matchedCount: 0, totalCapsules: windows.length };
+  }
+
+  const tol = Math.max(0.1, Number.isFinite(toleranceSec) ? toleranceSec : 0.45);
+  const matchedKeys = new Set<string>();
+
+  for (const win of windows) {
+    const winDur = Math.max(0.05, win.endSec - win.startSec);
+    let bestCand: KineticHighlightCandidate | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+
+    for (const cand of candidates) {
+      if (matchedKeys.has(cand.key)) continue;
+      const startDiff = Math.abs(cand.startSec - win.startSec);
+      const endDiff = Math.abs(cand.endSec - win.endSec);
+      const ovStart = Math.max(cand.startSec, win.startSec);
+      const ovEnd = Math.min(cand.endSec, win.endSec);
+      const ovDur = Math.max(0, ovEnd - ovStart);
+      const candDur = Math.max(0.05, cand.endSec - cand.startSec);
+      const ovRatio = ovDur / Math.min(winDur, candDur);
+
+      const isCloseMatch = startDiff <= tol && endDiff <= tol;
+      const isStrongOverlap = ovRatio >= 0.7 && startDiff <= Math.max(tol, 0.8);
+      if (!isCloseMatch && !isStrongOverlap) continue;
+
+      const dist = startDiff + endDiff;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestCand = cand;
+      }
+    }
+
+    if (bestCand) {
+      matchedKeys.add(bestCand.key);
+    }
+  }
+
+  if (matchedKeys.size === 0) {
+    return { selection: {}, matchedCount: 0, totalCapsules: windows.length };
+  }
+
+  const selection: KineticHighlightSelectionMap = {};
+  for (const cand of candidates) {
+    if (matchedKeys.has(cand.key)) {
+      selection[cand.key] = true;
+    } else if (cand.isAutoSelected) {
+      selection[cand.key] = false;
+    }
+  }
+
+  return {
+    selection,
+    matchedCount: matchedKeys.size,
+    totalCapsules: windows.length,
+  };
 }

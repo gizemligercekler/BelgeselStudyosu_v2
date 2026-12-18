@@ -28,6 +28,8 @@ import {
   EditorSettings,
   EraAnchorSheet,
   GeneratedScenePlanItem,
+  KineticHighlightSelectionMap,
+  KineticSubtitleMode,
   MotionThemeId,
   MotionThemePalette,
   PacingRadarReport,
@@ -150,10 +152,12 @@ export function formatActiveLlmEngineLabel(settings?: EditorSettings): string {
   const provider = String(settings?.llmProvider || 'gemini');
   const customModel = (settings?.customLlmModel || '').trim();
   const customUrl = (settings?.customLlmBaseUrl || '').trim();
-  const geminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
-  const geminiDisplay = geminiModel.toLowerCase().includes('hydrogen')
-    ? 'Gemini 4 Hydrogen'
-    : geminiModel;
+  const geminiModel = (settings?.alignmentModel || 'gemini-4-helium').trim() || 'gemini-4-helium';
+  const geminiDisplay = geminiModel.toLowerCase().includes('helium')
+    ? 'Gemini 4 Helium'
+    : geminiModel.toLowerCase().includes('hydrogen')
+      ? 'Gemini 4 Hydrogen'
+      : geminiModel;
 
   if (provider === 'custom_openai') {
     return customModel ? `Colab (${customModel})` : customUrl ? 'Colab · Özel Sunucu' : 'Colab';
@@ -802,13 +806,13 @@ export function buildAlignmentModelChain(
   preferredModel?: string,
   allowFlashFallback = true
 ): string[] {
-  const primary = preferredModel?.trim() || 'gemini-4-hydrogen';
+  const primary = preferredModel?.trim() || 'gemini-4-helium';
   const order = allowFlashFallback
-    ? [primary, 'gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash']
+    ? [primary, 'gemini-4-helium', 'gemini-4-hydrogen', 'gemini-3.8-flash']
     : [
-        /flash/i.test(primary) ? 'gemini-4-hydrogen' : primary,
-        'gemini-4-hydrogen',
+        /flash/i.test(primary) ? 'gemini-4-helium' : primary,
         'gemini-4-helium',
+        'gemini-4-hydrogen',
       ];
   return Array.from(new Set(order));
 }
@@ -874,7 +878,7 @@ export async function alignImagesWithTranscript(
 
   return {
     scenes,
-    modelUsed: data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-hydrogen',
+    modelUsed: data.modelUsed || modelChain[usedModelIndex] || 'gemini-4-helium',
   };
 }
 
@@ -1062,7 +1066,7 @@ export async function generateScenePlanWithHydrogen(
     : openingSnippet;
 
   // Server manages multi-key round-robin + 60s cooldown + 3-model failover in a single call
-  const preferredModel = 'gemini-4-hydrogen';
+  const preferredModel = 'gemini-4-helium';
   const allScenes: GeneratedScenePlanItem[] = [];
   let lastModelUsed = preferredModel;
   const planStartedAt = Date.now();
@@ -1386,7 +1390,7 @@ export async function extractDialogueSubtitlesWithHydrogen(
     .slice(0, 800);
 
   const allEntries: DialogueSubtitleEntry[] = [];
-  let lastModelUsed = 'gemini-4-hydrogen';
+  let lastModelUsed = 'gemini-4-helium';
   let lastModeUsed: 'offline' | 'ai' = 'ai';
 
   for (let bIdx = 0; bIdx < windows.length; bIdx++) {
@@ -1431,7 +1435,7 @@ export async function extractDialogueSubtitlesWithHydrogen(
         body: JSON.stringify({
           indexedSegments,
           documentaryContext,
-          model: 'gemini-4-hydrogen',
+          model: 'gemini-4-helium',
           mode: 'ai',
         }),
       },
@@ -1439,7 +1443,7 @@ export async function extractDialogueSubtitlesWithHydrogen(
       options
     );
 
-    lastModelUsed = data.modelUsed || 'gemini-4-hydrogen';
+    lastModelUsed = data.modelUsed || 'gemini-4-helium';
     if (data.modeUsed) lastModeUsed = data.modeUsed;
 
     const rawEntries = Array.isArray(data.entries) ? data.entries : [];
@@ -1570,7 +1574,7 @@ export async function extractChapterTitlesWithHydrogen(
         defaultDurationSec,
         chapterSilenceThresholdSec: thresholdSec,
         mode,
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-4-helium',
         ...(hasTtsScript ? { ttsCleanedScript: options?.ttsCleanedScript } : {}),
       }),
     },
@@ -1596,7 +1600,7 @@ export async function extractChapterTitlesWithHydrogen(
 
   return {
     chapters,
-    modelUsed: data.modelUsed || (mode === 'offline' ? '0-AI Sessizlik Motoru' : 'gemini-4-hydrogen'),
+    modelUsed: data.modelUsed || (mode === 'offline' ? '0-AI Sessizlik Motoru' : 'gemini-4-helium'),
     modeUsed: data.modeUsed || mode,
   };
 }
@@ -1736,7 +1740,7 @@ export async function auditSyncWithServer(
           ? { maxSceneSec: params.maxSceneSec }
           : {}),
         mode,
-        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        model: settings.alignmentModel || 'gemini-4-helium',
         skipAi: mode === 'offline',
       }),
     },
@@ -2309,7 +2313,7 @@ export async function regenerateSceneRangeWithServer(
         previousConsecutiveStaticCount: params.previousConsecutiveStaticCount ?? 0,
         previousSceneSummary: params.previousSceneSummary ?? '',
         documentaryContext: params.documentaryContext ?? '',
-        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        model: settings.alignmentModel || 'gemini-4-helium',
       }),
     },
     'Kaymış sahne aralığını yeniden planlama',
@@ -2344,7 +2348,7 @@ export async function regenerateSceneRangeWithServer(
         ? { warningNote: sc.warningNote.trim() }
         : {}),
     })),
-    modelUsed: data.modelUsed || settings.alignmentModel || 'gemini-4-hydrogen',
+    modelUsed: data.modelUsed || settings.alignmentModel || 'gemini-4-helium',
   };
 }
 
@@ -3325,7 +3329,7 @@ export async function groundAnnotatedPhotoCalloutsApi(
       headers,
       body: JSON.stringify({
         ...payload,
-        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        model: settings.alignmentModel || 'gemini-4-helium',
       }),
     },
     'Vision hedef noktası tespiti'
@@ -3366,7 +3370,7 @@ export async function generateCustomMotionHtmlWithAi(
       headers,
       body: JSON.stringify({
         ...payload,
-        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        model: settings.alignmentModel || 'gemini-4-helium',
       }),
     },
     'AI özel animasyon HTML üretimi'
@@ -3541,8 +3545,14 @@ export interface LoadProjectTimelineResponse {
   selectiveSubtitles?: DialogueSubtitleEntry[];
   dialogueSubtitles?: DialogueSubtitleEntry[];
   hasDiskSubtitlesSrt?: boolean;
+  legacyFullTranscriptSrtIgnored?: boolean;
   burnSubtitles?: boolean;
   subtitleSyncOffsetSec?: number;
+  transcriptSegments?: TranscriptSegment[];
+  kineticSubtitleMode?: KineticSubtitleMode;
+  kineticHighlightSelection?: KineticHighlightSelectionMap;
+  hasDiskKineticSubtitlesAss?: boolean;
+  recoveredKineticHighlightCount?: number;
   audioStreamUrl?: string | null;
 }
 
@@ -4241,7 +4251,7 @@ export async function runVisionAuditNatural(
       headers: buildLlmJsonHeaders(settings),
       body: JSON.stringify({
         projectSlug,
-        model: settings.alignmentModel || 'gemini-4-hydrogen',
+        model: settings.alignmentModel || 'gemini-4-helium',
         scenes: scenes.map((sc) => ({
           id: sc.id,
           orderNumber: sc.orderNumber,
