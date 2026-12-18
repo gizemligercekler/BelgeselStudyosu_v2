@@ -131,6 +131,8 @@ export interface PendingIntakeSample {
 export interface PendingIntakeScanResult {
   mediaLibraryRoot: string;
   pendingCount: number;
+  manualReviewCount: number;
+  totalPendingCount: number;
   aiArchiveCount: number;
   manualCount: number;
   pendingSignature: string;
@@ -224,12 +226,16 @@ export type IntakeClassifyStatus =
 export interface ClassifyAndOrganizeIntakeResult {
   ok: true;
   status: IntakeClassifyStatus;
+  processed: number;
   moved: number;
   deduplicated: number;
   manualReviewNeeded: number;
   skippedManualReview: number;
   failedCount?: number;
   pendingCount: number;
+  remainingPendingCount: number;
+  manualReviewCount?: number;
+  attemptedRelPaths?: string[];
   deferredLlmOffline: boolean;
   modelUsed: string;
   warningMessage?: string;
@@ -250,6 +256,9 @@ export interface ClassifyAndOrganizeIntakeParams {
   extractVideoFrame?: IntakeVideoFrameExtractor;
   parseJsonArray?: <T = Record<string, unknown>>(rawText: string) => T[];
   batchSize?: number;
+  maxItems?: number;
+  includeManualReview?: boolean;
+  excludeRelPaths?: string[];
   minConfidence?: number;
   signal?: AbortSignal;
 }
@@ -335,21 +344,146 @@ export const APPROVED_ARCHIVE_ERAS_TR: readonly ApprovedTaxonomyEntry[] = [
   { id: 'doga_atmosfer', label: 'Doğa / Zamansız' },
 ] as const;
 
-export const APPROVED_ARCHIVE_CATEGORIES_TR: readonly ApprovedTaxonomyEntry[] = [
-  { id: 'mimari_tapinak', label: 'Mimari & Tapınak' },
-  { id: 'rituel_sunak', label: 'Ritüel & Sunak' },
-  { id: 'arkeoloji_eser', label: 'Arkeoloji & Eser' },
-  { id: 'harita_belge', label: 'Harita & Belge' },
-  { id: 'doga_atmosfer', label: 'Doğa & Atmosfer' },
-  { id: 'insan_topluluk', label: 'İnsan & Topluluk' },
-  { id: 'savas_kusatma', label: 'Savaş & Kuşatma' },
-  { id: 'deniz_ticaret', label: 'Deniz & Ticaret' },
-  { id: 'kent_gunluk_yasam', label: 'Kent & Günlük Yaşam' },
-  { id: 'bilim_teknoloji', label: 'Bilim & Teknoloji' },
+export const OFFICIAL_ARCHIVE_CATEGORIES: readonly ApprovedTaxonomyEntry[] = [
+  { id: 'Antik_Mimari', label: 'Antik Mimari' },
+  { id: 'Bilim_ve_Astronomi', label: 'Bilim ve Astronomi' },
+  { id: 'Col_ve_Doga', label: 'Çöl ve Doğa' },
+  { id: 'Deniz_ve_Sehir', label: 'Deniz ve Şehir' },
+  { id: 'Dinler_Tarihi', label: 'Dinler Tarihi' },
+  { id: 'El_Yazmalari_ve_Metinler', label: 'El Yazmaları ve Metinler' },
+  { id: 'Harita_ve_Arsiv', label: 'Harita ve Arşiv' },
+  { id: 'Insan_ve_Portre', label: 'İnsan ve Portre' },
+  { id: 'Savas_ve_Tarih', label: 'Savaş ve Tarih' },
+  { id: 'Soyut_ve_Atmosfer', label: 'Soyut ve Atmosfer' },
 ] as const;
 
+export const APPROVED_ARCHIVE_CATEGORIES_TR: readonly ApprovedTaxonomyEntry[] =
+  OFFICIAL_ARCHIVE_CATEGORIES;
+
+export const OFFICIAL_ARCHIVE_CATEGORY_IDS: ReadonlySet<string> = new Set(
+  OFFICIAL_ARCHIVE_CATEGORIES.map((c) => c.id)
+);
+
+const OFFICIAL_CATEGORY_BY_LOWER = new Map<string, string>(
+  OFFICIAL_ARCHIVE_CATEGORIES.flatMap((c) => [
+    [c.id.toLowerCase(), c.id],
+    [sanitizeAsciiSlug(c.id, 48), c.id],
+    [sanitizeAsciiSlug(c.label, 48), c.id],
+  ])
+);
+
+const LEGACY_CATEGORY_TO_OFFICIAL: Record<string, string> = {
+  // People / portraits / groups
+  insan_topluluk: 'Insan_ve_Portre',
+  insan_portre: 'Insan_ve_Portre',
+  insan_ve_portre: 'Insan_ve_Portre',
+  topluluk: 'Insan_ve_Portre',
+  insan: 'Insan_ve_Portre',
+  insanlar: 'Insan_ve_Portre',
+  portre: 'Insan_ve_Portre',
+  kalabalik: 'Insan_ve_Portre',
+  crowd: 'Insan_ve_Portre',
+  people: 'Insan_ve_Portre',
+  portrait: 'Insan_ve_Portre',
+  // Architecture & archaeology
+  mimari_tapinak: 'Antik_Mimari',
+  antik_mimari: 'Antik_Mimari',
+  mimari: 'Antik_Mimari',
+  tapinak: 'Antik_Mimari',
+  arkeoloji_eser: 'Antik_Mimari',
+  arkeoloji: 'Antik_Mimari',
+  eser: 'Antik_Mimari',
+  architecture: 'Antik_Mimari',
+  temple: 'Antik_Mimari',
+  ruins: 'Antik_Mimari',
+  // Religion, ritual, mythology
+  rituel_sunak: 'Dinler_Tarihi',
+  dinler_tarihi: 'Dinler_Tarihi',
+  din: 'Dinler_Tarihi',
+  dinler: 'Dinler_Tarihi',
+  mitoloji: 'Dinler_Tarihi',
+  rituel: 'Dinler_Tarihi',
+  sunak: 'Dinler_Tarihi',
+  kurban: 'Dinler_Tarihi',
+  inanc: 'Dinler_Tarihi',
+  religion: 'Dinler_Tarihi',
+  mythology: 'Dinler_Tarihi',
+  ritual: 'Dinler_Tarihi',
+  // Science & astronomy
+  bilim_teknoloji: 'Bilim_ve_Astronomi',
+  bilim_ve_astronomi: 'Bilim_ve_Astronomi',
+  bilim: 'Bilim_ve_Astronomi',
+  astronomi: 'Bilim_ve_Astronomi',
+  teknoloji: 'Bilim_ve_Astronomi',
+  evrim: 'Bilim_ve_Astronomi',
+  fosil: 'Bilim_ve_Astronomi',
+  kozmoloji: 'Bilim_ve_Astronomi',
+  uzay: 'Bilim_ve_Astronomi',
+  science: 'Bilim_ve_Astronomi',
+  astronomy: 'Bilim_ve_Astronomi',
+  // Nature & desert
+  col_ve_doga: 'Col_ve_Doga',
+  col: 'Col_ve_Doga',
+  doga: 'Col_ve_Doga',
+  manzara: 'Col_ve_Doga',
+  nature: 'Col_ve_Doga',
+  desert: 'Col_ve_Doga',
+  landscape: 'Col_ve_Doga',
+  // Sea & city
+  deniz_ticaret: 'Deniz_ve_Sehir',
+  kent_gunluk_yasam: 'Deniz_ve_Sehir',
+  deniz_ve_sehir: 'Deniz_ve_Sehir',
+  deniz: 'Deniz_ve_Sehir',
+  sehir: 'Deniz_ve_Sehir',
+  kent: 'Deniz_ve_Sehir',
+  liman: 'Deniz_ve_Sehir',
+  gemi: 'Deniz_ve_Sehir',
+  sea: 'Deniz_ve_Sehir',
+  city: 'Deniz_ve_Sehir',
+  // Manuscripts & texts
+  el_yazmalari_ve_metinler: 'El_Yazmalari_ve_Metinler',
+  el_yazmasi: 'El_Yazmalari_ve_Metinler',
+  yazit: 'El_Yazmalari_ve_Metinler',
+  tablet: 'El_Yazmalari_ve_Metinler',
+  parsomen: 'El_Yazmalari_ve_Metinler',
+  metin: 'El_Yazmalari_ve_Metinler',
+  kitabe: 'El_Yazmalari_ve_Metinler',
+  manuscript: 'El_Yazmalari_ve_Metinler',
+  scroll: 'El_Yazmalari_ve_Metinler',
+  // Maps & archive
+  harita_belge: 'Harita_ve_Arsiv',
+  harita_ve_arsiv: 'Harita_ve_Arsiv',
+  harita: 'Harita_ve_Arsiv',
+  belge: 'Harita_ve_Arsiv',
+  arsiv: 'Harita_ve_Arsiv',
+  map: 'Harita_ve_Arsiv',
+  archive: 'Harita_ve_Arsiv',
+  // War & history
+  savas_kusatma: 'Savas_ve_Tarih',
+  savas_ve_tarih: 'Savas_ve_Tarih',
+  savas: 'Savas_ve_Tarih',
+  tarih: 'Savas_ve_Tarih',
+  kusatma: 'Savas_ve_Tarih',
+  ordu: 'Savas_ve_Tarih',
+  asker: 'Savas_ve_Tarih',
+  war: 'Savas_ve_Tarih',
+  battle: 'Savas_ve_Tarih',
+  history: 'Savas_ve_Tarih',
+  // Abstract & atmosphere
+  soyut_ve_atmosfer: 'Soyut_ve_Atmosfer',
+  soyut: 'Soyut_ve_Atmosfer',
+  atmosfer: 'Soyut_ve_Atmosfer',
+  abstract: 'Soyut_ve_Atmosfer',
+  atmosphere: 'Soyut_ve_Atmosfer',
+};
+
+export function isOfficialArchiveCategory(raw?: string): boolean {
+  const s = String(raw || '').trim();
+  return OFFICIAL_ARCHIVE_CATEGORY_IDS.has(s);
+}
+
 /**
- * v5.2.6: Universal, extensible Iconography Rule Catalog.
+ * v5.2.8: Universal 20+ Topic Iconography & Historical Narrative Catalog.
  * Shared by media intake text/vision classification, deterministic archive naming,
  * curator isolation guards (03_curator.md), and QA anachronism exemptions (04_qa_auditor.md).
  */
@@ -367,27 +501,30 @@ export interface IconographyRule {
   curatorGuardTr: string;
   qaRuleTr: string;
   qaAnachronismExemption?: boolean;
+  strictTitleOverride?: boolean;
   matchPatterns: readonly RegExp[];
 }
 
 export const ICONOGRAPHY_RULES: readonly IconographyRule[] = [
+  // --- İbrahimi Kıssalar & Dinler Tarihi (1-10) ---
   {
     id: 'islamic_prophet_halo_back',
     canonicalTitleTr: 'Hazreti Muhammed',
     canonicalFullNameTr: 'Hazreti Muhammed (Saygın Nur Halesi Temsili)',
     suggestedSlug: 'hazreti_muhammed_nur_temsili',
-    category: 'insan_topluluk',
+    category: 'Dinler_Tarihi',
     era: 'Orta Çağ',
     tagsTr: ['hazreti muhammed', 'islam tarihi', 'peygamber temsili', 'nur halesi', 'dini tasvir'],
     tagsEn: ['prophet muhammad', 'islamic history', 'radiant halo back view', 'sacred light'],
     visualSignatureTr:
-      'Arkadan resmedilen ve yüzü/başı nur veya parlak ışık halesi ile kaplı figür (saygın İslami peygamber temsili).',
+      'Arkadan resmedilen ve yüzü/başı nur veya parlak ışık halesiyle kaplı saygın İslami peygamber temsili.',
     allowedDomainsTr: 'Yalnızca İslam tarihi ve doğrudan ilgili dini bağlamlar.',
     curatorGuardTr:
-      'İslam tarihi veya ilgili dini bağlam dışındaki (antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb.) belgesellere yanlışlıkla sızması KESİNLİKLE engellenir.',
+      'İslam tarihi dışındaki (antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb.) belgesellere yanlışlıkla sızması KESİNLİKLE engellenir.',
     qaRuleTr:
       'İslam dışı bir belgeselde arkadan nur/ışık haleli peygamber temsili görünüyorsa kesin critical (iconography) olarak işaretle.',
     qaAnachronismExemption: false,
+    strictTitleOverride: true,
     matchPatterns: [
       /(?:hazreti|hz\.?)\s*muhammed|prophet\s+muhammad/i,
       /(?:arkadan|sirti\s*donuk|sırtı\s*dönük|from\s+behind|back\s+view|rear\s+view)[\s\S]{0,90}(?:nur|isik\s*halesi|ışık\s*halesi|halo|radiant\s+light|glowing\s+(?:face|head|aura)|light\s+veiled)/i,
@@ -395,11 +532,93 @@ export const ICONOGRAPHY_RULES: readonly IconographyRule[] = [
     ],
   },
   {
+    id: 'prophet_ibrahim_sacrifice',
+    canonicalTitleTr: 'Hazreti İbrahim ve Kurban İmtihanı',
+    canonicalFullNameTr: 'Hazreti İbrahim ve Kurban İmtihanı (İsmail / İshak)',
+    suggestedSlug: 'hazreti_ibrahim_kurban_imtihani',
+    category: 'Dinler_Tarihi',
+    era: 'Tunç Çağı',
+    tagsTr: ['hazreti ibrahim', 'kurban imtihani', 'ismail', 'ishak', 'tas sunak', 'koc'],
+    tagsEn: ['prophet abraham', 'sacrifice of isaac', 'sacrifice of ishmael', 'mount moriah', 'ram'],
+    visualSignatureTr:
+      'Sakallı peygamber, dağda taş sunak, yatan genç/çocuk ve koç (Hz. İbrahim kurban imtihanı — ASLA "Hacer Yıldızı" veya "Meryem oğlu" diye adlandırılmaz!).',
+    allowedDomainsTr: 'Hz. İbrahim, İsmail/İshak kurban kıssası ve İbrahimi dinler tarihi.',
+    curatorGuardTr:
+      'Kurban sahnesinde kan/bıçak ucu gösteren şiddetli kareleri ele; saygın sembolik kompozisyonları koru ve "Hacer Yıldızı" / "Meryem oğlu" halüsinasyonlarını reddet.',
+    qaRuleTr:
+      'Saygılı sembolik kompozisyonda bıçak/kan gösterilmemesi hata değildir; "Hacer Yıldızı" veya "Meryem oğlu" etiket çelişkisi varsa düzelt.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*ibrahim[\s\S]{0,70}(?:kurban|ismail|ishak|sunak|koc|koç)/i,
+      /(?:abraham|ibrahim)[\s\S]{0,50}(?:sacrifice|mount\s+moriah|binding\s+of\s+isaac|ishmael)/i,
+      /hacer\s*y[ıi]ld[ıi]z[\s\S]{0,40}kurban/i,
+      /hacer[\s\S]{0,40}(?:kurban|koç|koc)[\s\S]{0,60}(?:ibrahim|ismail|ishak|sunak|da[ğg])/i,
+    ],
+  },
+  {
+    id: 'prophet_ibrahim_nimrod_fire',
+    canonicalTitleTr: "Hazreti İbrahim ve Nemrud'un Ateşi",
+    canonicalFullNameTr: "Hazreti İbrahim ve Nemrud'un Ateşi (Urfa / Balıklıgöl)",
+    suggestedSlug: 'hazreti_ibrahim_nemrudun_atesi',
+    category: 'Dinler_Tarihi',
+    era: 'Tunç Çağı',
+    tagsTr: ['hazreti ibrahim', 'nemrud', 'ates cukuru', 'mancinik', 'urfa', 'gul bahcesi'],
+    tagsEn: ['abraham and nimrod', 'fiery furnace', 'catapult', 'urfa', 'roses'],
+    visualSignatureTr:
+      'Dev ateş çukuru, mancınık ve ateşin gül bahçesine/suya dönüştüğü Urfa/Nemrud kıssası.',
+    allowedDomainsTr: 'Hz. İbrahim, Nemrud ve Urfa/Balıklıgöl dini-tarihsel kıssaları.',
+    curatorGuardTr: 'Yalnızca Hz. İbrahim ve Nemrud ateş kıssası sahnelerinde seçilir.',
+    qaRuleTr: 'Ateşin gül bahçesine/suya dönmesi kıssanın özgün sembolizmidir; fantastik hata sayılmaz.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:nemrud|nemrut|nimrod)[\s\S]{0,60}(?:ates|ateş|fire|mancinik|mancınık|ibrahim|abraham|urfa)/i,
+      /(?:ibrahim|abraham)[\s\S]{0,60}(?:nemrud|nemrut|nimrod|bal[ıi]kl[ıi]g[öo]l|manc[ıi]n[ıi]k|gul\s+bahcesi|gül\s+bahçesi)/i,
+    ],
+  },
+  {
+    id: 'prophet_nuh_great_flood',
+    canonicalTitleTr: 'Hazreti Nuh ve Büyük Tufan',
+    canonicalFullNameTr: "Hazreti Nuh, Büyük Tufan ve Nuh'un Gemisi",
+    suggestedSlug: 'hazreti_nuh_gemisi_buyuk_tufan',
+    category: 'Dinler_Tarihi',
+    era: 'Tarih Öncesi',
+    tagsTr: ['hazreti nuh', 'nuhun gemisi', 'buyuk tufan', 'tufan', 'dini kissa'],
+    tagsEn: ['noahs ark', 'great flood', 'deluge', 'ancient wooden ark'],
+    visualSignatureTr:
+      'Dev ahşap gemi, fırtınalı tufan dalgaları ve dağ zirvesine oturan Nuh’un Gemisi.',
+    allowedDomainsTr: 'Hz. Nuh, Büyük Tufan, Gılgamış/Mezopotamya tufan anlatıları.',
+    curatorGuardTr: 'Modern çelik gemi/yat stoklarını reddet; yalnızca antik ahşap tufan gemisi seçilir.',
+    qaRuleTr: 'Tufan sahnesinde modern gemi/metal tekne varsa critical anachronism işaretle.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*nuh(?:'?un|\s+un)?\s*(?:gemisi|tufan)|b[üu]y[üu]k\s+tufan|noah'?s?\s+ark|great\s+flood\s+ark/i,
+    ],
+  },
+  {
+    id: 'prophet_musa_exodus',
+    canonicalTitleTr: 'Hazreti Musa ve Kızıldeniz Kıssası',
+    canonicalFullNameTr: 'Hazreti Musa (Kızıldeniz, Sina Dağı, On Emir, Yanan Çalı)',
+    suggestedSlug: 'hazreti_musa_kizildeniz_sina',
+    category: 'Dinler_Tarihi',
+    era: 'Tunç Çağı',
+    tagsTr: ['hazreti musa', 'kizildeniz', 'sina dagi', 'on emir', 'yanan cali', 'firavun'],
+    tagsEn: ['prophet moses', 'parting red sea', 'mount sinai', 'ten commandments', 'burning bush'],
+    visualSignatureTr:
+      'Kızıldeniz’in yarılması, Sina Dağı, On Emir taş levhaları, yanan çalı veya Firavun sarayı önündeki peygamber.',
+    allowedDomainsTr: 'Hz. Musa, Mısır’dan Çıkış, Sina/Tur Dağı ve ilgili dini-tarihsel anlatılar.',
+    curatorGuardTr: 'Antik Mısır / Sina bağlamı dışındaki belgesellere karıştırılmaz.',
+    qaRuleTr: 'Taş levhalarda bozuk modern Latin/İngilizce yazı varsa critical turkish_text işaretle.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*musa|prophet\s+moses|k[ıi]z[ıi]ldeniz[\s\S]{0,40}yar[ıi]l|parting\s+(?:of\s+the\s+)?red\s+sea|on\s+emir|ten\s+commandments|yanan\s+[çc]al[ıi]|burning\s+bush|sina\s+da[ğg][ıi]/i,
+    ],
+  },
+  {
     id: 'queen_of_sheba_crystal_palace',
     canonicalTitleTr: 'Sebe Melikesi Belkıs ve Billur Köşk',
     canonicalFullNameTr: "Sebe Melikesi Belkıs ve Hazreti Süleyman'ın Sarayı (Billur Köşk)",
     suggestedSlug: 'sebe_melikesi_belkis_billur_kosk',
-    category: 'mimari_tapinak',
+    category: 'Antik_Mimari',
     era: 'Demir Çağı',
     tagsTr: ['sebe melikesi belkis', 'hz suleyman sarayi', 'billur kosk', 'cam taban', 'dini kissa'],
     tagsEn: ['queen of sheba', 'solomon crystal palace', 'glass floor', 'ancient palace'],
@@ -411,10 +630,288 @@ export const ICONOGRAPHY_RULES: readonly IconographyRule[] = [
     qaRuleTr:
       'Bu sahnedeki şeffaf/su görünümlü cam/billur taban kesinlikle "modern cam / modern mimari anakronizmi" olarak İŞARETLENMEZ; Kur’an’da ve antik rivayetlerde geçen Billur Köşk kıssasının özgün tarihsel ikonografisi olarak muaf tutulur.',
     qaAnachronismExemption: true,
+    strictTitleOverride: true,
     matchPatterns: [
       /(?:sebe\s+melikesi|belkis|belkıs|queen\s+of\s+sheba|billur\s+kosk|billur\s+köşk|crystal\s+palace\s+of\s+solomon)/i,
       /(?:cam|billur|crystal|glass)\s*(?:taban|zemin|floor)[\s\S]{0,80}(?:kadin|kadın|woman|melike|queen|saray|palace|yuruyen|yürüyen|walking)/i,
       /(?:kadin|kadın|woman|melike|queen|saray|palace)[\s\S]{0,80}(?:cam|billur|crystal|glass)\s*(?:taban|zemin|floor)/i,
+    ],
+  },
+  {
+    id: 'prophet_yusuf_egypt',
+    canonicalTitleTr: 'Hazreti Yusuf ve Mısır Kıssası',
+    canonicalFullNameTr: 'Hazreti Yusuf (Kuyu, Mısır Zindanı/Sarayı, Buğday Başakları)',
+    suggestedSlug: 'hazreti_yusuf_misir_kissasi',
+    category: 'Dinler_Tarihi',
+    era: 'Tunç Çağı',
+    tagsTr: ['hazreti yusuf', 'kuyu', 'misir zindani', 'bugday basaklari', 'dini kissa'],
+    tagsEn: ['prophet joseph', 'egypt prison', 'ancient well', 'wheat sheaves'],
+    visualSignatureTr: 'Çöl kuyusu, Mısır zindanı/sarayı ve bereketli buğday başakları (Hz. Yusuf kıssası).',
+    allowedDomainsTr: 'Hz. Yusuf, antik Mısır kıssası ve İbrahimi anlatılar.',
+    curatorGuardTr: 'Yalnızca Hz. Yusuf anlatımında kullanılır.',
+    qaRuleTr: 'Antik Mısır/Kenan dönemi dışındaki modern unsurları critical anachronism işaretle.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*yusuf[\s\S]{0,60}(?:kuyu|zindan|m[ıi]s[ıi]r|saray|bu[ğg]day|kervan|g[öo]mlek)|prophet\s+joseph[\s\S]{0,50}(?:well|egypt|prison|wheat)/i,
+    ],
+  },
+  {
+    id: 'prophet_adem_havva_eden',
+    canonicalTitleTr: 'Hazreti Adem ve Havva',
+    canonicalFullNameTr: 'Hazreti Adem ve Havva (Cennet Bahçesi / Yasak Meyve)',
+    suggestedSlug: 'hazreti_adem_ve_havva',
+    category: 'Dinler_Tarihi',
+    era: 'Tarih Öncesi',
+    tagsTr: ['hazreti adem', 'havva', 'cennet bahcesi', 'yasak meyve', 'yaratilis'],
+    tagsEn: ['adam and eve', 'garden of eden', 'forbidden fruit', 'creation'],
+    visualSignatureTr: 'Cennet bahçesi, ışık hüzmeli ağaç ve yasak meyve sembolizmi (Hz. Adem ve Havva).',
+    allowedDomainsTr: 'Yaratılış, Hz. Adem ve Havva, dinler tarihi anlatıları.',
+    curatorGuardTr: 'YouTube güvenliği gereği müstehcen çıplaklık içeren rönesans/AI görselleri reddedilir; saygın silüet/sembolik sahne seçilir.',
+    qaRuleTr: 'Saygısız/müstehcen figür varsa critical visual_defect işaretle.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*adem\s+ve\s+havva|adam\s+and\s+eve|garden\s+of\s+eden|yasak\s+meyve[\s\S]{0,40}(?:cennet|adem|havva)/i,
+    ],
+  },
+  {
+    id: 'prophet_yunus_whale',
+    canonicalTitleTr: 'Hazreti Yunus ve Büyük Balık',
+    canonicalFullNameTr: 'Hazreti Yunus ve Büyük Balık (Fırtınalı Deniz / Ninova)',
+    suggestedSlug: 'hazreti_yunus_buyuk_balik',
+    category: 'Dinler_Tarihi',
+    era: 'Demir Çağı',
+    tagsTr: ['hazreti yunus', 'buyuk balik', 'firtinali deniz', 'ninova', 'dini kissa'],
+    tagsEn: ['prophet jonah', 'great whale', 'stormy sea', 'nineveh'],
+    visualSignatureTr: 'Fırtınalı denizde antik ahşap gemi ve dev balık/balina silüeti (Hz. Yunus kıssası).',
+    allowedDomainsTr: 'Hz. Yunus, Ninova ve deniz tufanı/kıssa anlatıları.',
+    curatorGuardTr: 'Fantastik çizgi film/RPG deniz canavarı görselleri reddedilir.',
+    qaRuleTr: 'Abartılı fantastik CGI canavar yerine doğal/sinematik balina silüeti korunur.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)?\s*yunus[\s\S]{0,60}(?:bal[ıi]k|balina|deniz|gemi|ninova)|(?:prophet\s+)?jonah[\s\S]{0,50}(?:whale|fish|nineveh)/i,
+    ],
+  },
+  {
+    id: 'prophet_isa_early_christianity',
+    canonicalTitleTr: 'Hazreti İsa ve İlk Hristiyanlık',
+    canonicalFullNameTr: 'Hazreti İsa ve İlk Hristiyanlık (Havariler, Antik Kudüs, Erken Kilise)',
+    suggestedSlug: 'hazreti_isa_ilk_hristiyanlik',
+    category: 'Dinler_Tarihi',
+    era: 'Antik Çağ',
+    tagsTr: ['hazreti isa', 'ilk hristiyanlik', 'havariler', 'antik kudus', 'erken kilise'],
+    tagsEn: ['jesus christ', 'early christianity', 'apostles', 'ancient jerusalem'],
+    visualSignatureTr: 'Havariler, antik Kudüs taş sokakları, erken dönem kilise veya antik İncil parşömeni.',
+    allowedDomainsTr: 'Hz. İsa, ilk Hristiyanlık, Roma dönemi Kudüs ve dinler tarihi.',
+    curatorGuardTr: 'Hz. İbrahim veya İslam peygamber kıssalarıyla ("Meryem oğlu" etiketiyle) ASLA karıştırılmaz!',
+    qaRuleTr: 'Hz. İbrahim/Baal gibi ilgisiz anlatılara sızmış Hristiyan ikonografisini critical iconography işaretle.',
+    strictTitleOverride: true,
+    matchPatterns: [
+      /(?:hazreti|hz\.?)\s*[iİ]sa|ilk\s+hristiyanl[ıi]k|early\s+christianity|havariler|apostles[\s\S]{0,40}jerusalem/i,
+    ],
+  },
+  // --- Antik Medeniyetler & Mitoloji (11-16) ---
+  {
+    id: 'gobeklitepe_neolithic_tas_tepeler',
+    canonicalTitleTr: 'Göbeklitepe Neolitik Dikilitaşları',
+    canonicalFullNameTr: 'Göbeklitepe ve Neolitik Taş Tepeler (T-Biçimli Dikilitaşlar)',
+    suggestedSlug: 'gobeklitepe_neolitik_dikilitas',
+    category: 'Antik_Mimari',
+    era: 'Neolitik Çağ',
+    tagsTr: ['gobeklitepe', 'tas tepeler', 'neolitik', 't sutun', 'kabartma'],
+    tagsEn: ['gobekli tepe', 'neolithic', 't-shaped pillars', 'stone reliefs', 'karahantepe'],
+    visualSignatureTr:
+      'T biçimli kireçtaşı dikilitaşlar, yılan/akrep/akbaba/tilki kabartmaları (Göbeklitepe / Karahantepe).',
+    allowedDomainsTr: 'Göbeklitepe, Karahantepe, Taş Tepeler ve Neolitik Anadolu belgeselleri.',
+    curatorGuardTr: 'Kenan/Baal, Mısır, Roma veya Sümer sahnelerine Göbeklitepe T-sütunu ASLA sızdırılmaz.',
+    qaRuleTr: 'Neolitik dışı medeniyet sahnesinde Göbeklitepe T-sütunu varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /g[öo]bekli\s*tepe|karahan\s*tepe|ta[şs]\s+tepeler|t[\s-]*bi[çc]imli\s+(?:dikilita[şs]|ta[şs]\s+s[üu]tun|s[üu]tun)|t-shaped\s+pillar/i,
+    ],
+  },
+  {
+    id: 'sumer_babylon_assyria',
+    canonicalTitleTr: 'Sümer, Babil ve Asur Mimarisi',
+    canonicalFullNameTr: 'Sümer, Babil ve Asur (Ziggurat, Lamassu, İştar Kapısı, Gılgamış)',
+    suggestedSlug: 'sumer_babil_asur_mimarisi',
+    category: 'Antik_Mimari',
+    era: 'Tunç Çağı',
+    tagsTr: ['sumer', 'babil', 'asur', 'ziggurat', 'lamassu', 'istar kapisi'],
+    tagsEn: ['sumerian', 'babylon', 'assyria', 'ziggurat', 'lamassu', 'ishtar gate'],
+    visualSignatureTr:
+      'Basamaklı kerpiç zigguratlar, lamassu kanatlı boğa heykelleri, mavi sırlı İştar Kapısı ve Gılgamış kabartmaları.',
+    allowedDomainsTr: 'Sümer, Akad, Babil, Asur ve Mezopotamya tarihi.',
+    curatorGuardTr: 'Asur kanatlı boğasını veya İştar Kapısını Kenan/Baal ya da Mısır sahnesine karıştırma.',
+    qaRuleTr: 'Kenan/Mısır sahnesinde Asur lamassu veya İştar Kapısı varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /ziggurat|zigurat|lamassu|kanatl[ıi]\s+bo[ğg]a|i[şs]tar\s+kap[ıi]s[ıi]|ishtar\s+gate|g[ıi]lgam[ıi][şs]|gilgamesh|(?:s[üu]mer|babil|asur)\s+(?:tap[ıi]na[ğg][ıi]|saray[ıi]|kabartma|mimari|kenti)/i,
+    ],
+  },
+  {
+    id: 'canaan_ugarit_baal_moloch',
+    canonicalTitleTr: 'Kenan, Ugarit ve Baal Kültü',
+    canonicalFullNameTr: 'Kenan, Ugarit ve Baal / Molok / Aşera Kültü',
+    suggestedSlug: 'kenan_ugarit_baal_kultu',
+    category: 'Dinler_Tarihi',
+    era: 'Tunç Çağı',
+    tagsTr: ['kenan', 'ugarit', 'baal', 'molok', 'asera', 'firtina tanrisi'],
+    tagsEn: ['canaan', 'ugarit', 'baal', 'moloch', 'asherah', 'storm god'],
+    visualSignatureTr:
+      'Fırtına tanrısı Baal steli, şimşekli dağ/kıyı, Kenan taş sunağı, Molok/boğa sembolü ve Ugarit kültü.',
+    allowedDomainsTr: 'Kenan, Ugarit, Fenike, Baal/Molok/Aşera ve Doğu Akdeniz dinler tarihi.',
+    curatorGuardTr: 'İslam/Hristiyan ikonografisi veya Asur/Pers/Göbeklitepe görselleriyle karıştırılmaz.',
+    qaRuleTr: 'Kenan/Baal sahnesinde Orta Çağ Avrupa şatosu veya Pers/Asur kabartması varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /\b(?:ugarit|molok|moloch|a[şs]era|asherah)\b|\bbaal\b[\s\S]{0,40}(?:k[üu]lt|tap[ıi]na|sunak|tanr[ıi]|f[ıi]rt[ıi]na|kenan|steli|heykeli)/i,
+    ],
+  },
+  {
+    id: 'ancient_egypt_civilization',
+    canonicalTitleTr: 'Antik Mısır Tapınak ve Piramitleri',
+    canonicalFullNameTr: 'Antik Mısır (Piramitler, Hiyeroglifler, Firavun/Kâhin, Nil Tapınakları)',
+    suggestedSlug: 'antik_misir_tapinak_piramit',
+    category: 'Antik_Mimari',
+    era: 'Antik Çağ',
+    tagsTr: ['antik misir', 'piramit', 'hiyeroglif', 'firavun', 'nil tapinagi'],
+    tagsEn: ['ancient egypt', 'pyramids', 'hieroglyphs', 'pharaoh', 'nile temple'],
+    visualSignatureTr: 'Giza piramitleri, hiyeroglif duvar kabartmaları, firavun/kâhin figürleri ve Nil tapınakları.',
+    allowedDomainsTr: 'Antik Mısır, Firavunlar, Nil medeniyeti ve Hz. Musa/Yusuf Mısır sahneleri.',
+    curatorGuardTr: 'Mezopotamya veya Anadolu sahnelerine Mısır piramidi/hiyeroglifi sızdırılmaz.',
+    qaRuleTr: 'Mısır dışı anlatımda piramit veya hiyeroglif sızıntısı varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /antik\s+m[ıi]s[ıi]r|ancient\s+egypt|hiyeroglif|hieroglyph|piramit|pyramid|firavun|pharaoh|karnak|luksor|luxor/i,
+    ],
+  },
+  {
+    id: 'ancient_greece_rome_persia',
+    canonicalTitleTr: 'Antik Yunan, Roma ve Pers Medeniyeti',
+    canonicalFullNameTr: 'Antik Yunan, Roma ve Pers (Mermer Sütun, Senato, Lejyon, Persepolis)',
+    suggestedSlug: 'antik_yunan_roma_pers',
+    category: 'Antik_Mimari',
+    era: 'Antik Çağ',
+    tagsTr: ['antik yunan', 'antik roma', 'pers', 'mermer sutun', 'lejyon', 'persepolis'],
+    tagsEn: ['ancient greece', 'ancient rome', 'persia', 'marble columns', 'roman legion', 'persepolis'],
+    visualSignatureTr: 'Mermer sütunlu Yunan/Roma tapınakları, senato/filozof, Roma lejyonları veya Persepolis Pers kabartmaları.',
+    allowedDomainsTr: 'Klasik Antik Çağ (Yunan, Roma, Helenistik, Pers/Ahameniş) belgeselleri.',
+    curatorGuardTr: 'Tunç Çağı Kenan/Sümer veya Neolitik sahnelere mermer Greko-Romen sütun/Pers kabartması seçilmez.',
+    qaRuleTr: 'Tunç Çağı sahnesinde Greko-Romen sütun veya Pers/Ahameniş kabartması varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /antik\s+(?:yunan|roma)|ancient\s+(?:greece|rome)|persepolis|ahameni[şs]|achaemenid|roma\s+lejyon|roman\s+legion|parthenon|akropolis|kolezyum|colosseum/i,
+    ],
+  },
+  {
+    id: 'turkic_seljuk_ottoman_islamic_arch',
+    canonicalTitleTr: 'Türk, Selçuklu ve Osmanlı Mimarisi',
+    canonicalFullNameTr: 'Türk, Selçuklu, Osmanlı ve İslam Mimarisi (Kervansaray, Medrese, Cami, Bozkır)',
+    suggestedSlug: 'turk_selcuklu_osmanli_mimarisi',
+    category: 'Antik_Mimari',
+    era: 'Orta Çağ',
+    tagsTr: ['selcuklu', 'osmanli', 'islam mimarisi', 'kervansaray', 'medrese', 'gokturk'],
+    tagsEn: ['seljuk', 'ottoman', 'islamic architecture', 'caravanserai', 'madrasa', 'gokturk'],
+    visualSignatureTr: 'Taş taçkapılı kervansaray, medrese, kubbeli/çinili cami veya Göktürk/bozkır anıtları.',
+    allowedDomainsTr: 'Türk tarihi, Selçuklu, Osmanlı ve İslam medeniyeti belgeselleri.',
+    curatorGuardTr: 'Antik pagan veya Avrupa Gotik şato görselleriyle karıştırılmaz.',
+    qaRuleTr: 'Selçuklu/Osmanlı sahnesinde Avrupa Gotik katedrali varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /sel[çc]uklu|osmanl[ıi]|kervansaray|medrese|g[öo]kt[üu]rk|orhun\s+yaz[ıi]t|islam\s+mimarisi|ottoman\s+(?:mosque|architecture)|seljuk/i,
+    ],
+  },
+  // --- Yazıt, Bilim, Harita & Modern Çağ (17-21) ---
+  {
+    id: 'ancient_manuscripts_sacred_texts',
+    canonicalTitleTr: 'Antik El Yazmaları ve Kutsal Metinler',
+    canonicalFullNameTr: 'Antik El Yazmaları ve Kutsal Metinler (Kumran Parşömenleri, Kil Tablet, Papirüs)',
+    suggestedSlug: 'antik_el_yazmalari_kutsal_metinler',
+    category: 'El_Yazmalari_ve_Metinler',
+    era: 'Antik Çağ',
+    tagsTr: ['el yazmasi', 'kumran', 'olu deniz parsomenleri', 'kil tablet', 'papirus', 'kutsal metin'],
+    tagsEn: ['dead sea scrolls', 'qumran', 'cuneiform clay tablet', 'papyrus', 'illuminated manuscript'],
+    visualSignatureTr:
+      'Kumran / Ölü Deniz Parşömenleri, çivi yazılı kil tabletler, antik papirüs veya tezhipli el yazmaları.',
+    allowedDomainsTr: 'Epigrafi, kutsal metin tarihi, arşiv/filoloji ve antik yazıt sahneleri.',
+    curatorGuardTr: 'Ugaritçe sahneye Arapça/Latin, İbranice sahneye Yunanca veya bozuk AI harfli ("bitlim") görsel seçilmez.',
+    qaRuleTr: 'Bozuk uydurma AI harfleri veya yanlış alfabe eşleşmesi varsa critical turkish_text/anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /kumran|qumran|[öo]l[üu]\s+deniz\s+par[şs][öo]men|dead\s+sea\s+scroll|[çc]ivi\s+yaz[ıi]l[ıi]\s+kil\s+tablet|cuneiform\s+(?:clay\s+)?tablet|tezhipli\s+el\s+yazma|antik\s+papir[üu]s/i,
+    ],
+  },
+  {
+    id: 'evolution_fossils_natural_history',
+    canonicalTitleTr: 'Evrim, Fosil ve Doğa Tarihi',
+    canonicalFullNameTr: 'Evrim, Fosil ve Doğa Tarihi (Fosiller, Arkeopteriks, Jeolojik Katmanlar)',
+    suggestedSlug: 'evrim_fosil_doga_tarihi',
+    category: 'Bilim_ve_Astronomi',
+    era: 'Tarih Öncesi',
+    tagsTr: ['evrim', 'fosil', 'arkeopteriks', 'jeoloji', 'doga tarihi'],
+    tagsEn: ['evolution', 'fossil', 'archaeopteryx', 'geological strata', 'natural history museum'],
+    visualSignatureTr: 'Taşlaşmış fosiller, Arkeopteriks kalıntısı, jeolojik katman kesitleri ve doğa tarihi müze sergileri.',
+    allowedDomainsTr: 'Evrim, paleontoloji, jeoloji ve doğa tarihi belgeselleri.',
+    curatorGuardTr: 'Çizgi film/oyuncak dinozor görselleri reddedilir; gerçek müze fosili veya bilimsel rekonstrüksiyon seçilir.',
+    qaRuleTr: 'Modern müze fosil vitrini doğa tarihi bağlamında geçerlidir; anakronizm sayılmaz.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /arkeopteriks|archaeopteryx|\bfosil\b|\bfossil\b|jeolojik\s+katman|geological\s+strata|do[ğg]a\s+tarihi\s+m[üu]ze|paleontoloj/i,
+    ],
+  },
+  {
+    id: 'astronomy_cosmology',
+    canonicalTitleTr: 'Astronomi ve Kozmoloji',
+    canonicalFullNameTr: 'Astronomi ve Kozmoloji (Antik Gökyüzü Gözlemi, Yıldız Haritası, Tutulma, Uzay)',
+    suggestedSlug: 'astronomi_ve_kozmoloji',
+    category: 'Bilim_ve_Astronomi',
+    era: 'Doğa / Zamansız',
+    tagsTr: ['astronomi', 'kozmoloji', 'yildiz haritasi', 'tutulma', 'uzay'],
+    tagsEn: ['astronomy', 'cosmology', 'star chart', 'eclipse', 'deep space'],
+    visualSignatureTr: 'Antik gökyüzü gözlemi, yıldız haritaları, güneş/ay tutulması, nebula ve kozmolojik uzay sahneleri.',
+    allowedDomainsTr: 'Astronomi, kozmoloji, antik takvim/gözlemevi ve bilim belgeselleri.',
+    curatorGuardTr: 'Sci-fi uzay gemisi/lazer görsellerini reddet; gerçek astronomi veya tarihsel gözlem görseli seç.',
+    qaRuleTr: 'Antik gözlem sahnesinde modern teleskop kubbesi varsa critical anachronism işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /astronomi|kozmoloji|cosmology|y[ıi]ld[ıi]z\s+harita|star\s+chart|g[üu]ne[şs]\s+tutulma|solar\s+eclipse|ay\s+tutulma|samanyolu|nebula/i,
+    ],
+  },
+  {
+    id: 'historical_maps_archives',
+    canonicalTitleTr: 'Tarihsel Harita ve Arşiv',
+    canonicalFullNameTr: 'Tarihsel Haritalar, Coğrafi Yayılım ve Arşiv Belgeleri',
+    suggestedSlug: 'tarihsel_harita_ve_arsiv',
+    category: 'Harita_ve_Arsiv',
+    era: 'Antik Çağ',
+    tagsTr: ['tarihsel harita', 'eski harita', 'arsiv belgesi', 'cografi yayilim'],
+    tagsEn: ['historical map', 'antique map', 'archival document', 'cartography'],
+    visualSignatureTr: 'Parşömen/antik kartografik haritalar, eski arşiv belgeleri ve tarihsel sınır çizimleri.',
+    allowedDomainsTr: 'Tarihsel coğrafya, imparatorluk sınırları, sefer/ticaret rotaları ve arşiv anlatıları.',
+    curatorGuardTr: 'İngilizce yazılı stok haritaları reddet; tam ekran Türkçe `empire_map` animasyonu tercih edilir.',
+    qaRuleTr: 'Haritada İngilizce etiket veya kesik başlık varsa critical turkish_text/visual_defect işaretle.',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /tarihsel\s+harita|eski\s+harita|antik\s+harita|imparatorluk\s+harita|antique\s+map|historical\s+map|kartograf/i,
+    ],
+  },
+  {
+    id: 'modern_societies_bohemian_grove',
+    canonicalTitleTr: 'Bohemian Grove Kulübü',
+    canonicalFullNameTr: 'Modern Çağ Toplulukları ve Gizem/Siyaset Toplantıları (Bohemian Grove vb.)',
+    suggestedSlug: 'bohemian_grove_kulubu',
+    category: 'Insan_ve_Portre',
+    era: 'Modern Çağ',
+    tagsTr: ['modern topluluk', 'bohemian grove', 'gizem toplantisi', 'siyaset', 'modern tarih'],
+    tagsEn: ['bohemian grove', 'modern society', 'secret gathering', 'modern politics'],
+    visualSignatureTr:
+      'Modern takım elbiseli gizem/siyaset toplantıları, Bohemian Grove kulübü ve çağdaş kapalı topluluklar (dönem Modern Çağ, resmi kategori Insan_ve_Portre).',
+    allowedDomainsTr: 'Modern Çağ siyaseti, gizemli topluluklar, Bohemian Grove ve yakın tarih bölümleri.',
+    curatorGuardTr: 'Bohemian Grove sahnesine sıradan ofis/marangoz stoğu seçme; Modern Çağ dönemini koru.',
+    qaRuleTr: 'Modern Çağ toplantı sahnesindeki takım elbiseyi antik dönemle karıştırıp anachronism verme (`sceneEffectiveEra: Modern Çağ`).',
+    strictTitleOverride: false,
+    matchPatterns: [
+      /bohemian\s+grove|modern\s+(?:gizem|siyaset|kapal[ıi])\s+topl(?:ant[ıi]|uluk)|gizli\s+kul[üu]p\s+toplant[ıi]/i,
     ],
   },
 ] as const;
@@ -423,8 +920,13 @@ export function matchIconographyRuleFromText(rawText: string): IconographyRule |
   const text = String(rawText || '').trim();
   if (!text) return null;
   const normalized = text.replace(/[_-]+/g, ' ');
+  const lowerTr = normalized.toLocaleLowerCase('tr-TR');
   for (const rule of ICONOGRAPHY_RULES) {
-    if (rule.matchPatterns.some((rx) => rx.test(text) || rx.test(normalized))) {
+    if (
+      rule.matchPatterns.some(
+        (rx) => rx.test(text) || rx.test(normalized) || rx.test(lowerTr)
+      )
+    ) {
       return rule;
     }
   }
@@ -435,16 +937,16 @@ export function formatIconographyRulesForPrompt(
   mode: 'intake' | 'curator' | 'qa' = 'intake'
 ): string {
   const lines: string[] = [
-    'ÖZEL İKONOGRAFİ KURAL KATALOĞU (v5.2.6 — İSTİSNASIZ UYULUR):',
+    'EVRENSEL 20 MADDELİK İKONOGRAFİ & TARİHSEL KISSA SÖZLÜĞÜ (v5.2.8 — İSTİSNASIZ UYULUR):',
   ];
   for (const rule of ICONOGRAPHY_RULES) {
     if (mode === 'intake') {
       lines.push(
-        `- [${rule.id}] Görsel/İçerik İzi: ${rule.visualSignatureTr} -> titleTr: "${rule.canonicalTitleTr}" (${rule.canonicalFullNameTr}), slugName: "${rule.suggestedSlug}", category: "${rule.category}", era: "${rule.era}", tags: ${JSON.stringify(rule.tagsTr)}.`
+        `- [${rule.id}] ${rule.canonicalTitleTr} (${rule.category} | ${rule.era} | slug: ${rule.suggestedSlug}): ${rule.visualSignatureTr}`
       );
     } else if (mode === 'curator') {
       lines.push(
-        `- [${rule.id}] ${rule.canonicalFullNameTr}: ${rule.visualSignatureTr} Kural: ${rule.curatorGuardTr}`
+        `- [${rule.id}] ${rule.canonicalFullNameTr}: ${rule.curatorGuardTr}`
       );
     } else {
       lines.push(
@@ -462,67 +964,100 @@ const APPROVED_ERA_BY_SLUG = new Map<string, string>(
   ])
 );
 
-const APPROVED_CATEGORY_IDS = new Set<string>(
-  APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id)
-);
-
 export function normalizeApprovedArchiveEra(raw?: string): string {
   const s = String(raw || '').trim();
   if (!s) return 'Antik Çağ';
   const slug = sanitizeAsciiSlug(s, 48);
   const direct = APPROVED_ERA_BY_SLUG.get(slug);
   if (direct) return direct;
+  if (/bohemian|modern|cagdas|gunumuz|20_yy|21_yy/.test(slug)) return 'Modern Çağ';
   if (/neolitik|gobeklitepe|karahantepe|tas_cagi|paleolitik/.test(slug)) return 'Neolitik Çağ';
-  if (/tarih_oncesi|prehistor/.test(slug)) return 'Tarih Öncesi';
-  if (/tunc|bronz|kenan|ugarit|hitit|sumer|babil|akad/.test(slug)) return 'Tunç Çağı';
-  if (/demir|asur|fenike|urartu|frig|lidya|pers/.test(slug)) return 'Demir Çağı';
-  if (/antik|roma|yunan|hellen|misir|klasik/.test(slug)) return 'Antik Çağ';
-  if (/orta_cag|bizans|selcuklu|osmanli|endulus|medieval/.test(slug)) return 'Orta Çağ';
+  if (/tarih_oncesi|prehistor|fosil|evrim|nuh|adem/.test(slug)) return 'Tarih Öncesi';
+  if (/tunc|bronz|kenan|ugarit|hitit|sumer|babil|akad|ibrahim|musa|yusuf|baal/.test(slug)) return 'Tunç Çağı';
+  if (/demir|asur|fenike|urartu|frig|lidya|pers|suleyman|belkis|yunus/.test(slug)) return 'Demir Çağı';
+  if (/antik|roma|yunan|hellen|misir|klasik|isa|kumran/.test(slug)) return 'Antik Çağ';
+  if (/orta_cag|bizans|selcuklu|osmanli|endulus|medieval|muhammed|islam/.test(slug)) return 'Orta Çağ';
   if (/yakin_cag|sanayi|19_yy|18_yy/.test(slug)) return 'Yakın Çağ';
-  if (/modern|cagdas|gunumuz|20_yy|21_yy/.test(slug)) return 'Modern Çağ';
-  if (/doga|atmosfer|zamansiz|manzara|firtina|deniz/.test(slug)) return 'Doğa / Zamansız';
+  if (/doga|atmosfer|zamansiz|manzara|firtina|deniz|astronomi|uzay/.test(slug)) return 'Doğa / Zamansız';
   return 'Antik Çağ';
+}
+
+/**
+ * v5.2.8 Single Canonical Archive Category Normalizer (Closed Official 10-Category Lock).
+ * Guarantees that neither LLM outputs nor legacy `local_library.json` entries (e.g. `insan_topluluk`,
+ * `mimari_tapinak`, `Diger`, `yeni_kategoriler`) can EVER create or persist out-of-list categories.
+ */
+export function canonicalizeArchiveCategory(
+  raw?: string,
+  contextHint?: string
+): string {
+  const trimmed = String(raw || '').trim();
+  if (trimmed) {
+    if (OFFICIAL_ARCHIVE_CATEGORY_IDS.has(trimmed)) return trimmed;
+    const lowerExact = OFFICIAL_CATEGORY_BY_LOWER.get(trimmed.toLowerCase());
+    if (lowerExact) return lowerExact;
+
+    const rawSlug = sanitizeAsciiSlug(trimmed, 48);
+    const slugOfficial = OFFICIAL_CATEGORY_BY_LOWER.get(rawSlug);
+    if (slugOfficial) return slugOfficial;
+
+    if (rawSlug === 'doga_atmosfer') {
+      const hintSlug = sanitizeAsciiSlug(contextHint || '', 120);
+      if (/soyut|atmosfer|sis|duman|isik_huzme|abstract|fog|mist|smoke|bokeh/.test(hintSlug)) {
+        return 'Soyut_ve_Atmosfer';
+      }
+      return 'Col_ve_Doga';
+    }
+
+    const legacyMapped = LEGACY_CATEGORY_TO_OFFICIAL[rawSlug];
+    if (legacyMapped) return legacyMapped;
+  }
+
+  // If raw is empty/unknown/diger/yeni_kategoriler, consult Iconography Rules first
+  const iconRule = matchIconographyRuleFromText(`${trimmed} ${contextHint || ''}`);
+  if (iconRule && OFFICIAL_ARCHIVE_CATEGORY_IDS.has(iconRule.category)) {
+    return iconRule.category;
+  }
+
+  const combined = sanitizeAsciiSlug(`${trimmed} ${contextHint || ''}`, 180);
+  if (/bohemian|insan|topluluk|portre|kalabalik|rahip|kral|kadin|adam|halk|kulup|crowd|priest|king|portrait|people/.test(combined)) {
+    return 'Insan_ve_Portre';
+  }
+  if (/el_yazma|yazit|tablet|parsomen|kitabe|kumran|papirus|epigraf|alfabe|scroll|manuscript|cuneiform/.test(combined)) {
+    return 'El_Yazmalari_ve_Metinler';
+  }
+  if (/harita|belge|arsiv|kronoloji|kartograf|map|archive|document/.test(combined)) {
+    return 'Harita_ve_Arsiv';
+  }
+  if (/bilim|astronomi|fosil|evrim|kozmoloji|uzay|yildiz|tutulma|jeoloji|teknoloji|laboratuvar|science|fossil/.test(combined)) {
+    return 'Bilim_ve_Astronomi';
+  }
+  if (/din|peygamber|kissa|ibrahim|muhammed|musa|nuh|yusuf|yunus|isa|adem|baal|molok|asera|rituel|sunak|kurban|ayin|mitoloji|tapinma|buhur|altar|sacrifice/.test(combined)) {
+    return 'Dinler_Tarihi';
+  }
+  if (/savas|kusatma|ordu|asker|kilic|kalkan|catisma|lejyon|fetih|battle|siege|warrior|war/.test(combined)) {
+    return 'Savas_ve_Tarih';
+  }
+  if (/deniz|liman|gemi|ticaret|okyanus|kiyi|sehir|kent|sokak|pazar|gunluk_yasam|ship|harbor|sea|ocean|city|village/.test(combined)) {
+    return 'Deniz_ve_Sehir';
+  }
+  if (/tapinak|mimari|sutun|saray|kale|katedral|cami|kilise|zigurat|piramit|gobeklitepe|arkeoloji|eser|heykel|kabartma|muze|stel|lahit|temple|ruin|statue|artifact/.test(combined)) {
+    return 'Antik_Mimari';
+  }
+  if (/col|doga|dag|orman|nehir|vadi|firtina|yagmur|simsek|gun_batimi|manzara|sunset|mountain|desert|nature/.test(combined)) {
+    return 'Col_ve_Doga';
+  }
+  if (/soyut|atmosfer|sis|duman|bulut|gokyuzu|gece|isik|arka_plan|abstract|smoke|fog|sky/.test(combined)) {
+    return 'Soyut_ve_Atmosfer';
+  }
+  return 'Antik_Mimari';
 }
 
 export function normalizeApprovedArchiveCategory(
   raw?: string,
   contextHint?: string
 ): string {
-  const combined = sanitizeAsciiSlug(`${raw || ''} ${contextHint || ''}`, 120);
-  const rawSlug = sanitizeAsciiSlug(raw || '', 48);
-  if (APPROVED_CATEGORY_IDS.has(rawSlug)) return rawSlug;
-
-  if (/rituel|sunak|kurban|ayin|tapinma|buhur|altar|sacrifice/.test(combined)) {
-    return 'rituel_sunak';
-  }
-  if (/tapinak|mimari|sutun|saray|kale|katedral|cami|kilise|zigurat|piramit|temple|ruin/.test(combined)) {
-    return 'mimari_tapinak';
-  }
-  if (/harita|belge|tablet|yazit|parsomen|kitabe|epigraf|alfabe|scroll|map/.test(combined)) {
-    return 'harita_belge';
-  }
-  if (/savas|kusatma|ordu|asker|kilic|kalkan|catisma|battle|siege|warrior/.test(combined)) {
-    return 'savas_kusatma';
-  }
-  if (/deniz|liman|gemi|ticaret|okyanus|kiyi|firtinali_deniz|ship|harbor|sea|ocean/.test(combined)) {
-    return 'deniz_ticaret';
-  }
-  if (/insan|topluluk|kalabalik|rahip|kral|portre|halk|koylu|crowd|priest|king/.test(combined)) {
-    return 'insan_topluluk';
-  }
-  if (/doga|atmosfer|dag|col|orman|nehir|vadi|bulut|firtina|yagmur|simsek|gun_batimi|sunset|sky|mountain|desert/.test(combined)) {
-    return 'doga_atmosfer';
-  }
-  if (/bilim|teknoloji|astronomi|gozlem|laboratuvar|science/.test(combined)) {
-    return 'bilim_teknoloji';
-  }
-  if (/kent|sehir|sokak|pazar|ev|gunluk|yasam|city|village/.test(combined)) {
-    return 'kent_gunluk_yasam';
-  }
-  if (/arkeoloji|eser|heykel|kabartma|kaz|muze|stel|lahit|sikke|statue|artifact/.test(combined)) {
-    return 'arkeoloji_eser';
-  }
-  return 'arkeoloji_eser';
+  return canonicalizeArchiveCategory(raw, contextHint);
 }
 
 // Common English words that frequently leak into Qwen / mixed-language archive filenames
@@ -822,13 +1357,83 @@ export interface BrokenArchiveNameResult {
 }
 
 /**
- * 0-LLM detector for broken, mixed-language, raw-hash, mojibake, or Qwen-garbled
- * Turkish archive filenames and display titles.
+ * v5.2.8: Deterministic 0-LLM detector for semantic Qwen hallucinations and
+ * absurd historical/theological contradictions in archive titles, filenames, or tags
+ * (e.g., "Hacer Yıldızında Kurban Anı", "Hacer" + "kurban" + "İbrahim", or "Meryem oğlu" mixed into Abraham sacrifice).
+ */
+export function detectSemanticArchiveHallucination(input: {
+  filename?: string;
+  titleTr?: string;
+  tagsTr?: string[];
+  tagsEn?: string[];
+  descriptionTr?: string;
+}): string[] {
+  const hits: string[] = [];
+  const rawParts = [
+    repairTurkishMojibake(String(input.filename || '')),
+    repairTurkishMojibake(String(input.titleTr || '')),
+    ...(Array.isArray(input.tagsTr) ? input.tagsTr.map((t) => repairTurkishMojibake(String(t || ''))) : []),
+    ...(Array.isArray(input.tagsEn) ? input.tagsEn.map((t) => String(t || '')) : []),
+    repairTurkishMojibake(String(input.descriptionTr || '')),
+  ];
+  const combinedTr = rawParts.join(' ').toLocaleLowerCase('tr-TR');
+  const combinedAscii = sanitizeAsciiSlug(rawParts.join(' '), 500).replace(/_/g, ' ');
+  const titleAndFileAscii = sanitizeAsciiSlug(
+    `${repairTurkishMojibake(String(input.titleTr || ''))} ${repairTurkishMojibake(String(input.filename || ''))}`,
+    240
+  ).replace(/_/g, ' ');
+  const tagsJoinedTr = (Array.isArray(input.tagsTr) ? input.tagsTr : [])
+    .map((t) => repairTurkishMojibake(String(t || '')).toLocaleLowerCase('tr-TR'))
+    .join(' | ');
+
+  // 1) "Hacer Yıldızı" / "Hacer Yıldızında Kurban" nonsense hallucination
+  if (/\bhacer\s+yildiz/.test(titleAndFileAscii) || /\bhacer\s+yildiz/.test(combinedAscii)) {
+    hits.push('Anlamsal halüsinasyon: "Hacer Yıldızı" uydurma ifadesi tespit edildi');
+  }
+
+  // 2) "Hacer" + "kurban" conflation with Hz. İbrahim sacrifice
+  const hasHacer = /\bhacer\b/.test(titleAndFileAscii) || /\bhacer\s+kurban/.test(combinedAscii);
+  const hasKurbanOrRam = /\b(?:kurban|koc|sunak|sacrifice)\b/.test(combinedAscii);
+  const hasIbrahimContext = /\b(?:ibrahim|abraham|ismail|ishak|isaac|moriah)\b/.test(combinedAscii);
+  if (hasHacer && hasKurbanOrRam && (hasIbrahimContext || /\bhacer\s+(?:yerinde|yildiz|kurban)/.test(titleAndFileAscii))) {
+    hits.push('Anlamsal halüsinasyon: "Hacer" ile Hz. İbrahim kurban kıssası hatalı karıştırılmış');
+  }
+
+  // 3) "Meryem oğlu" leaked into Hz. İbrahim / kurban or meta-negation tag ("... değil Hz. İbrahim")
+  const hasMeryemOglu = /\bmeryem\s+oglu\b/.test(combinedAscii);
+  if (hasMeryemOglu && (hasIbrahimContext || hasKurbanOrRam || /\bdegil\b/.test(combinedAscii))) {
+    hits.push('Anlamsal halüsinasyon: "Meryem oğlu" etiketi Hz. İbrahim/kurban bağlamıyla çelişiyor');
+  }
+
+  // 4) Meta-negation tags ("... değil ...") or raw prompt leak in title/tags
+  if (/(?:^|\|\s*)[^|]*\bdeğil\b[^|]*(?:hz\.|hazreti|peygamber|isa|ibrahim)/i.test(tagsJoinedTr)) {
+    hits.push('Anlamsal halüsinasyon: Etikette hatalı meta-olumsuzlama ("... değil ...") kalıbı var');
+  }
+
+  // 5) Cross-domain impossible mashups in title/filename
+  if (
+    (/\bbaal\b/.test(titleAndFileAscii) && /\bmuhammed\b/.test(titleAndFileAscii)) ||
+    (/\bgobeklitepe\b/.test(titleAndFileAscii) && /\b(?:roma\s+lejyon|bohemian\s+grove|osmanli)\b/.test(titleAndFileAscii)) ||
+    (/yapay\s+zeka\s+tarafından/.test(combinedTr) && /yapay\s+zeka/.test(repairTurkishMojibake(String(input.titleTr || '')).toLocaleLowerCase('tr-TR')))
+  ) {
+    hits.push('Anlamsal halüsinasyon: Çelişkili dönem/konu birleşimi tespit edildi');
+  }
+
+  return Array.from(new Set(hits));
+}
+
+/**
+ * 0-LLM detector for broken, mixed-language, raw-hash, mojibake, Qwen-garbled,
+ * or semantically hallucinated Turkish archive filenames, display titles, and tags.
  */
 export function detectBrokenArchiveName(input: {
   filename?: string;
   titleTr?: string;
   relPath?: string;
+  tagsTr?: string[];
+  tagsEn?: string[];
+  descriptionTr?: string;
+  category?: string;
 }): BrokenArchiveNameResult {
   const reasons = new Set<string>();
   const rawFilename = String(input.filename || '').trim();
@@ -837,6 +1442,18 @@ export function detectBrokenArchiveName(input: {
   // 1) Mojibake / UTF-8 encoding corruption checked BEFORE deterministic repair
   if (hasMojibake(rawFilename) || hasMojibake(rawTitleTr)) {
     reasons.add('Bozuk karakter kodlaması (UTF-8 sızıntısı)');
+  }
+
+  // 1b) v5.2.8: Semantic hallucination / historical contradiction shield
+  const hallucinationHits = detectSemanticArchiveHallucination({
+    filename: rawFilename,
+    titleTr: rawTitleTr,
+    tagsTr: input.tagsTr,
+    tagsEn: input.tagsEn,
+    descriptionTr: input.descriptionTr,
+  });
+  for (const hit of hallucinationHits) {
+    reasons.add(hit);
   }
 
   const filename = repairTurkishMojibake(rawFilename);
@@ -1188,9 +1805,20 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
     .filter(Boolean)
     .join(' ');
 
-  // v5.2.6: Deterministic Iconography Catalog match takes top precedence before generic tokenization
+  // v5.2.6 / v5.2.8: Deterministic Iconography Catalog match
   const matchedIconography = matchIconographyRuleFromText(sourceText);
-  if (matchedIconography) {
+  const semanticHits = detectSemanticArchiveHallucination({
+    filename: item.filename,
+    titleTr: item.titleTr,
+    tagsTr: item.tagsTr,
+    tagsEn: item.tagsEn,
+  });
+  if (
+    matchedIconography &&
+    (matchedIconography.strictTitleOverride === true ||
+      semanticHits.length > 0 ||
+      isMeaninglessFilename(repairedFilename))
+  ) {
     const suggestedFilename = buildCleanTurkishArchiveSlug(
       matchedIconography.suggestedSlug,
       ext,
@@ -1199,7 +1827,7 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
     return {
       id: item.id,
       titleTr: matchedIconography.canonicalTitleTr,
-      category: matchedIconography.category,
+      category: canonicalizeArchiveCategory(matchedIconography.category, sourceText),
       era: matchedIconography.era,
       suggestedFilename,
       tagsTr: [...matchedIconography.tagsTr].slice(0, 5),
@@ -1261,8 +1889,12 @@ export function suggestCleanTurkishArchiveNameDeterministic(item: {
     if (translatedWords.length >= 4) break;
   }
 
-  const category = normalizeApprovedArchiveCategory(item.category, sourceText);
-  const era = normalizeApprovedArchiveEra(item.era || sourceText);
+  const category = matchedIconography
+    ? canonicalizeArchiveCategory(matchedIconography.category, sourceText)
+    : canonicalizeArchiveCategory(item.category, sourceText);
+  const era = matchedIconography
+    ? matchedIconography.era
+    : normalizeApprovedArchiveEra(item.era || sourceText);
 
   let titleTr: string;
   if (translatedWords.length >= 2) {
@@ -1509,11 +2141,12 @@ function resolveIntakeRoots(
  */
 export async function scanPendingIntake(
   mediaLibraryRoot: string,
-  options?: { extraIntakeDirs?: string[] }
+  options?: { extraIntakeDirs?: string[]; includeManualReview?: boolean }
 ): Promise<PendingIntakeScanResult> {
   const resolvedRoot = path.resolve(mediaLibraryRoot);
   const existingCategories = listExistingCategoryDirs(resolvedRoot);
   const intakeRoots = resolveIntakeRoots(resolvedRoot, options?.extraIntakeDirs);
+  const includeManualReview = options?.includeManualReview === true;
 
   const metaStores: LoadedMetaStore[] = [];
   const metaBySha = new Map<string, { entry: PendingIntakeMetaEntry; metaFilePath: string }>();
@@ -1548,13 +2181,46 @@ export async function scanPendingIntake(
     source: 'ai_archive' | 'manual';
     relFromIntake: string;
     intakeRootDir: string;
+    inManualReview: boolean;
   }> = [];
   const seenFileKeys = new Set<string>();
+  const seenManualReviewKeys = new Set<string>();
+
+  const countManualReviewDir = async (dirPath: string): Promise<void> => {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (isIgnoredIntakeEntryName(name)) continue;
+      if (name.toLowerCase() === PENDING_META_FILENAME) continue;
+      const absPath = path.join(dirPath, name);
+      let st: fs.Stats;
+      try {
+        st = await fsp.lstat(absPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        await countManualReviewDir(absPath);
+      } else if (st.isFile() && st.size > 0) {
+        const ext = path.extname(name).toLowerCase();
+        if (!INTAKE_MEDIA_EXTS.has(ext)) continue;
+        const fileKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+        seenManualReviewKeys.add(fileKey);
+      }
+    }
+  };
 
   const walkIntakeDir = async (
     currentDir: string,
     intakeRootDir: string,
-    inheritedSource: 'ai_archive' | 'manual'
+    inheritedSource: 'ai_archive' | 'manual',
+    inManualReview = false
   ) => {
     let entries: fs.Dirent[];
     try {
@@ -1585,15 +2251,26 @@ export async function scanPendingIntake(
       if (st.isSymbolicLink()) continue;
 
       if (st.isDirectory()) {
+        if (lowerName === '_manuel_inceleme') {
+          if (includeManualReview) {
+            await walkIntakeDir(absPath, intakeRootDir, inheritedSource, true);
+          } else {
+            await countManualReviewDir(absPath);
+          }
+          continue;
+        }
         if (EXCLUDED_INTAKE_DIR_NAMES.has(lowerName)) continue;
         const nextSource = lowerName === '_yz_arsiv' ? 'ai_archive' : inheritedSource;
-        await walkIntakeDir(absPath, intakeRootDir, nextSource);
+        await walkIntakeDir(absPath, intakeRootDir, nextSource, inManualReview);
       } else if (st.isFile()) {
         if (st.size <= 0) continue;
         const ext = path.extname(name).toLowerCase();
         if (!INTAKE_MEDIA_EXTS.has(ext)) continue;
 
         const fileKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+        if (inManualReview) {
+          seenManualReviewKeys.add(fileKey);
+        }
         if (seenFileKeys.has(fileKey)) continue;
         seenFileKeys.add(fileKey);
 
@@ -1604,13 +2281,14 @@ export async function scanPendingIntake(
           source: inheritedSource,
           relFromIntake,
           intakeRootDir,
+          inManualReview,
         });
       }
     }
   };
 
   for (const root of intakeRoots) {
-    await walkIntakeDir(root.dirPath, root.dirPath, root.defaultSource);
+    await walkIntakeDir(root.dirPath, root.dirPath, root.defaultSource, false);
   }
 
   // v5.2.7: Also detect uncategorized media files dropped directly inside mediaLibraryRoot (depth 0 only, never subdirs)
@@ -1645,6 +2323,7 @@ export async function scanPendingIntake(
           source: 'manual',
           relFromIntake: name,
           intakeRootDir: resolvedRoot,
+          inManualReview: false,
         });
       }
     } catch {
@@ -1692,6 +2371,10 @@ export async function scanPendingIntake(
 
   const aiArchiveCount = files.filter((f) => f.source === 'ai_archive').length;
   const manualCount = files.length - aiArchiveCount;
+  const manualReviewCount = seenManualReviewKeys.size;
+  const totalPendingCount = includeManualReview
+    ? files.length
+    : files.length + manualReviewCount;
 
   const samples: PendingIntakeSample[] = files.slice(0, 12).map((f) => ({
     filename: f.filename,
@@ -1703,9 +2386,9 @@ export async function scanPendingIntake(
   }));
 
   const pendingSignature =
-    files.length === 0
+    files.length === 0 && manualReviewCount === 0
       ? ''
-      : `${files.length}:${crypto
+      : `${files.length}+${manualReviewCount}:${crypto
           .createHash('sha256')
           .update(
             files
@@ -1719,6 +2402,8 @@ export async function scanPendingIntake(
   return {
     mediaLibraryRoot: resolvedRoot,
     pendingCount: files.length,
+    manualReviewCount,
+    totalPendingCount,
     aiArchiveCount,
     manualCount,
     pendingSignature,
@@ -1818,6 +2503,17 @@ async function collectExistingLibrarySha256s(
 ): Promise<Set<string>> {
   const knownShas = new Set<string>();
   const indexedPaths = new Set<string>();
+  const resolvedRoot = path.resolve(mediaLibraryRoot);
+
+  const isPendingOrRootlessPath = (candidatePath: string): boolean => {
+    if (!candidatePath) return false;
+    const abs = path.resolve(candidatePath);
+    const rel = normalizeRelPath(path.relative(resolvedRoot, abs));
+    if (rel.startsWith('..')) return false;
+    if (!rel.includes('/')) return true; // depth-0 root file is still pending intake
+    const topFolder = rel.split('/')[0].toLowerCase();
+    return EXCLUDED_CATEGORY_DIR_NAMES.has(topFolder);
+  };
 
   if (localLibraryJsonPath && fs.existsSync(localLibraryJsonPath)) {
     try {
@@ -1834,7 +2530,12 @@ async function collectExistingLibrarySha256s(
           const obj = entry as Record<string, unknown>;
           if (obj.excluded === true || obj.quarantined === true) continue;
           const sha = typeof obj.sha256 === 'string' ? obj.sha256.trim().toLowerCase() : '';
-          const p = typeof obj.path === 'string' ? obj.path.trim() : '';
+          const p =
+            (typeof obj.filePath === 'string' && obj.filePath.trim()) ||
+            (typeof obj.path === 'string' && obj.path.trim()) ||
+            '';
+          // v5.2.8: NEVER count files still sitting inside yeni_kategoriler/, _yz_arsiv/, or depth-0 root as already-categorized duplicates!
+          if (p && isPendingOrRootlessPath(p)) continue;
           if (p) {
             const norm = process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p);
             indexedPaths.add(norm);
@@ -1965,6 +2666,7 @@ async function syncMovedItemsToLocalLibrary(
       sha256: item.sha256,
       mediaKind: item.mediaKind,
       path: item.destPath,
+      filePath: item.destPath,
       originalPath: item.originalPath,
       filename: path.basename(item.destPath),
       extension: path.extname(item.destPath).toLowerCase(),
@@ -2055,21 +2757,24 @@ function fallbackParseJsonArray<T = Record<string, unknown>>(rawText: string): T
 }
 
 export function buildIntakeClassifierSystemInstruction(existingCategories: string[]): string {
-  const categoryList =
-    existingCategories.length > 0 ? existingCategories.join(', ') : '(henüz kategori klasörü yok)';
-  const approvedCats = APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id).join(', ');
+  const approvedCats = OFFICIAL_ARCHIVE_CATEGORIES.map((c) => `${c.id} (${c.label})`).join(', ');
   const approvedEras = APPROVED_ARCHIVE_ERAS_TR.map((e) => e.label).join(', ');
+  const officialExisting = existingCategories.filter((c) => isOfficialArchiveCategory(c));
+  const categoryList =
+    officialExisting.length > 0
+      ? officialExisting.join(', ')
+      : OFFICIAL_ARCHIVE_CATEGORIES.map((c) => c.id).join(', ');
   return [
     'Sen bir belgesel medya kütüphanesi otonom tasnif ve yalın Türkçe adlandırma uzmanısın.',
     'Sana verilen her medya dosyasını analiz et ve YALNIZCA geçerli bir JSON DİZİSİ (array) döndür (markdown/açıklama ekleme).',
-    `Mevcut kütüphane kategori klasörleri: [${categoryList}]`,
-    `Kapalı onaylı Türkçe kategoriler: [${approvedCats}]`,
+    `KAPALI RESMİ KATEGORİ KİLİDİ (YALNIZCA bu 10 resmi klasör adından biri seçilir; insan_topluluk, Diger veya yeni klasör uydurmak KESİNLİKLE YASAKTIR): [${approvedCats}]`,
+    `Aktif resmi kütüphane klasörleri: [${categoryList}]`,
     `Kapalı onaylı Türkçe dönemler: [${approvedEras}]`,
-    'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime veya bozuk ek uydurmak (örn. "tapinagisi", "karmelindeki_sunaklari", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru, eksiz-karmaşasız Türkçe kullan.',
+    'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime, anlamsal halüsinasyon ("Hacer Yıldızı", "Meryem oğlu" vb. çelişkili kıssa etiketleri) veya bozuk ek uydurmak (örn. "tapinagisi", "karmelindeki_sunaklari", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru, eksiz-karmaşasız Türkçe kullan.',
     formatIconographyRulesForPrompt('intake'),
     'Her eleman için gerekli JSON alanları:',
     '- index: girişteki tam sayı index (0, 1, 2, ...)',
-    '- category: ÖNCELİKLE mevcut kategori klasörlerinden veya kapalı onaylı Türkçe kategori listesinden en uygun olanı TAM ADIYLA seç.',
+    '- category: YALNIZCA yukarıdaki 10 kapalı resmi kategori ID değerinden TAM ADIYLA biri (örn: Antik_Mimari, Dinler_Tarihi, Insan_ve_Portre).',
     '- titleTr: Yalın, duru, 2-4 kelimelik temiz Türkçe başlık (örn: "Antik Taş Sunak", "Çivi Yazılı Tablet", "Fırtınalı Deniz Kıyısı").',
     '- slugName: titleTr ile uyumlu, küçük harf ASCII snake_case kısa dosya adı (uzantısız, maks 44 karakter; örn: antik_tas_sunak).',
     '- era: YALNIZCA kapalı onaylı Türkçe dönem listesinden biri.',
@@ -2111,21 +2816,24 @@ function buildIntakeBatchPrompt(
 }
 
 export function buildIntakeVisionSystemInstruction(existingCategories: string[]): string {
-  const categoryList =
-    existingCategories.length > 0 ? existingCategories.join(', ') : '(henüz kategori klasörü yok)';
-  const approvedCats = APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id).join(', ');
+  const approvedCats = OFFICIAL_ARCHIVE_CATEGORIES.map((c) => `${c.id} (${c.label})`).join(', ');
   const approvedEras = APPROVED_ARCHIVE_ERAS_TR.map((e) => e.label).join(', ');
+  const officialExisting = existingCategories.filter((c) => isOfficialArchiveCategory(c));
+  const categoryList =
+    officialExisting.length > 0
+      ? officialExisting.join(', ')
+      : OFFICIAL_ARCHIVE_CATEGORIES.map((c) => c.id).join(', ');
   return [
     'Sen bir belgesel medya kütüphanesi görsel analiz (Vision), otonom tasnif ve yalın Türkçe adlandırma uzmanısın.',
     'Sana verilen her görseli analiz et ve YALNIZCA geçerli bir JSON DİZİSİ (array) döndür (markdown/açıklama ekleme).',
-    `Mevcut kütüphane kategori klasörleri: [${categoryList}]`,
-    `Kapalı onaylı Türkçe kategoriler: [${approvedCats}]`,
+    `KAPALI RESMİ KATEGORİ KİLİDİ (YALNIZCA bu 10 resmi klasör adından biri seçilir; insan_topluluk, Diger veya yeni klasör uydurmak KESİNLİKLE YASAKTIR): [${approvedCats}]`,
+    `Aktif resmi kütüphane klasörleri: [${categoryList}]`,
     `Kapalı onaylı Türkçe dönemler: [${approvedEras}]`,
-    'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime veya bozuk ek uydurmak (örn. "tapinagisi", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru 2-4 kelimelik Türkçe başlık yaz.',
+    'KESİN TÜRKÇE DİL KALKANI: Serbest Türkçe kelime, anlamsal halüsinasyon ("Hacer Yıldızı", "Meryem oğlu" çelişkisi vb.) veya bozuk ek uydurmak (örn. "tapinagisi", İngilizce-Türkçe karışım) KESİNLİKLE YASAKTIR! Yalın, duru 2-4 kelimelik Türkçe başlık yaz.',
     formatIconographyRulesForPrompt('intake'),
     'Her eleman için gerekli JSON alanları:',
     '- index: girişteki tam sayı index (0, 1, 2, ...)',
-    '- category: ÖNCELİKLE mevcut klasörlerden veya kapalı onaylı Türkçe kategori listesinden TAM ADIYLA seç.',
+    '- category: YALNIZCA yukarıdaki 10 kapalı resmi kategori ID değerinden TAM ADIYLA biri.',
     '- titleTr: Yalın, duru, 2-4 kelimelik temiz Türkçe başlık (örn: "Antik Taş Sunak", "Fırtınalı Deniz Kıyısı").',
     '- slugName: titleTr ile uyumlu küçük harf ASCII snake_case dosya adı (uzantısız, maks 44 karakter; örn: antik_tas_sunak).',
     '- era: YALNIZCA kapalı onaylı Türkçe dönem listesinden biri.',
@@ -2253,22 +2961,11 @@ export async function extractVideoMiddleFrameToBase64(
 
 function resolveCategoryMatch(
   rawCategory: string | undefined,
-  existingCategories: string[]
+  _existingCategories: string[],
+  contextHint?: string
 ): string {
-  const raw = String(rawCategory || '').trim();
-  if (!raw) return existingCategories.find((c) => c.toLowerCase() === 'diger') || 'diger';
-
-  // 1) Exact / case-insensitive match against existing folders
-  const exact = existingCategories.find((c) => c.toLowerCase() === raw.toLowerCase());
-  if (exact) return exact;
-
-  // 2) Sanitized ASCII snake_case match against existing folders
-  const cleanRequested = sanitizeCategoryFolderName(raw);
-  const byClean = existingCategories.find((c) => sanitizeAsciiSlug(c, 40) === cleanRequested);
-  if (byClean) return byClean;
-
-  // 3) New clean lowercase ASCII snake_case category
-  return cleanRequested;
+  // v5.2.8: Strict closed official 10-category lock — NEVER create out-of-list folders (e.g. insan_topluluk, diger)
+  return canonicalizeArchiveCategory(rawCategory, contextHint);
 }
 
 async function cleanupEmptySubdirIfUnderIntake(
@@ -2310,6 +3007,16 @@ export async function classifyAndOrganizeIntake(
 ): Promise<ClassifyAndOrganizeIntakeResult> {
   const resolvedRoot = path.resolve(params.mediaLibraryRoot);
   const batchSize = Math.max(1, Math.min(MAX_BATCH_SIZE, Math.round(params.batchSize ?? MAX_BATCH_SIZE)));
+  const maxItems =
+    typeof params.maxItems === 'number' && Number.isFinite(params.maxItems) && params.maxItems > 0
+      ? Math.max(1, Math.min(50, Math.floor(params.maxItems)))
+      : null;
+  const includeManualReview = params.includeManualReview === true;
+  const excludeRelSet = new Set(
+    Array.isArray(params.excludeRelPaths)
+      ? params.excludeRelPaths.map((p) => normalizeRelPath(String(p || '')).toLowerCase()).filter(Boolean)
+      : []
+  );
   const minConfidence =
     typeof params.minConfidence === 'number' && Number.isFinite(params.minConfidence)
       ? Math.max(0, Math.min(1, params.minConfidence))
@@ -2318,22 +3025,36 @@ export async function classifyAndOrganizeIntake(
 
   const scan = await scanPendingIntake(resolvedRoot, {
     extraIntakeDirs: params.extraIntakeDirs,
+    includeManualReview,
   });
 
-  if (scan.pendingCount === 0) {
+  const eligibleFiles =
+    excludeRelSet.size > 0
+      ? scan.files.filter((f) => !excludeRelSet.has(normalizeRelPath(f.relativeIntakePath).toLowerCase()))
+      : scan.files;
+
+  if (eligibleFiles.length === 0) {
     return {
       ok: true,
       status: 'nothing_pending',
+      processed: 0,
       moved: 0,
       deduplicated: 0,
       manualReviewNeeded: 0,
       skippedManualReview: 0,
-      pendingCount: 0,
+      pendingCount: includeManualReview ? 0 : scan.pendingCount,
+      remainingPendingCount: 0,
+      manualReviewCount: scan.manualReviewCount,
+      attemptedRelPaths: [],
       deferredLlmOffline: false,
       modelUsed: '',
       details: [],
     };
   }
+
+  const targetFiles = maxItems !== null ? eligibleFiles.slice(0, maxItems) : eligibleFiles;
+  const wasSlicedByMaxItems = maxItems !== null && eligibleFiles.length > targetFiles.length;
+  const attemptedRelPaths = targetFiles.map((f) => normalizeRelPath(f.relativeIntakePath));
 
   const details: IntakeItemResultDetail[] = [];
   let moved = 0;
@@ -2350,7 +3071,7 @@ export async function classifyAndOrganizeIntake(
   );
   const toClassify: PendingIntakeFile[] = [];
 
-  for (const file of scan.files) {
+  for (const file of targetFiles) {
     if (existingLibraryShas.has(file.sha256)) {
       try {
         await retryWinFileOp(() => fsp.unlink(file.filePath));
@@ -2390,14 +3111,28 @@ export async function classifyAndOrganizeIntake(
   }
 
   if (toClassify.length === 0) {
+    const postDedupScan = await scanPendingIntake(resolvedRoot, {
+      extraIntakeDirs: params.extraIntakeDirs,
+      includeManualReview,
+    });
+    const nextExclude = new Set([...excludeRelSet, ...attemptedRelPaths.map((p) => p.toLowerCase())]);
+    const remainingAfterDedup = includeManualReview
+      ? postDedupScan.files.filter(
+          (f) => !nextExclude.has(normalizeRelPath(f.relativeIntakePath).toLowerCase())
+        ).length
+      : postDedupScan.pendingCount;
     return {
       ok: true,
       status: 'completed',
+      processed: moved + deduplicated + manualReviewNeeded + failedCount,
       moved,
       deduplicated,
       manualReviewNeeded,
       skippedManualReview: manualReviewNeeded,
-      pendingCount: 0,
+      pendingCount: postDedupScan.pendingCount,
+      remainingPendingCount: remainingAfterDedup,
+      manualReviewCount: postDedupScan.manualReviewCount,
+      attemptedRelPaths,
       deferredLlmOffline: false,
       modelUsed: '',
       details,
@@ -2405,15 +3140,19 @@ export async function classifyAndOrganizeIntake(
   }
 
   if (!params.llmInvoker && !params.visionInvoker) {
-    const remainingPending = toClassify.length;
+    const remainingPending = eligibleFiles.length - deduplicated;
     return {
       ok: true,
       status: 'deferred_llm_offline',
+      processed: deduplicated,
       moved,
       deduplicated,
       manualReviewNeeded,
       skippedManualReview: manualReviewNeeded,
       pendingCount: remainingPending,
+      remainingPendingCount: remainingPending,
+      manualReviewCount: scan.manualReviewCount,
+      attemptedRelPaths: [],
       deferredLlmOffline: true,
       modelUsed: '',
       warningMessage:
@@ -2597,6 +3336,12 @@ export async function classifyAndOrganizeIntake(
   ): Promise<{ targetPath: string; targetFilename: string }> => {
     const manualDir = path.join(resolvedRoot, 'yeni_kategoriler', '_manuel_inceleme');
     await fsp.mkdir(manualDir, { recursive: true });
+    // If file is ALREADY inside _manuel_inceleme/, keep it safely in place without duplicating
+    const resolvedParent = path.resolve(path.dirname(file.filePath)).toLowerCase();
+    const resolvedManualDir = path.resolve(manualDir).toLowerCase();
+    if (resolvedParent === resolvedManualDir || resolvedParent.startsWith(resolvedManualDir + path.sep)) {
+      return { targetPath: file.filePath, targetFilename: file.filename };
+    }
     const baseStem = path.basename(file.filename, file.ext);
     const extLower = file.ext.toLowerCase();
     let targetFilename = file.filename;
@@ -2695,7 +3440,7 @@ export async function classifyAndOrganizeIntake(
       return;
     }
 
-    // Iconography rule guard (v5.2.6 / v5.2.7): ensure Hazreti Muhammed & Billur Köşk cues resolve to canonical taxonomy
+    // Iconography rule guard (v5.2.8): 20+ universal iconography & closed official 10-category lock
     const iconHintText = [
       dec.titleTr,
       dec.title_tr,
@@ -2711,10 +3456,21 @@ export async function classifyAndOrganizeIntake(
       .filter(Boolean)
       .join(' ');
     const matchedIconography = matchIconographyRuleFromText(iconHintText);
+    const rawCandidateTitle = repairTurkishMojibake(String(dec.titleTr || dec.title_tr || '').trim());
+    const candidateHallucinated =
+      detectSemanticArchiveHallucination({
+        filename: file.filename,
+        titleTr: rawCandidateTitle,
+        tagsTr: Array.isArray(dec.tagsTr) ? dec.tagsTr.map(String) : Array.isArray(dec.tags) ? dec.tags.map(String) : [],
+      }).length > 0;
+    const forceIconographyTitle = Boolean(
+      matchedIconography &&
+        (matchedIconography.strictTitleOverride === true || candidateHallucinated || !rawCandidateTitle)
+    );
 
     const targetCategory = matchedIconography
-      ? resolveCategoryMatch(matchedIconography.category, scan.existingCategories)
-      : resolveCategoryMatch(dec.category, scan.existingCategories);
+      ? resolveCategoryMatch(matchedIconography.category, scan.existingCategories, iconHintText)
+      : resolveCategoryMatch(dec.category, scan.existingCategories, iconHintText);
     const targetCategoryDir = resolveSafePathWithin(resolvedRoot, targetCategory);
     if (!targetCategoryDir) {
       await sendToManualReview(
@@ -2724,7 +3480,7 @@ export async function classifyAndOrganizeIntake(
       return;
     }
 
-    const rawSlug = matchedIconography
+    const rawSlug = forceIconographyTitle && matchedIconography
       ? matchedIconography.suggestedSlug
       : dec.slugName ||
         dec.slug_name ||
@@ -2804,12 +3560,13 @@ export async function classifyAndOrganizeIntake(
           ? dec.tagsEn.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 12)
           : tagsTr;
 
-      const resolvedTitleTr = matchedIconography
-        ? matchedIconography.canonicalTitleTr
-        : repairTurkishMojibake(String(dec.titleTr || dec.title_tr || '').trim()) || humanizeSlugTr(cleanSlug);
+      const resolvedTitleTr =
+        forceIconographyTitle && matchedIconography
+          ? matchedIconography.canonicalTitleTr
+          : rawCandidateTitle || humanizeSlugTr(cleanSlug);
       const resolvedEra = matchedIconography
         ? matchedIconography.era
-        : String(dec.era || '').trim();
+        : normalizeApprovedArchiveEra(String(dec.era || '').trim() || iconHintText);
 
       moved += 1;
       newlyIndexedItems.push({
@@ -2998,10 +3755,24 @@ export async function classifyAndOrganizeIntake(
     }
   }
 
-  // Rescan remaining pending count accurately (_manuel_inceleme/ is excluded -> pendingCount === 0!)
+  // Rescan remaining pending count accurately (_manuel_inceleme/ is excluded when includeManualReview === false)
   const postScan = await scanPendingIntake(resolvedRoot, {
     extraIntakeDirs: params.extraIntakeDirs,
+    includeManualReview,
   });
+
+  const processed = moved + deduplicated + manualReviewNeeded + failedCount;
+  const nextExcludeRelSet = new Set([
+    ...excludeRelSet,
+    ...details
+      .filter((d) => d.action === 'manual_review' || d.action === 'error')
+      .map((d) => normalizeRelPath(path.relative(resolvedRoot, d.targetPath || d.originalPath)).toLowerCase()),
+  ]);
+  const remainingPendingCount = includeManualReview
+    ? postScan.files.filter(
+        (f) => !nextExcludeRelSet.has(normalizeRelPath(f.relativeIntakePath).toLowerCase())
+      ).length
+    : postScan.pendingCount;
 
   const status: IntakeClassifyStatus = deferredLlmOffline
     ? 'deferred_llm_offline'
@@ -3010,11 +3781,11 @@ export async function classifyAndOrganizeIntake(
       : 'completed';
 
   let warningMessage = offlineWarning || undefined;
-  if (!warningMessage && postScan.pendingCount > 0) {
+  if (!warningMessage && !wasSlicedByMaxItems && remainingPendingCount > 0 && failedCount > 0) {
     const reasonSuffix = firstErrorReason
       ? firstErrorReason
       : 'dosya kilitli, çakışmalı veya desteklenmeyen durumda';
-    warningMessage = `${moved} dosya taşındı, ${postScan.pendingCount} dosya şu sebeple kaldı: ${reasonSuffix}`;
+    warningMessage = `${moved} dosya taşındı, ${remainingPendingCount} dosya şu sebeple kaldı: ${reasonSuffix}`;
   } else if (!warningMessage && manualReviewNeeded > 0) {
     warningMessage = `${moved} dosya otomatik tasnif edildi · ${manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`;
   }
@@ -3022,12 +3793,16 @@ export async function classifyAndOrganizeIntake(
   return {
     ok: true,
     status,
+    processed,
     moved,
     deduplicated,
     manualReviewNeeded,
     skippedManualReview: manualReviewNeeded,
     ...(failedCount > 0 ? { failedCount } : {}),
     pendingCount: postScan.pendingCount,
+    remainingPendingCount,
+    manualReviewCount: postScan.manualReviewCount,
+    attemptedRelPaths,
     deferredLlmOffline,
     modelUsed,
     ...(warningMessage ? { warningMessage } : {}),
@@ -3162,31 +3937,47 @@ export async function cleanArchiveItemNamesWithLlm(params: {
       ? buildCleanTurkishArchiveSlug(cleanedTitle, ext, item.existingFilenames)
       : det.suggestedFilename;
 
-    // Post-validate LLM output with 0-LLM broken name detector so even Qwen cannot slip garbled Turkish!
-    const titleCheck = cleanedTitle
-      ? detectBrokenArchiveName({ filename: candidateSlug, titleTr: cleanedTitle })
-      : { isBroken: true, reasons: ['Boş başlık'] };
-
-    const finalTitle = !titleCheck.isBroken && cleanedTitle ? cleanedTitle : det.titleTr;
-    const finalCategory = normalizeApprovedArchiveCategory(
-      dec.category || item.category,
-      `${finalTitle} ${repairTurkishMojibake(item.titleTr || '')} ${item.filename}`
-    );
-    const finalEra = normalizeApprovedArchiveEra(
-      dec.era || item.era || `${finalTitle} ${item.filename}`
-    );
-    const finalFilename = buildCleanTurkishArchiveSlug(finalTitle, ext, item.existingFilenames);
-
     const rawTags = Array.isArray(dec.tagsTr)
       ? dec.tagsTr
       : Array.isArray(dec.tags)
         ? dec.tags
         : [];
+    const repairedRawTags = rawTags
+      .map((t) => repairTurkishMojibake(String(t || '').trim()))
+      .filter(Boolean);
+
+    // Post-validate LLM output with 0-LLM broken name & semantic hallucination detector!
+    const titleCheck = cleanedTitle
+      ? detectBrokenArchiveName({
+          filename: candidateSlug,
+          titleTr: cleanedTitle,
+          tagsTr: repairedRawTags,
+        })
+      : { isBroken: true, reasons: ['Boş başlık'] };
+
+    const itemIconography = matchIconographyRuleFromText(
+      `${repairTurkishMojibake(item.titleTr || '')} ${item.filename} ${(item.tagsTr || []).join(' ')} ${(item.tagsEn || []).join(' ')} ${cleanedTitle}`
+    );
+    const mustUseDetIconography = Boolean(itemIconography && itemIconography.strictTitleOverride === true);
+
+    const finalTitle =
+      mustUseDetIconography || titleCheck.isBroken || !cleanedTitle ? det.titleTr : cleanedTitle;
+    const finalCategory = canonicalizeArchiveCategory(
+      mustUseDetIconography ? det.category : dec.category || item.category,
+      `${finalTitle} ${repairTurkishMojibake(item.titleTr || '')} ${item.filename} ${repairedRawTags.join(' ')}`
+    );
+    const finalEra = normalizeApprovedArchiveEra(
+      (mustUseDetIconography ? det.era : dec.era) || item.era || `${finalTitle} ${item.filename}`
+    );
+    const finalFilename = buildCleanTurkishArchiveSlug(finalTitle, ext, item.existingFilenames);
+
     const cleanTags = Array.from(
       new Set(
-        rawTags
-          .map((t) => repairTurkishMojibake(String(t || '').trim()))
-          .filter((t) => t.length >= 2 && !detectBrokenArchiveName({ titleTr: t }).isBroken)
+        repairedRawTags.filter(
+          (t) =>
+            t.length >= 2 &&
+            !detectBrokenArchiveName({ titleTr: t, tagsTr: [t] }).isBroken
+        )
       )
     ).slice(0, 6);
 

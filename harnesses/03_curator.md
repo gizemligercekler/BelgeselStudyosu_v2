@@ -1,4 +1,4 @@
-# 03 — MEDYA KÜRATÖRÜ & OLASILIKSAL ELEME MATRİSİ (v5.2.6)
+# 03 — MEDYA KÜRATÖRÜ & OLASILIKSAL ELEME MATRİSİ (v5.2.8)
 
 TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (eşleşme olasılığı `< 0.78` veya en ufak şüphede stoğu zorlama, doğrudan `ai_image` üretilsin):
 1. **SIFIR DUBLE MEDYA:** Aynı dosya ID, URL veya tekrarlayan açı iki kez seçilemez.
@@ -15,7 +15,19 @@ TEK İHLAL = 0 PUAN → `"selectedId": "NONE"` DÖNDÜR (eşleşme olasılığı
 5. **EŞİK (>= {{MIN_SCORE}}/10) & `Nano Banana 3`:** Yalnızca >= {{MIN_SCORE}}/10 adayı seç; şüpheli veya düşük güvenli her adayda `"selectedId": "NONE"` döndür (elenenler **`Nano Banana 3`** / `gemini-nano-banana-3`, yedek `Nano Banana 2.1`).
 6. **BİRLEŞİK GÖRSEL + VFX + SFX KÜRASYONU & "%100 EMİNSEN ATA" KALKANI (v5.2.3):** Seçilen medya/stok klip (`stock_video`/`stock_image`) plandaki `plannedVisualFx` (`lightning`, `rain`, `smoke`, `embers`, `mist_wind`, `god_rays`) veya `plannedSfx` (`ambience/rain.mp3`, `thunder_lightning/thunder_crack_rumble.mp3`, `ambience/fire.mp3`, `ambience/sea.mp3`, `ambience/river.mp3`, `ambience/wind.mp3`, `vulture_hawk/vulture.mp3`, `celestial_voice/celestial_sky_echo.mp3`) fiziksel olayını görsel olarak **%100 kesin** taşımıyorsa ya da `effectsConfidence` değeri `"medium"` / `"low"` ise o efektler derhal temizlenir (`[]`). Mecazi ifadelerde (`"fırtınalı dönem"`, `"ateşli sözler"`, `"karanlık çağ"`, `"bulutlu tarih"`), nötr harabe/müze/portre/iç mekânlarda ve sıradan gökyüzü/bulut stoklarında `plannedVisualFx: []`, `plannedSfx: []` kalır (`celestial_voice` yalnızca ilahi vahiy / gökten gelen ses anına özeldir; `temple.mp3` veya hayalet efektler ASLA eklenmez).
 7. **TAM EKRAN TARİHSEL HARİTA KURALI (`empire_map` · v5.2.5):** Coğrafi yayılım, imparatorluk sınırları veya sefer/göç/ticaret güzergâhı geçen sahnelerde (*Mısır, Kenan, Suriye, Doğu Akdeniz, Mezopotamya, Anadolu* vb.) İngilizce yazılı/düşük kaliteli stok haritaları veya sıkışık küçük yan kutuları RED et (`"selectedId": "NONE"`); bu sahneler tam ekran çizimli **`empire_map`** animasyon şablonuyla (`borders`, `routes`, `markers`, %100 Türkçe etiket) üretilmelidir.
-8. **İKONOGRAFİ & BAĞLAM KALKANI (`ICONOGRAPHY_RULES` · v5.2.6):**
-   - **Arkadan Resmedilen, Yüzü/Başı Nur/Işık Halesi ile Kaplı Figür (Hazreti Muhammed):** Saygın İslami peygamber temsilidir. Yalnızca İslam tarihi veya doğrudan ilgili dini bağlamda kullanılabilir; antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb. İslam dışı belgesellere yanlışlıkla sızması KESİN RED edilir (`"selectedId": "NONE"`).
-   - **Antik Sarayda Cam / Billur Taban Üzerinde Yürüyen Kadın (Sebe Melikesi Belkıs ve Hazreti Süleyman'ın Sarayı · Billur Köşk):** Özgün dini/tarihsel kıssa ikonografisidir; yalnızca Hz. Süleyman / Sebe Melikesi / Billur Köşk anlatımında seçilir, ilgisiz antik saray sahnelerine karıştırılmaz.
+8. **20 MADDELİK EVRENSEL İKONOGRAFİ & TARİHSEL KISSA KALKANI (`ICONOGRAPHY_RULES` · v5.2.8):**
+   - **İbrahimi Kıssalar & Dinler Tarihi (1–10):**
+     1) *Hazreti Muhammed* (arkadan resmedilen, yüzü/başı nur/ışık halesiyle kaplı saygın İslami temsil — antik pagan, Sümer, Kenan/Baal, Yunan, Roma, bilim vb. İslam dışı belgesellere sızması KESİN RED edilir!),
+     2) *Hazreti İbrahim ve Kurban İmtihanı (İsmail / İshak)* (sakallı peygamber, taş sunak/dağ, koç — ASLA "Hacer Yıldızı" veya "Meryem oğlu" etiketli halüsinasyonlarla karıştırılmaz; kanlı/bıçaklı kare RED),
+     3) *Hazreti İbrahim ve Nemrud'un Ateşi (Urfa)* (ateş çukuru, mancınık, gül bahçesi/Balıklıgöl),
+     4) *Hazreti Nuh ve Büyük Tufan / Nuh'un Gemisi* (antik ahşap gemi, modern çelik tekne RED),
+     5) *Hazreti Musa* (Kızıldeniz'in yarılması, Sina Dağı, On Emir taş levhaları, yanan çalı, Firavun sarayı),
+     6) *Sebe Melikesi Belkıs ve Hazreti Süleyman'ın Sarayı (Billur Köşk)* (antik sarayda cam/billur taban üzerinde yürüyen kadın — yalnızca ilgili kıssada seçilir),
+     7) *Hazreti Yusuf* (kuyu, Mısır zindanı/sarayı, buğday başakları),
+     8) *Hazreti Adem ve Havva* (Cennet bahçesi / yasak meyve — müstehcen figür RED),
+     9) *Hazreti Yunus ve Büyük Balık* (fırtınalı deniz, antik gemi, dev balık/Ninova),
+     10) *Hazreti İsa ve İlk Hristiyanlık* (havariler, antik Kudüs, erken kilise — İslam/İbrahim kıssalarına karıştırılmaz).
+   - **Antik Medeniyetler & Mitoloji (11–16):** *Göbeklitepe/Taş Tepeler* (T-sütunlar, yılan/akrep/akbaba/tilki), *Sümer/Babil/Asur* (ziggurat, lamassu, İştar Kapısı, Gılgamış), *Kenan/Ugarit/Baal/Molok/Aşera*, *Antik Mısır* (piramit, hiyeroglif, firavun, Nil), *Antik Yunan/Roma/Pers* (mermer sütun, lejyon, Persepolis), *Türk/Selçuklu/Osmanlı/İslam Mimarisi* (kervansaray, medrese, cami, Göktürk) birbirine ASLA karıştırılmaz.
+   - **Yazıt, Bilim, Harita & Modern Çağ (17–20):** *Antik El Yazmaları* (Kumran parşömenleri, kil tablet, papirüs, tezhip), *Evrim/Fosil/Doğa Tarihi* (Arkeopteriks, jeolojik katman, müze fosili), *Astronomi/Kozmoloji* (yıldız haritası, tutulma, uzay) ve *Tarihsel Haritalar / Modern Çağ Toplulukları* (*Bohemian Grove* vb. modern takım elbiseli gizem/siyaset toplantıları → `Modern Çağ`, `Insan_ve_Portre`).
+
 

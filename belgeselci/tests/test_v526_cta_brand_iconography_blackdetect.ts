@@ -383,7 +383,11 @@ async function main() {
         'queen_of_sheba_crystal_palace'
       );
       assert.equal(
-        matchIconographyRuleFromText('Göbeklitepe Neolitik T biçimli taş sütun'),
+        matchIconographyRuleFromText('Göbeklitepe Neolitik T biçimli taş sütun')?.id,
+        'gobeklitepe_neolithic_tas_tepeler'
+      );
+      assert.equal(
+        matchIconographyRuleFromText('Sıradan boş gri taş duvar dokusu'),
         null
       );
 
@@ -404,7 +408,7 @@ async function main() {
       });
       assert.equal(shebaSuggestion.titleTr, 'Sebe Melikesi Belkıs ve Billur Köşk');
       assert.equal(shebaSuggestion.suggestedFilename, 'sebe_melikesi_belkis_billur_kosk.jpg');
-      assert.equal(shebaSuggestion.category, 'mimari_tapinak');
+      assert.equal(shebaSuggestion.category, 'Antik_Mimari');
 
       // Prompt injection across all 3 classifier/cleanup instructions
       const promptBlock = formatIconographyRulesForPrompt('intake');

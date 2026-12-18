@@ -1559,6 +1559,8 @@ export interface ArchiveManagedItem {
   aspectRatio: number | null;
   durationSec: number | null;
   category: string;
+  suggestedCategory?: string;
+  hasNonOfficialCategory?: boolean;
   era: string;
   titleTr: string;
   tagsTr: string[];
@@ -1627,6 +1629,8 @@ export interface ArchiveCleanNameSuggestion {
   id: string;
   titleTr: string;
   category: string;
+  suggestedCategory?: string;
+  hasNonOfficialCategory?: boolean;
   era: string;
   suggestedFilename: string;
   tagsTr: string[];

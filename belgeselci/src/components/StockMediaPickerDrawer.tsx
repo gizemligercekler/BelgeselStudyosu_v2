@@ -59,16 +59,16 @@ const ARCHIVE_INITIAL_PAGE_SIZE = 60;
 const ARCHIVE_PAGE_STEP = 60;
 
 const ARCHIVE_CLOSED_CATEGORIES: ReadonlyArray<{ id: string; label: string }> = [
-  { id: 'mimari_tapinak', label: 'Mimari & Tapınak (mimari_tapinak)' },
-  { id: 'rituel_sunak', label: 'Ritüel & Sunak (rituel_sunak)' },
-  { id: 'arkeoloji_eser', label: 'Arkeoloji & Eser (arkeoloji_eser)' },
-  { id: 'harita_belge', label: 'Harita & Belge (harita_belge)' },
-  { id: 'doga_atmosfer', label: 'Doğa & Atmosfer (doga_atmosfer)' },
-  { id: 'insan_topluluk', label: 'İnsan & Topluluk (insan_topluluk)' },
-  { id: 'savas_kusatma', label: 'Savaş & Kuşatma (savas_kusatma)' },
-  { id: 'deniz_ticaret', label: 'Deniz & Ticaret (deniz_ticaret)' },
-  { id: 'kent_gunluk_yasam', label: 'Kent & Günlük Yaşam (kent_gunluk_yasam)' },
-  { id: 'bilim_teknoloji', label: 'Bilim & Teknoloji (bilim_teknoloji)' },
+  { id: 'Antik_Mimari', label: 'Antik Mimari (Antik_Mimari)' },
+  { id: 'Bilim_ve_Astronomi', label: 'Bilim ve Astronomi (Bilim_ve_Astronomi)' },
+  { id: 'Col_ve_Doga', label: 'Çöl ve Doğa (Col_ve_Doga)' },
+  { id: 'Deniz_ve_Sehir', label: 'Deniz ve Şehir (Deniz_ve_Sehir)' },
+  { id: 'Dinler_Tarihi', label: 'Dinler Tarihi (Dinler_Tarihi)' },
+  { id: 'El_Yazmalari_ve_Metinler', label: 'El Yazmaları ve Metinler (El_Yazmalari_ve_Metinler)' },
+  { id: 'Harita_ve_Arsiv', label: 'Harita ve Arşiv (Harita_ve_Arsiv)' },
+  { id: 'Insan_ve_Portre', label: 'İnsan ve Portre (Insan_ve_Portre)' },
+  { id: 'Savas_ve_Tarih', label: 'Savaş ve Tarih (Savas_ve_Tarih)' },
+  { id: 'Soyut_ve_Atmosfer', label: 'Soyut ve Atmosfer (Soyut_ve_Atmosfer)' },
 ];
 
 const ARCHIVE_CLOSED_ERAS: readonly string[] = [
@@ -331,11 +331,15 @@ const ArchiveManagerCard: React.FC<{
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [titleInput, setTitleInput] = useState(item.titleTr || item.filename || '');
-  const [categoryInput, setCategoryInput] = useState(item.category || '');
+  const [categoryInput, setCategoryInput] = useState(
+    item.suggestedCategory || item.category || 'Antik_Mimari'
+  );
   const [eraInput, setEraInput] = useState(item.era || '');
   const [tagsInput, setTagsInput] = useState((item.tagsTr || []).join(', '));
   const [noteInput, setNoteInput] = useState(item.qualityNote || '');
-  const [renameDiskFile, setRenameDiskFile] = useState(Boolean(item.hasBadName));
+  const [renameDiskFile, setRenameDiskFile] = useState(
+    Boolean(item.hasBadName || item.hasNonOfficialCategory)
+  );
   const [isSuggestingName, setIsSuggestingName] = useState(false);
   const [suggestedFilenamePreview, setSuggestedFilenamePreview] = useState('');
   const [mediaLoadError, setMediaLoadError] = useState(false);
@@ -346,13 +350,23 @@ const ArchiveManagerCard: React.FC<{
 
   useEffect(() => {
     setTitleInput(item.titleTr || item.filename || '');
-    setCategoryInput(item.category || '');
+    setCategoryInput(item.suggestedCategory || item.category || 'Antik_Mimari');
     setEraInput(item.era || '');
     setTagsInput((item.tagsTr || []).join(', '));
     setNoteInput(item.qualityNote || '');
-    setRenameDiskFile(Boolean(item.hasBadName));
+    setRenameDiskFile(Boolean(item.hasBadName || item.hasNonOfficialCategory));
     setSuggestedFilenamePreview('');
-  }, [item.titleTr, item.filename, item.category, item.era, item.tagsTr, item.qualityNote, item.hasBadName]);
+  }, [
+    item.titleTr,
+    item.filename,
+    item.category,
+    item.suggestedCategory,
+    item.hasNonOfficialCategory,
+    item.era,
+    item.tagsTr,
+    item.qualityNote,
+    item.hasBadName,
+  ]);
 
   const handleSuggestClick = async () => {
     setIsSuggestingName(true);
@@ -381,7 +395,7 @@ const ArchiveManagerCard: React.FC<{
       .filter(Boolean);
     await onSaveEdit({
       titleTr: titleInput.trim() || item.titleTr || item.filename,
-      category: categoryInput.trim() || 'arkeoloji_eser',
+      category: categoryInput.trim() || 'Antik_Mimari',
       era: eraInput.trim(),
       tagsTr: tags,
       qualityNote: noteInput.trim(),
@@ -726,11 +740,18 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [isExportingProject, setIsExportingProject] = useState(false);
 
-  // v5.2.7: One-screen bulk operations (0-quota dedupe, image+video intake classify, batched clean-names)
+  // v5.2.7 / v5.2.8: One-screen bulk operations (0-quota dedupe, batched live-progress intake classify, batched clean-names)
   const [pendingIntakeCount, setPendingIntakeCount] = useState<number>(0);
+  const [manualReviewIntakeCount, setManualReviewIntakeCount] = useState<number>(0);
   const [confirmDeduplicateAll, setConfirmDeduplicateAll] = useState(false);
   const [isDeduplicatingAll, setIsDeduplicatingAll] = useState(false);
   const [isClassifyingIntake, setIsClassifyingIntake] = useState(false);
+  const [intakeProgress, setIntakeProgress] = useState<{
+    done: number;
+    total: number;
+    remaining: number;
+    percent: number;
+  } | null>(null);
   const [bulkCleanProgress, setBulkCleanProgress] = useState<{ done: number; total: number } | null>(
     null
   );
@@ -774,6 +795,9 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
       setArchiveEras(res.eras || []);
       if (intakeRes && typeof intakeRes.pendingCount === 'number') {
         setPendingIntakeCount(intakeRes.pendingCount);
+        setManualReviewIntakeCount(
+          typeof intakeRes.manualReviewCount === 'number' ? intakeRes.manualReviewCount : 0
+        );
       }
       setSelectedArchiveIds((prev) => {
         const valid = new Set((res.items || []).map((it) => it.id));
@@ -860,46 +884,176 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     }
   };
 
+  const totalPendingIntakeCount = pendingIntakeCount + manualReviewIntakeCount;
+
+  const handleStopClassifyIntake = () => {
+    intakeAbortRef.current?.abort();
+  };
+
   const handleClassifyPendingIntake = async () => {
     if (isClassifyingIntake) return;
     setIsClassifyingIntake(true);
     setArchiveError(null);
     setArchiveNotice(null);
+
     const controller = new AbortController();
     intakeAbortRef.current = controller;
+
+    let initialNormal = pendingIntakeCount;
+    let initialManual = manualReviewIntakeCount;
     try {
-      const res = await autoClassifyMediaIntake(editorSettings, controller.signal);
-      if (res.deferredLlmOffline) {
-        setArchiveError(
-          res.warningMessage ||
-            'Hydrogen ve Colab şu an çevrimdışı (izinsiz Flash kullanılmadı). Dosyalar güvenle beklemede bırakıldı.'
+      const fresh = await fetchPendingMediaIntake();
+      initialNormal = fresh.pendingCount ?? 0;
+      initialManual = fresh.manualReviewCount ?? 0;
+      setPendingIntakeCount(initialNormal);
+      setManualReviewIntakeCount(initialManual);
+    } catch {
+      // Fall back to current UI counts
+    }
+
+    const initialTotal = initialNormal + initialManual;
+    if (initialTotal === 0) {
+      setArchiveNotice('✓ Tasnif bekleyen yeni medya bulunamadı.');
+      intakeAbortRef.current = null;
+      setIsClassifyingIntake(false);
+      return;
+    }
+
+    const INTAKE_BATCH_SIZE = 6;
+    let totalMoved = 0;
+    let totalDeduplicated = 0;
+    let totalManualReview = 0;
+    let totalDone = 0;
+    let currentNormal = initialNormal;
+    let currentManual = initialManual;
+    let lastRemaining = initialTotal;
+    const seenManualRelPaths = new Set<string>();
+    let stoppedWithWarning: string | null = null;
+
+    setIntakeProgress({
+      done: 0,
+      total: initialTotal,
+      remaining: initialTotal,
+      percent: 0,
+    });
+
+    try {
+      while (!controller.signal.aborted) {
+        const useManualReviewMode = currentNormal === 0 && currentManual > 0;
+        const res = await autoClassifyMediaIntake(editorSettings, controller.signal, {
+          maxItems: INTAKE_BATCH_SIZE,
+          includeManualReview: useManualReviewMode,
+          ...(useManualReviewMode && seenManualRelPaths.size > 0
+            ? { excludeRelPaths: Array.from(seenManualRelPaths) }
+            : {}),
+        });
+
+        totalMoved += res.moved || 0;
+        totalDeduplicated += res.deduplicated || 0;
+        totalManualReview += res.manualReviewNeeded || 0;
+
+        if (useManualReviewMode && Array.isArray(res.attemptedRelPaths)) {
+          for (const rel of res.attemptedRelPaths) {
+            if (rel) seenManualRelPaths.add(rel);
+          }
+        }
+
+        const batchProcessed =
+          typeof res.processed === 'number'
+            ? res.processed
+            : (res.moved || 0) + (res.deduplicated || 0) + (res.manualReviewNeeded || 0);
+
+        if (res.deferredLlmOffline) {
+          stoppedWithWarning =
+            res.warningMessage ||
+            'Hydrogen ve Colab şu an çevrimdışı (izinsiz Flash kullanılmadı). Dosyalar güvenle beklemede bırakıldı.';
+          break;
+        }
+
+        // Infinite-loop guard: if a batch makes zero progress, stop safely with a clear notice
+        if (batchProcessed === 0) {
+          if (res.status !== 'nothing_pending') {
+            stoppedWithWarning =
+              res.warningMessage ||
+              'Kalan dosyalar bu pakette işlenemedi veya ertelendi; döngü güvenle durduruldu.';
+          }
+          break;
+        }
+
+        totalDone = Math.min(initialTotal, totalDone + batchProcessed);
+
+        if (useManualReviewMode) {
+          currentNormal = 0;
+          currentManual =
+            typeof res.remainingPendingCount === 'number'
+              ? res.remainingPendingCount
+              : Math.max(0, currentManual - batchProcessed);
+          lastRemaining = currentManual;
+        } else {
+          currentNormal =
+            typeof res.remainingPendingCount === 'number'
+              ? res.remainingPendingCount
+              : res.pendingCount ?? Math.max(0, currentNormal - batchProcessed);
+          currentManual =
+            typeof res.manualReviewCount === 'number' ? res.manualReviewCount : currentManual;
+          lastRemaining = currentNormal + currentManual;
+        }
+
+        setPendingIntakeCount(currentNormal);
+        setManualReviewIntakeCount(currentManual);
+
+        const nextPercent =
+          initialTotal > 0 ? Math.min(100, Math.round((totalDone / initialTotal) * 100)) : 100;
+        setIntakeProgress({
+          done: totalDone,
+          total: initialTotal,
+          remaining: Math.max(0, lastRemaining),
+          percent: nextPercent,
+        });
+
+        if (lastRemaining <= 0) {
+          break;
+        }
+      }
+
+      if (controller.signal.aborted) {
+        setArchiveNotice(
+          `⏹️ Tasnif durduruldu (${totalDone}/${initialTotal} işlendi · ${totalMoved} taşındı${
+            totalDeduplicated > 0 ? ` · ${totalDeduplicated} duble` : ''
+          } · kalan ${lastRemaining}).`
         );
+      } else if (stoppedWithWarning) {
+        setArchiveError(stoppedWithWarning);
       } else {
         const parts: string[] = [];
-        if (res.moved > 0) parts.push(`${res.moved} medya kategorize edildi`);
-        if (res.deduplicated > 0) parts.push(`${res.deduplicated} duble atlandı`);
-        if (res.manualReviewNeeded > 0) {
-          parts.push(`${res.manualReviewNeeded} dosya _manuel_inceleme/ klasörüne ayrıldı`);
+        if (totalMoved > 0) parts.push(`${totalMoved} medya resmi kategoriye taşındı`);
+        if (totalDeduplicated > 0) parts.push(`${totalDeduplicated} duble temizlendi`);
+        if (totalManualReview > 0) {
+          parts.push(`${totalManualReview} dosya _manuel_inceleme/ klasöründe kaldı`);
         }
-        if (res.pendingCount > 0) parts.push(`${res.pendingCount} dosya beklemede`);
+        if (lastRemaining > 0) parts.push(`${lastRemaining} dosya beklemede`);
         setArchiveNotice(
           parts.length > 0
             ? `✓ Tasnif tamamlandı: ${parts.join(' · ')}.`
             : '✓ Tasnif bekleyen yeni medya bulunamadı.'
         );
       }
-      setPendingIntakeCount(res.pendingCount ?? 0);
-      await loadArchiveItems();
-      onArchiveUpdated?.();
     } catch (err) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
+      if (controller.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        setArchiveNotice(
+          `⏹️ Tasnif durduruldu (${totalDone}/${initialTotal} işlendi · ${totalMoved} taşındı · kalan ${lastRemaining}).`
+        );
+      } else {
         setArchiveError(
           err instanceof Error ? err.message : 'Tasnif bekleyen dosyalar kategorize edilemedi.'
         );
       }
     } finally {
       intakeAbortRef.current = null;
+      setIntakeProgress(null);
       setIsClassifyingIntake(false);
+      await loadArchiveItems();
+      onArchiveUpdated?.();
     }
   };
 
@@ -1558,34 +1712,59 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           {/* v5.2.7: Single-Screen 3 Bulk Actions Bar (Deduplicate / Categorize Pending / Bulk Clean Names) */}
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-[#0B0F17] px-3 py-2 text-[11px]">
             <div className="flex flex-wrap items-center gap-2">
-              {/* 1. Categorize Pending Intake (Images + Videos) */}
-              <button
-                type="button"
-                disabled={
-                  pendingIntakeCount === 0 ||
-                  isClassifyingIntake ||
-                  bulkCleanProgress !== null ||
-                  isDeduplicatingAll
-                }
-                onClick={() => void handleClassifyPendingIntake()}
-                title="yeni_kategoriler/ veya arşiv kökündeki bekleyen görsel ve videoları 10 kapalı kategoriye ve ikonografi kurallarına göre otomatik tasnif et"
-                className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors disabled:opacity-45 ${
-                  pendingIntakeCount > 0
-                    ? 'border-sky-400/50 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25'
-                    : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
-                }`}
-              >
-                {isClassifyingIntake ? (
+              {/* 1. Categorize Pending Intake (Images + Videos) with live % + N/M + Stop */}
+              {intakeProgress !== null ? (
+                <div
+                  data-testid="intake-classify-progress"
+                  className="flex items-center gap-1.5 rounded-md border border-sky-400/50 bg-sky-500/15 px-2.5 py-1 text-sky-100"
+                >
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
-                ) : (
-                  <Bot className="h-3.5 w-3.5 text-sky-300" />
-                )}
-                <span>
-                  {isClassifyingIntake
-                    ? 'Tasnif ediliyor...'
-                    : `🤖 Tasnif Bekleyenleri Kategorize Et (${pendingIntakeCount})`}
-                </span>
-              </button>
+                  <span className="font-mono tabular-nums">
+                    %{intakeProgress.percent} · {intakeProgress.done}/{intakeProgress.total} (kalan{' '}
+                    {intakeProgress.remaining})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStopClassifyIntake}
+                    className="ml-1 inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/35"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>Durdur</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    totalPendingIntakeCount === 0 ||
+                    isClassifyingIntake ||
+                    bulkCleanProgress !== null ||
+                    isDeduplicatingAll
+                  }
+                  onClick={() => void handleClassifyPendingIntake()}
+                  title={
+                    manualReviewIntakeCount > 0
+                      ? `yeni_kategoriler/ (${pendingIntakeCount} yeni + ${manualReviewIntakeCount} manuel inceleme) ve arşiv kökündeki medyaları 10 kapalı resmi kategoriye ve 20 maddelik ikonografi sözlüğüne göre otomatik tasnif et`
+                      : 'yeni_kategoriler/ veya arşiv kökündeki bekleyen görsel ve videoları 10 kapalı resmi kategoriye ve 20 maddelik ikonografi sözlüğüne göre otomatik tasnif et'
+                  }
+                  className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 font-medium transition-colors disabled:opacity-45 ${
+                    totalPendingIntakeCount > 0
+                      ? 'border-sky-400/50 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25'
+                      : 'border-white/[0.08] bg-[#131924] text-[#94A3B8]'
+                  }`}
+                >
+                  {isClassifyingIntake ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-300" />
+                  ) : (
+                    <Bot className="h-3.5 w-3.5 text-sky-300" />
+                  )}
+                  <span>
+                    {isClassifyingIntake
+                      ? 'Tasnif ediliyor...'
+                      : `🤖 Tasnif Bekleyenleri Kategorize Et (${totalPendingIntakeCount})`}
+                  </span>
+                </button>
+              )}
 
               {/* 2. Bulk Clean Broken Names + 0-Quota Mojibake Repair */}
               {bulkCleanProgress !== null ? (

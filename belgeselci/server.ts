@@ -21069,11 +21069,14 @@ KURALLAR:
           intakeAutoClassify = {
             ok: true,
             status: 'deferred_llm_offline',
+            processed: 0,
             moved: 0,
             deduplicated: 0,
             manualReviewNeeded: 0,
             skippedManualReview: 0,
             pendingCount: pending?.pendingCount ?? result.backedUpAiImages,
+            remainingPendingCount: pending?.pendingCount ?? result.backedUpAiImages,
+            manualReviewCount: pending?.manualReviewCount ?? 0,
             deferredLlmOffline: true,
             modelUsed: '',
             warningMessage:
@@ -21115,6 +21118,8 @@ KURALLAR:
       res.json({
         ok: true,
         pendingCount: scan.pendingCount,
+        manualReviewCount: scan.manualReviewCount,
+        totalPendingCount: scan.totalPendingCount,
         aiArchiveCount: scan.aiArchiveCount,
         manualCount: scan.manualCount,
         pendingSignature: scan.pendingSignature,
@@ -21131,6 +21136,24 @@ KURALLAR:
 
   app.post('/api/media/auto-classify-intake', async (req: Request, res: Response) => {
     try {
+      const body = (req.body || {}) as {
+        maxItems?: unknown;
+        includeManualReview?: unknown;
+        excludeRelPaths?: unknown;
+      };
+      const rawMaxItems = Number(body.maxItems);
+      const maxItems =
+        Number.isFinite(rawMaxItems) && rawMaxItems > 0
+          ? Math.max(1, Math.min(50, Math.floor(rawMaxItems)))
+          : undefined;
+      const includeManualReview = body.includeManualReview === true;
+      const excludeRelPaths = Array.isArray(body.excludeRelPaths)
+        ? body.excludeRelPaths
+            .map((v) => String(v || '').trim())
+            .filter((v) => v.length > 0 && !v.includes('\0'))
+            .slice(0, 500)
+        : undefined;
+
       const abortController = new AbortController();
       res.on('close', () => {
         if (!res.writableEnded) abortController.abort();
@@ -21147,6 +21170,9 @@ KURALLAR:
         llmInvoker,
         visionInvoker,
         parseJsonArray: parseJsonArrayFromLlmResponse,
+        maxItems,
+        includeManualReview,
+        excludeRelPaths,
         signal: abortController.signal,
       });
 
@@ -21154,10 +21180,12 @@ KURALLAR:
         tag: 'API-OK',
         level: 'info',
         category: 'POST /api/media/auto-classify-intake',
-        message: `Otonom tasnif sonucu: status=${result.status}, moved=${result.moved}, deduplicated=${result.deduplicated}, manualReview=${result.manualReviewNeeded}, remaining=${result.pendingCount}`,
+        message: `Otonom tasnif sonucu: status=${result.status}, processed=${result.processed}, moved=${result.moved}, deduplicated=${result.deduplicated}, manualReview=${result.manualReviewNeeded}, remaining=${result.remainingPendingCount}`,
         context: {
           model: result.modelUsed || undefined,
           deferredLlmOffline: result.deferredLlmOffline,
+          maxItems,
+          includeManualReview,
         },
       });
 

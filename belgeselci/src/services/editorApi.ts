@@ -2836,6 +2836,8 @@ export interface PendingMediaIntakeSample {
 export interface PendingMediaIntakeResponse {
   ok: boolean;
   pendingCount: number;
+  manualReviewCount?: number;
+  totalPendingCount?: number;
   aiArchiveCount: number;
   manualCount: number;
   pendingSignature?: string;
@@ -2860,12 +2862,16 @@ export interface AutoClassifyMediaIntakeDetail {
 export interface AutoClassifyMediaIntakeResponse {
   ok: boolean;
   status: 'completed' | 'nothing_pending' | 'partial_manual_review' | 'deferred_llm_offline';
+  processed?: number;
   moved: number;
   deduplicated: number;
   manualReviewNeeded: number;
   skippedManualReview?: number;
   failedCount?: number;
   pendingCount: number;
+  remainingPendingCount?: number;
+  manualReviewCount?: number;
+  attemptedRelPaths?: string[];
   deferredLlmOffline: boolean;
   modelUsed: string;
   warningMessage?: string;
@@ -2893,7 +2899,12 @@ export async function fetchPendingMediaIntake(): Promise<PendingMediaIntakeRespo
 
 export async function autoClassifyMediaIntake(
   settings?: EditorSettings,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: {
+    maxItems?: number;
+    includeManualReview?: boolean;
+    excludeRelPaths?: string[];
+  }
 ): Promise<AutoClassifyMediaIntakeResponse> {
   const headers: Record<string, string> = settings
     ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
@@ -2902,12 +2913,23 @@ export async function autoClassifyMediaIntake(
   headers['x-llm-provider'] = 'gemini_with_custom_fallback';
   delete headers['x-allow-flash-fallback'];
 
+  const bodyPayload: Record<string, unknown> = { allowFlashFallback: false };
+  if (typeof options?.maxItems === 'number' && Number.isFinite(options.maxItems) && options.maxItems > 0) {
+    bodyPayload.maxItems = Math.max(1, Math.min(50, Math.floor(options.maxItems)));
+  }
+  if (options?.includeManualReview === true) {
+    bodyPayload.includeManualReview = true;
+  }
+  if (Array.isArray(options?.excludeRelPaths) && options.excludeRelPaths.length > 0) {
+    bodyPayload.excludeRelPaths = options.excludeRelPaths;
+  }
+
   const result = await runSingleFetch<AutoClassifyMediaIntakeResponse>(
     '/api/media/auto-classify-intake',
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({ allowFlashFallback: false }),
+      body: JSON.stringify(bodyPayload),
     },
     'Otonom medya tasnifi',
     signal

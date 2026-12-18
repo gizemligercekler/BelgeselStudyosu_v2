@@ -16,10 +16,14 @@ import { writeJsonFileAtomic } from './timelineIo.ts';
 import {
   APPROVED_ARCHIVE_CATEGORIES_TR,
   buildCleanTurkishArchiveSlug,
+  canonicalizeArchiveCategory,
   computeFileSha256,
   detectBrokenArchiveName,
   hasMojibake,
   isMeaninglessFilename,
+  isOfficialArchiveCategory,
+  normalizeApprovedArchiveEra,
+  OFFICIAL_ARCHIVE_CATEGORIES,
   repairTurkishMojibake,
   safeMoveFile,
   sanitizeAsciiSlug,
@@ -27,7 +31,13 @@ import {
   sanitizeCleanTurkishTitle,
 } from './services/mediaIntakeClassifier.ts';
 
-export { hasMojibake, repairTurkishMojibake };
+export {
+  canonicalizeArchiveCategory,
+  hasMojibake,
+  isOfficialArchiveCategory,
+  OFFICIAL_ARCHIVE_CATEGORIES,
+  repairTurkishMojibake,
+};
 
 function probeImageDimensionsSync(filePath: string): { width: number; height: number } | null {
   try {
@@ -157,6 +167,8 @@ export interface ArchiveManagedItem {
   aspectRatio: number | null;
   durationSec: number | null;
   category: string;
+  suggestedCategory?: string;
+  hasNonOfficialCategory?: boolean;
   era: string;
   titleTr: string;
   tagsTr: string[];
@@ -600,19 +612,16 @@ export async function listArchiveItems(options: {
       }
     }
 
-    const topFolder = df.relPath.includes('/') ? df.relPath.split('/')[0] : 'genel';
+    const topFolder = df.relPath.includes('/') ? df.relPath.split('/')[0] : '';
+    const topFolderLower = topFolder.toLowerCase();
+    const isPendingFolder =
+      !df.relPath.includes('/') ||
+      topFolderLower === 'yeni_kategoriler' ||
+      topFolderLower === '_yz_arsiv';
     const category = String(rec?.category || topFolder || 'genel').trim();
     const era = repairTurkishMojibake(String(rec?.era || '').trim());
     const rawTitleTr = String(rec?.titleTr || rec?.cleanName || path.basename(df.relPath)).trim();
     const filename = path.basename(df.relPath);
-
-    // Check broken/mojibake status on RAW disk filename and RAW indexed title before display repair
-    const badNameCheck = detectBrokenArchiveName({
-      filename,
-      titleTr: rawTitleTr,
-      relPath: df.relPath,
-    });
-
     const titleTr = hasMojibake(rawTitleTr) ? repairTurkishMojibake(rawTitleTr) : rawTitleTr;
     const tagsTr = Array.isArray(rec?.tagsTr)
       ? rec.tagsTr.map((t) => repairTurkishMojibake(String(t).trim())).filter(Boolean)
@@ -620,6 +629,39 @@ export async function listArchiveItems(options: {
     const tagsEn = Array.isArray(rec?.tagsEn)
       ? rec.tagsEn.map((t) => String(t).trim()).filter(Boolean)
       : [];
+    const descriptionTr = repairTurkishMojibake(String(rec?.descriptionTr || '').trim());
+
+    // Check broken/mojibake/semantic-hallucination status on RAW disk filename, RAW title, and tags before display repair
+    const badNameCheck = detectBrokenArchiveName({
+      filename,
+      titleTr: rawTitleTr,
+      relPath: df.relPath,
+      tagsTr,
+      tagsEn,
+      descriptionTr,
+      category,
+    });
+
+    const hasNonOfficialCategory =
+      isPendingFolder || !isOfficialArchiveCategory(category) || !isOfficialArchiveCategory(topFolder);
+    const suggestedCategory = hasNonOfficialCategory
+      ? canonicalizeArchiveCategory(
+          isPendingFolder ? (isOfficialArchiveCategory(category) ? category : '') : category,
+          `${titleTr} ${filename} ${tagsTr.join(' ')} ${tagsEn.join(' ')}`
+        )
+      : undefined;
+
+    const combinedBadNameReasons = [...badNameCheck.reasons];
+    if (isPendingFolder) {
+      combinedBadNameReasons.push(
+        `Tasnif bekleme kutusunda (önerilen resmi kategori: ${suggestedCategory})`
+      );
+    } else if (hasNonOfficialCategory) {
+      combinedBadNameReasons.push(
+        `Resmi kategori listesi dışında (${category} → ${suggestedCategory})`
+      );
+    }
+    const isBadName = combinedBadNameReasons.length > 0;
     const rawQualityNote = repairTurkishMojibake(String(rec?.qualityNote || '').trim());
     const id = String(rec?.id || buildDeterministicFsId(df.relPath));
 
@@ -628,7 +670,7 @@ export async function listArchiveItems(options: {
       width,
       height,
       isDuplicate,
-      isBadName: badNameCheck.isBroken,
+      isBadName,
       category,
       tagsTr,
       tagsEn,
@@ -660,6 +702,8 @@ export async function listArchiveItems(options: {
       aspectRatio: width > 0 && height > 0 ? Number((width / height).toFixed(3)) : null,
       durationSec: typeof rec?.durationSec === 'number' && rec.durationSec > 0 ? rec.durationSec : null,
       category,
+      ...(suggestedCategory ? { suggestedCategory } : {}),
+      ...(hasNonOfficialCategory ? { hasNonOfficialCategory: true } : {}),
       era,
       titleTr,
       tagsTr,
@@ -667,8 +711,8 @@ export async function listArchiveItems(options: {
       qualityNote,
       qualityFlags,
       hasProblem,
-      hasBadName: badNameCheck.isBroken,
-      ...(badNameCheck.isBroken ? { badNameReasons: badNameCheck.reasons } : {}),
+      hasBadName: isBadName,
+      ...(isBadName ? { badNameReasons: combinedBadNameReasons } : {}),
       isDuplicate,
       ...(isDuplicate && sha ? { duplicateGroupHash: sha.slice(0, 12) } : {}),
       sha256: sha,
@@ -847,7 +891,10 @@ export async function updateArchiveItemMeta(options: {
 
   const target = { ...items[idx] };
   if (typeof options.patch.category === 'string' && options.patch.category.trim()) {
-    target.category = sanitizeCategoryFolderName(options.patch.category.trim());
+    target.category = canonicalizeArchiveCategory(
+      options.patch.category.trim(),
+      `${options.patch.titleTr || target.titleTr || ''} ${target.filename || ''}`
+    );
   }
   if (typeof options.patch.era === 'string') {
     target.era = options.patch.era.trim().slice(0, 80);
@@ -987,26 +1034,74 @@ export async function renameArchiveItem(options: {
   let finalFilename = oldFilename;
   let renamedOnDisk = false;
 
+  const sourceTopFolder = sourceRelPath.includes('/') ? sourceRelPath.split('/')[0] : '';
+  const sourceTopLower = sourceTopFolder.toLowerCase();
+  const isSourceInPendingOrNonOfficialFolder =
+    !sourceRelPath.includes('/') ||
+    sourceTopLower === 'yeni_kategoriler' ||
+    sourceTopLower === '_yz_arsiv' ||
+    !isOfficialArchiveCategory(sourceTopFolder);
+
+  const rawRequestedCategory =
+    typeof options.input.category === 'string' && options.input.category.trim()
+      ? options.input.category.trim()
+      : String(items[idx]?.category || '').trim();
+  const resolvedCategory = canonicalizeArchiveCategory(
+    rawRequestedCategory,
+    `${cleanTitleTr} ${oldFilename} ${(options.input.tagsTr || items[idx]?.tagsTr || []).join(' ')}`
+  );
+
   const shouldRenameDisk = options.input.renameDiskFile !== false;
   if (shouldRenameDisk) {
-    const parentDir = path.dirname(sourceAbsPath);
+    const requestedCategoryChanged =
+      typeof options.input.category === 'string' &&
+      options.input.category.trim().length > 0 &&
+      sourceTopFolder !== resolvedCategory;
+    const shouldMoveToOfficialCategoryDir =
+      isSourceInPendingOrNonOfficialFolder || requestedCategoryChanged;
+
+    const targetDir = shouldMoveToOfficialCategoryDir
+      ? path.join(rootReal, resolvedCategory)
+      : path.dirname(sourceAbsPath);
+
+    const targetDirCheck = resolveStrictlyInsideMediaLibrary(rootReal, targetDir);
+    if (!targetDirCheck.safe) {
+      throw new Error(`Hedef kategori klasörü güvenlik kontrolünden geçemedi: ${targetDirCheck.reason}`);
+    }
+
     let siblingNames: string[] = [];
     try {
-      siblingNames = fs
-        .readdirSync(parentDir)
-        .filter((name) => name.toLowerCase() !== oldFilename.toLowerCase());
+      if (fs.existsSync(targetDirCheck.absPath)) {
+        const sameDir =
+          path.resolve(targetDirCheck.absPath).toLowerCase() ===
+          path.resolve(path.dirname(sourceAbsPath)).toLowerCase();
+        siblingNames = fs
+          .readdirSync(targetDirCheck.absPath)
+          .filter((name) => !sameDir || name.toLowerCase() !== oldFilename.toLowerCase());
+      }
     } catch {
       siblingNames = [];
     }
 
     const candidateFilename = buildCleanTurkishArchiveSlug(cleanTitleTr, ext, siblingNames);
-    if (candidateFilename.toLowerCase() !== oldFilename.toLowerCase()) {
-      const destCandidate = path.join(parentDir, candidateFilename);
-      const destCheck = resolveStrictlyInsideMediaLibrary(rootReal, destCandidate);
-      if (!destCheck.safe) {
-        throw new Error(`Hedef dosya adı güvenlik kontrolünden geçemedi: ${destCheck.reason}`);
-      }
+    const destCandidate = path.join(targetDirCheck.absPath, candidateFilename);
+    const destCheck = resolveStrictlyInsideMediaLibrary(rootReal, destCandidate);
+    if (!destCheck.safe) {
+      throw new Error(`Hedef dosya adı güvenlik kontrolünden geçemedi: ${destCheck.reason}`);
+    }
+
+    if (path.resolve(destCheck.absPath).toLowerCase() !== path.resolve(sourceAbsPath).toLowerCase()) {
       await safeMoveFile(sourceAbsPath, destCheck.absPath);
+      // Clean up empty nested subfolders inside yeni_kategoriler/ (never removing yeni_kategoriler itself)
+      const oldParent = path.dirname(sourceAbsPath);
+      const oldParentLower = path.resolve(oldParent).toLowerCase();
+      const intakeRootLower = path.resolve(rootReal, 'yeni_kategoriler').toLowerCase();
+      if (oldParentLower.startsWith(intakeRootLower + path.sep)) {
+        const rem = await fsp.readdir(oldParent).catch(() => ['keep']);
+        if (rem.length === 0) {
+          await fsp.rmdir(oldParent).catch(() => undefined);
+        }
+      }
       finalAbsPath = destCheck.absPath;
       finalRelPath = destCheck.relPath;
       finalFilename = path.basename(destCheck.absPath);
@@ -1022,12 +1117,11 @@ export async function renameArchiveItem(options: {
   target.filename = finalFilename;
   target.titleTr = cleanTitleTr;
   target.cleanName = path.basename(finalFilename, ext);
-
-  if (typeof options.input.category === 'string' && options.input.category.trim()) {
-    target.category = sanitizeCategoryFolderName(options.input.category.trim());
-  }
+  target.category = resolvedCategory;
   if (typeof options.input.era === 'string') {
-    target.era = options.input.era.trim().slice(0, 80);
+    target.era = options.input.era.trim()
+      ? normalizeApprovedArchiveEra(options.input.era.trim())
+      : '';
   }
   if (Array.isArray(options.input.tagsTr)) {
     target.tagsTr = Array.from(
@@ -1585,9 +1679,12 @@ export async function exportApprovedProjectMediaToArchive(params: {
     const rawCategory =
       String(timeline.eraAnchor?.genre || '').trim() ||
       sanitizeCategoryFolderName(params.projectSlug.replace(/_belgeseli$/i, ''));
-    const category = sanitizeCategoryFolderName(rawCategory || 'yz_arsiv');
     const era = String(sc.era || timeline.eraAnchor?.era || '').trim();
     const titleTr = String(sc.cleanTitle || sc.title || path.basename(srcAbs, ext)).trim();
+    const category = canonicalizeArchiveCategory(
+      rawCategory,
+      `${titleTr} ${era} ${params.projectSlug}`
+    );
     const slugBase = sanitizeAsciiSlug(`${params.projectSlug}_s${i + 1}_${titleTr}`, 56);
     const destDir = path.join(archiveReal, category);
     await fsp.mkdir(destDir, { recursive: true });

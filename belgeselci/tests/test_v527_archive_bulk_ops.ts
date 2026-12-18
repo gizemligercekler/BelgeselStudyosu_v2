@@ -69,14 +69,14 @@ async function runTests(): Promise<void> {
       const projectMediaDir = path.join(tmpRoot, 'suite1', 'projects', 'baal_belgeseli', 'media');
       const localLibJson = path.join(mediaLib, 'local_library.json');
 
-      fs.mkdirSync(path.join(mediaLib, 'mimari_tapinak'), { recursive: true });
       fs.mkdirSync(path.join(mediaLib, 'Antik_Mimari'), { recursive: true });
+      fs.mkdirSync(path.join(mediaLib, 'legacy_diger'), { recursive: true });
       fs.mkdirSync(path.join(mediaLib, 'yeni_kategoriler', 'nested_drop'), { recursive: true });
       fs.mkdirSync(projectMediaDir, { recursive: true });
 
       const groupABytes = makeUniquePng('dup-group-a');
       const groupASha = sha256Hex(groupABytes);
-      const keepAPath = path.join(mediaLib, 'mimari_tapinak', 'antik_tapinak_avlusu.png');
+      const keepAPath = path.join(mediaLib, 'Antik_Mimari', 'antik_tapinak_avlusu.png');
       const intakeAPath = path.join(mediaLib, 'yeni_kategoriler', 'nested_drop', 'IMG_9991.png');
       const rootAPath = path.join(mediaLib, 'IMG_root_dup.png');
       const projectProtectedPath = path.join(projectMediaDir, 'scene_01_same_hash.png');
@@ -89,8 +89,8 @@ async function runTests(): Promise<void> {
       // Group B: legacy non-official category vs official category with richer Turkish metadata
       const groupBBytes = makeUniquePng('dup-group-b');
       const groupBSha = sha256Hex(groupBBytes);
-      const legacyBPath = path.join(mediaLib, 'Antik_Mimari', 'IMG_0012.png');
-      const officialBPath = path.join(mediaLib, 'mimari_tapinak', 'baal_tapinagi_sunagi.png');
+      const legacyBPath = path.join(mediaLib, 'legacy_diger', 'IMG_0012.png');
+      const officialBPath = path.join(mediaLib, 'Antik_Mimari', 'baal_tapinagi_sunagi.png');
       fs.writeFileSync(legacyBPath, groupBBytes);
       fs.writeFileSync(officialBPath, groupBBytes);
 
@@ -113,7 +113,7 @@ async function runTests(): Promise<void> {
                 filePath: keepAPath,
                 filename: 'antik_tapinak_avlusu.png',
                 mediaKind: 'image',
-                category: 'mimari_tapinak',
+                category: 'Antik_Mimari',
                 era: 'Antik Çağ',
                 titleTr: 'Antik Tapınak Avlusu',
                 tagsTr: ['tapınak', 'avlu', 'antik'],
@@ -133,7 +133,7 @@ async function runTests(): Promise<void> {
                 filePath: legacyBPath,
                 filename: 'IMG_0012.png',
                 mediaKind: 'image',
-                category: 'Antik_Mimari',
+                category: 'legacy_diger',
                 titleTr: 'IMG_0012',
                 sha256: groupBSha,
               },
@@ -142,7 +142,7 @@ async function runTests(): Promise<void> {
                 filePath: officialBPath,
                 filename: 'baal_tapinagi_sunagi.png',
                 mediaKind: 'image',
-                category: 'mimari_tapinak',
+                category: 'Antik_Mimari',
                 era: 'Tunç Çağı',
                 titleTr: 'Baal Tapınağı Sunağı',
                 tagsTr: ['baal', 'tapınak', 'sunak'],
@@ -425,12 +425,12 @@ async function runTests(): Promise<void> {
       };
       const prophetItem = libDoc.items.find((it) => it.titleTr === 'Hazreti Muhammed');
       assert.ok(prophetItem, 'Hazreti Muhammed canonical title must be applied');
-      assert.equal(prophetItem?.category, 'insan_topluluk');
+      assert.equal(prophetItem?.category, 'Dinler_Tarihi');
       assert.equal(prophetItem?.mediaKind, 'video');
 
       const belkisItem = libDoc.items.find((it) => it.titleTr === 'Sebe Melikesi Belkıs ve Billur Köşk');
       assert.ok(belkisItem, 'Sebe Melikesi Belkıs ve Billur Köşk canonical title must be applied');
-      assert.equal(belkisItem?.category, 'mimari_tapinak');
+      assert.equal(belkisItem?.category, 'Antik_Mimari');
 
       // Check allowFlashFallback: false guard -> deferred_llm_offline without throwing
       const flashGuardFile = path.join(intakeDir, 'flash_guard_test.png');
@@ -468,8 +468,8 @@ async function runTests(): Promise<void> {
 
       const mediaLib = path.join(tmpRoot, 'suite3', 'media-library');
       const localLibJson = path.join(mediaLib, 'local_library.json');
-      const catArkeo = path.join(mediaLib, 'arkeoloji_eser');
-      const catMimari = path.join(mediaLib, 'mimari_tapinak');
+      const catArkeo = path.join(mediaLib, 'Antik_Mimari');
+      const catMimari = path.join(mediaLib, 'Dinler_Tarihi');
       fs.mkdirSync(catArkeo, { recursive: true });
       fs.mkdirSync(catMimari, { recursive: true });
 
@@ -495,7 +495,7 @@ async function runTests(): Promise<void> {
                 filePath: brokenMojibakePath,
                 filename: 'MÃ¼ze_DÃ¶nemi_eseri.png',
                 mediaKind: 'image',
-                category: 'arkeoloji_eser',
+                category: 'Antik_Mimari',
                 era: 'Antik Ã‡aÄŸ',
                 titleTr: 'MÃ¼ze DÃ¶nemi Eseri',
                 tagsTr: ['MÃ¼ze', 'Eser'],
@@ -506,7 +506,7 @@ async function runTests(): Promise<void> {
                 filePath: brokenEnglishPath,
                 filename: 'ancient_temple_IMG_4412.png',
                 mediaKind: 'image',
-                category: 'mimari_tapinak',
+                category: 'Dinler_Tarihi',
                 era: 'Antik Çağ',
                 titleTr: 'ancient_temple_IMG_4412',
                 tagsTr: [],
@@ -517,7 +517,7 @@ async function runTests(): Promise<void> {
                 filePath: cleanPath,
                 filename: 'antik_tas_sunak.png',
                 mediaKind: 'image',
-                category: 'mimari_tapinak',
+                category: 'Dinler_Tarihi',
                 era: 'Antik Çağ',
                 titleTr: 'Antik Taş Sunak',
                 tagsTr: ['antik', 'sunak'],
