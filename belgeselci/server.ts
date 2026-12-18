@@ -225,6 +225,8 @@ import {
   listArchiveItems,
   renameArchiveItem,
   resolveArchiveItemFileById,
+  runDeepArchiveAudit,
+  scanArchiveVisualDuplicates,
   updateArchiveItemMeta,
   type ArchivePatchInput,
   type ArchiveRenameInput,
@@ -21232,6 +21234,7 @@ KURALLAR:
         label,
         llmConfig: strictLlmConfig,
         allowFlashFallback: effectiveAllowFlash,
+        hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_SHORT_MS,
         propagateContextLengthError: true,
         retryWaitRangeMs: [1200, 2000],
         signal: effectiveSignal,
@@ -21268,6 +21271,7 @@ KURALLAR:
         label,
         llmConfig: strictLlmConfig,
         allowFlashFallback: effectiveAllowFlash,
+        hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_SHORT_MS,
         propagateContextLengthError: true,
         retryWaitRangeMs: [1200, 2000],
         signal: effectiveSignal,
@@ -22049,6 +22053,85 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Nano Banana 16:9 kopya paketi hazırlanamadı.';
       console.error('[POST /api/archive/items/export-non-16-9-pack] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.11 — 0-Quota Perceptual Image & Trimmed-Video Duplicate Finder (`dHash` / center-crop / multi-frame)
+  // NEVER auto-deletes any file; caches fingerprints atomically in `media-library/visual_fingerprints.cache.json`.
+  app.post('/api/archive/items/scan-visual-duplicates', async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const body = (req.body || {}) as { maxItems?: unknown; forceRescan?: unknown };
+      const rawMax = Number(body.maxItems);
+      const maxItems =
+        Number.isFinite(rawMax) && rawMax > 0
+          ? Math.max(1, Math.min(200, Math.floor(rawMax)))
+          : undefined;
+      const result = await scanArchiveVisualDuplicates({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        ...(maxItems ? { maxItems } : {}),
+        forceRescan: body.forceRescan === true,
+        signal: abortController.signal,
+      });
+      if (!res.writableEnded) {
+        res.json(result);
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || res.writableEnded) return;
+      const msg = err instanceof Error ? err.message : 'Algısal görsel/video ikiz taraması başarısız oldu.';
+      console.error('[POST /api/archive/items/scan-visual-duplicates] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.11 — Optional Resumable Deep Archive Audit (`deepAuditedAt` / Vision + Iconography + 10-Category Lock)
+  // LLM route: gemini-4-hydrogen (55s fast timeout) -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4
+  app.post('/api/archive/items/deep-audit', async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const body = (req.body || {}) as {
+        category?: unknown;
+        onlyUnaudited?: unknown;
+        maxItems?: unknown;
+        resetAuditMarks?: unknown;
+        allowFlashFallback?: unknown;
+      };
+      const category = typeof body.category === 'string' ? body.category.trim() : '';
+      const onlyUnaudited = body.onlyUnaudited !== false;
+      const resetAuditMarks = body.resetAuditMarks === true;
+      const rawMax = Number(body.maxItems);
+      const maxItems =
+        Number.isFinite(rawMax) && rawMax >= 0
+          ? Math.max(0, Math.min(25, Math.floor(rawMax)))
+          : 6;
+
+      const invokers = await buildStrictMediaIntakeInvokers(req, abortController.signal);
+      const result = await runDeepArchiveAudit({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        ...(category ? { category } : {}),
+        onlyUnaudited,
+        maxItems,
+        resetAuditMarks,
+        visionInvoker: invokers.visionInvoker,
+        parseJsonArray: parseJsonArrayFromLlmResponse,
+        signal: abortController.signal,
+      });
+      if (!res.writableEnded) {
+        res.json(result);
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || res.writableEnded) return;
+      const msg = err instanceof Error ? err.message : 'Derin isim ve görsel denetimi başarısız oldu.';
+      console.error('[POST /api/archive/items/deep-audit] error:', msg);
       res.status(500).json({ error: msg });
     }
   });

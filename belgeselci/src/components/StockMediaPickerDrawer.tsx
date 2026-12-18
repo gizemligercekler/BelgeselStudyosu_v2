@@ -37,6 +37,7 @@ import {
   autoClassifyMediaIntake,
   cleanArchiveNamesApi,
   deduplicateArchiveItemsApi,
+  deepAuditArchiveItemsApi,
   deleteArchiveItemsApi,
   downloadStockMedia,
   exportApprovedProjectMediaToArchiveApi,
@@ -44,6 +45,7 @@ import {
   fetchArchiveItemsApi,
   fetchPendingMediaIntake,
   renameArchiveItemApi,
+  scanVisualDuplicatesApi,
   searchStockMedia,
   StockDownloadResponse,
   StockDuplicateMediaError,
@@ -62,7 +64,10 @@ type ArchiveFilterChip =
   | 'problematic'
   | 'non_16_9'
   | 'duplicate'
+  | 'visual_similar'
   | 'bad_name';
+
+type DeepAuditScopeMode = 'resume' | 'restart_scope';
 
 const ARCHIVE_INITIAL_PAGE_SIZE = 60;
 const ARCHIVE_PAGE_STEP = 60;
@@ -316,6 +321,7 @@ const ArchiveManagerCard: React.FC<{
   selected: boolean;
   isDeleting: boolean;
   isSavingEdit: boolean;
+  visualTwinMode?: boolean;
   onToggleSelect: () => void;
   onSuggestCleanName: () => Promise<ArchiveCleanNameSuggestion | null>;
   onSaveEdit: (patch: {
@@ -332,6 +338,7 @@ const ArchiveManagerCard: React.FC<{
   selected,
   isDeleting,
   isSavingEdit,
+  visualTwinMode = false,
   onToggleSelect,
   onSuggestCleanName,
   onSaveEdit,
@@ -481,11 +488,27 @@ const ArchiveManagerCard: React.FC<{
           <span className="font-mono uppercase">{item.mediaKind === 'video' ? 'VID' : 'IMG'}</span>
         </label>
 
-        {/* Dimensions & Size */}
-        <div className="pointer-events-none absolute right-1.5 top-1.5 flex items-center gap-1">
+        {/* Dimensions, Aspect Ratio, Duration & Size */}
+        <div className="pointer-events-none absolute right-1.5 top-1.5 flex flex-wrap items-center justify-end gap-1">
           {item.width > 0 && item.height > 0 && (
             <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#E2E8F0]">
               {item.width}×{item.height}
+            </span>
+          )}
+          {visualTwinMode && item.width > 0 && item.height > 0 && (
+            <span
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                item.qualityFlags.includes('non_16_9')
+                  ? 'border-amber-400/50 bg-amber-500/25 text-amber-100'
+                  : 'border-emerald-400/50 bg-emerald-500/25 text-emerald-100'
+              }`}
+            >
+              {item.qualityFlags.includes('non_16_9') ? '16:9 Dışı' : '16:9'}
+            </span>
+          )}
+          {item.mediaKind === 'video' && typeof item.durationSec === 'number' && item.durationSec > 0 && (
+            <span className="rounded bg-black/80 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#FDE68A]">
+              {item.durationSec.toFixed(1)} sn
             </span>
           )}
           <span className="rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#94A3B8]">
@@ -495,6 +518,11 @@ const ArchiveManagerCard: React.FC<{
 
         {/* Quality Flags */}
         <div className="pointer-events-none absolute bottom-1.5 left-1.5 right-1.5 flex flex-wrap gap-1">
+          {typeof item.visualSimilarityPct === 'number' && (
+            <span className="rounded border border-cyan-400/50 bg-cyan-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-100 backdrop-blur-sm">
+              🪞 %{item.visualSimilarityPct}
+            </span>
+          )}
           {item.qualityFlags.map((flag) => {
             const meta = QUALITY_FLAG_META[flag];
             return (
@@ -675,9 +703,10 @@ const ArchiveManagerCard: React.FC<{
               disabled={isDeleting}
               onClick={() => setConfirmDelete(true)}
               title="Yalnızca media-library/ arşivinden sil (projeler etkilenmez)"
-              className="flex items-center justify-center rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 transition-colors hover:border-rose-400/60 hover:bg-rose-500/20 disabled:opacity-50"
+              className="flex items-center justify-center gap-1 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-200 transition-colors hover:border-rose-400/60 hover:bg-rose-500/20 disabled:opacity-50"
             >
               <Trash2 className="h-3 w-3" />
+              {visualTwinMode && <span>Eskiyi/Bunu Sil</span>}
             </button>
           </div>
         )}
@@ -765,13 +794,32 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [bulkCleanProgress, setBulkCleanProgress] = useState<{ done: number; total: number } | null>(
     null
   );
+  // v5.2.11: 0-quota perceptual dHash twin scan + optional resumable Deep Archive Audit
+  const [visualScanProgress, setVisualScanProgress] = useState<{
+    done: number;
+    total: number;
+    percent: number;
+    groupsFound: number;
+  } | null>(null);
+  const [deepAuditScopeMode, setDeepAuditScopeMode] = useState<DeepAuditScopeMode>('resume');
+  const [deepAuditProgress, setDeepAuditProgress] = useState<{
+    done: number;
+    total: number;
+    percent: number;
+    verified: number;
+    fixed: number;
+  } | null>(null);
   const bulkCleanAbortRef = useRef<AbortController | null>(null);
   const intakeAbortRef = useRef<AbortController | null>(null);
+  const visualScanAbortRef = useRef<AbortController | null>(null);
+  const deepAuditAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
       bulkCleanAbortRef.current?.abort();
       intakeAbortRef.current?.abort();
+      visualScanAbortRef.current?.abort();
+      deepAuditAbortRef.current?.abort();
     };
   }, []);
 
@@ -787,6 +835,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
         archiveFilterChip === 'problematic' ||
         archiveFilterChip === 'non_16_9' ||
         archiveFilterChip === 'duplicate' ||
+        archiveFilterChip === 'visual_similar' ||
         archiveFilterChip === 'bad_name'
           ? archiveFilterChip
           : 'all';
@@ -1151,6 +1200,195 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     bulkCleanAbortRef.current?.abort();
   };
 
+  const handleStopVisualScan = () => {
+    visualScanAbortRef.current?.abort();
+  };
+
+  const handleScanVisualDuplicates = async () => {
+    if (visualScanProgress !== null) return;
+    setArchiveError(null);
+    setArchiveNotice(null);
+
+    const controller = new AbortController();
+    visualScanAbortRef.current = controller;
+    const totalHint = archiveStats?.total || archiveItems.length || 1;
+    setVisualScanProgress({ done: 0, total: totalHint, percent: 0, groupsFound: 0 });
+
+    const SCAN_BATCH_SIZE = 20;
+    let lastGroupsCount = 0;
+    let lastSimilarCount = 0;
+    let lastTotal = totalHint;
+    let lastCached = 0;
+
+    try {
+      while (!controller.signal.aborted) {
+        const res = await scanVisualDuplicatesApi({ maxItems: SCAN_BATCH_SIZE }, controller.signal);
+        lastTotal = res.totalMediaCount;
+        lastCached = res.cachedCount;
+        lastGroupsCount = res.groups.length;
+        lastSimilarCount = res.similarItemCount;
+        const pct =
+          lastTotal > 0 ? Math.min(100, Math.round((lastCached / lastTotal) * 100)) : 100;
+        setVisualScanProgress({
+          done: lastCached,
+          total: lastTotal,
+          percent: pct,
+          groupsFound: lastGroupsCount,
+        });
+
+        if (res.done || res.aborted || res.remainingToCompute === 0) {
+          break;
+        }
+        if (res.computedNow === 0 && res.failedCount === 0) {
+          break;
+        }
+      }
+
+      if (controller.signal.aborted) {
+        setArchiveNotice(
+          `⏹️ Görsel/Video ikiz taraması durduruldu (${lastCached}/${lastTotal} önbellekte · ${lastGroupsCount} ikiz grubu).`
+        );
+      } else if (lastGroupsCount > 0) {
+        setArchiveNotice(
+          `✓ ${lastTotal} medya tarandı · ${lastGroupsCount} algısal ikiz grubunda ${lastSimilarCount} benzer öğe bulundu (hiçbir dosya otomatik silinmedi).`
+        );
+        setArchiveFilterChip('visual_similar');
+      } else {
+        setArchiveNotice(
+          `✓ ${lastTotal} medya tarandı · algısal görsel/video ikizi bulunamadı (0 Kota).`
+        );
+      }
+      await loadArchiveItems();
+    } catch (err) {
+      if (controller.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        setArchiveNotice(
+          `⏹️ Görsel/Video ikiz taraması durduruldu (${lastCached}/${lastTotal} önbellekte).`
+        );
+        await loadArchiveItems();
+      } else {
+        setArchiveError(
+          err instanceof Error ? err.message : 'Görsel/Video ikiz taraması başarısız oldu.'
+        );
+      }
+    } finally {
+      visualScanAbortRef.current = null;
+      setVisualScanProgress(null);
+    }
+  };
+
+  const handleStopDeepAudit = () => {
+    deepAuditAbortRef.current?.abort();
+  };
+
+  const handleRunDeepArchiveAudit = async () => {
+    if (deepAuditProgress !== null) return;
+    setArchiveError(null);
+    setArchiveNotice(null);
+
+    const controller = new AbortController();
+    deepAuditAbortRef.current = controller;
+
+    const restartScope = deepAuditScopeMode === 'restart_scope';
+    const targetCategory = archiveCategoryFilter || undefined;
+    const AUDIT_BATCH_SIZE = 6;
+
+    let totalDone = 0;
+    let totalVerified = 0;
+    let totalFixed = 0;
+    let totalScope = archiveStats?.deepUnauditedCount ?? archiveStats?.total ?? archiveItems.length;
+    let lastRemaining = totalScope;
+    let stoppedWarning: string | null = null;
+    let firstPass = true;
+
+    setDeepAuditProgress({
+      done: 0,
+      total: Math.max(1, totalScope),
+      percent: 0,
+      verified: 0,
+      fixed: 0,
+    });
+
+    try {
+      while (!controller.signal.aborted) {
+        const res = await deepAuditArchiveItemsApi(
+          {
+            category: targetCategory,
+            onlyUnaudited: true,
+            maxItems: AUDIT_BATCH_SIZE,
+            resetAuditMarks: firstPass && restartScope,
+          },
+          editorSettings,
+          controller.signal
+        );
+        firstPass = false;
+
+        totalVerified += res.verifiedCount || 0;
+        totalFixed += res.fixedCount || 0;
+        totalDone += res.processed || 0;
+        totalScope = res.totalScopeCount || totalScope;
+        lastRemaining = res.remainingCount ?? 0;
+
+        const targetTotal = Math.max(1, totalDone + lastRemaining);
+        const pct = Math.min(100, Math.round((totalDone / targetTotal) * 100));
+        setDeepAuditProgress({
+          done: totalDone,
+          total: targetTotal,
+          percent: pct,
+          verified: totalVerified,
+          fixed: totalFixed,
+        });
+
+        if (res.deferredLlmOffline) {
+          stoppedWarning =
+            res.warningMessage ||
+            'Vision modeli şu an erişilemiyor. Kalan öğeler denetlenmeden güvenle korundu.';
+          break;
+        }
+
+        if (res.processed === 0 || lastRemaining <= 0) {
+          break;
+        }
+      }
+
+      if (controller.signal.aborted) {
+        setArchiveNotice(
+          `⏹️ Derin İsim Denetimi durduruldu (${totalDone} işlendi · ✓ ${totalVerified} Doğrulandı · ✨ ${totalFixed} Düzeltildi · kalan ${lastRemaining} — kaldığı yerden devam edilebilir).`
+        );
+      } else if (stoppedWarning) {
+        setArchiveError(stoppedWarning);
+      } else if (totalDone === 0 && lastRemaining === 0) {
+        setArchiveNotice(
+          targetCategory
+            ? `✓ "${targetCategory}" kategorisindeki tüm öğeler zaten denetlenmiş. Baştan kontrol etmek için "Seçili Kategoriyi Baştan Tara" seçebilirsiniz.`
+            : '✓ Arşivdeki tüm öğeler zaten denetlenmiş. Baştan kontrol etmek için "Tümünü Baştan Tara" seçebilirsiniz.'
+        );
+      } else {
+        setArchiveNotice(
+          `✓ Derin İsim Denetimi tamamlandı: ${totalDone} öğe incelendi · ✓ ${totalVerified} Doğrulandı · ✨ ${totalFixed} Düzeltildi${
+            lastRemaining > 0 ? ` · kalan ${lastRemaining}` : ''
+          }.`
+        );
+      }
+      await loadArchiveItems();
+      onArchiveUpdated?.();
+    } catch (err) {
+      if (controller.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        setArchiveNotice(
+          `⏹️ Derin İsim Denetimi durduruldu (${totalDone} işlendi · ✓ ${totalVerified} Doğrulandı · ✨ ${totalFixed} Düzeltildi · kalan ${lastRemaining}).`
+        );
+        await loadArchiveItems();
+        onArchiveUpdated?.();
+      } else {
+        setArchiveError(
+          err instanceof Error ? err.message : 'Derin İsim Denetimi sırasında hata oluştu.'
+        );
+      }
+    } finally {
+      deepAuditAbortRef.current = null;
+      setDeepAuditProgress(null);
+    }
+  };
+
   const handleSaveArchiveEdit = async (
     itemId: string,
     patch: {
@@ -1444,6 +1682,51 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
     return 0;
   }, [archiveStats]);
   const badNamesTotalCount = archiveStats?.badNames ?? 0;
+  const visualSimilarTotalCount = archiveStats?.visualSimilarCount ?? 0;
+  const deepUnauditedCount = archiveStats?.deepUnauditedCount ?? archiveStats?.total ?? 0;
+  const visualSimilarGroupedItems = useMemo(() => {
+    if (archiveFilterChip !== 'visual_similar') return [];
+    const map = new Map<
+      string,
+      {
+        groupId: string;
+        similarityPct: number;
+        matchReason: string;
+        items: ArchiveManagedItem[];
+      }
+    >();
+    for (const it of archiveItems) {
+      if (!it.visualSimilarGroupId) continue;
+      const existing = map.get(it.visualSimilarGroupId);
+      if (existing) {
+        existing.items.push(it);
+        if ((it.visualSimilarityPct ?? 0) > existing.similarityPct) {
+          existing.similarityPct = it.visualSimilarityPct ?? existing.similarityPct;
+        }
+      } else {
+        map.set(it.visualSimilarGroupId, {
+          groupId: it.visualSimilarGroupId,
+          similarityPct: it.visualSimilarityPct ?? 0,
+          matchReason: it.visualMatchReason || 'Görsel İkiz',
+          items: [it],
+        });
+      }
+    }
+    const groups = Array.from(map.values());
+    for (const g of groups) {
+      g.items.sort((a, b) => {
+        const a169 = a.qualityFlags.includes('non_16_9') ? 0 : 1;
+        const b169 = b.qualityFlags.includes('non_16_9') ? 0 : 1;
+        if (b169 !== a169) return b169 - a169;
+        const aArea = (a.width || 0) * (a.height || 0);
+        const bArea = (b.width || 0) * (b.height || 0);
+        if (bArea !== aArea) return bArea - aArea;
+        return b.sizeBytes - a.sizeBytes;
+      });
+    }
+    groups.sort((a, b) => b.similarityPct - a.similarityPct || a.groupId.localeCompare(b.groupId));
+    return groups;
+  }, [archiveFilterChip, archiveItems]);
   const visibleArchiveItems = useMemo(
     () => archiveItems.slice(0, archiveVisibleCount),
     [archiveItems, archiveVisibleCount]
@@ -1861,7 +2144,13 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                 ) : (
                   <button
                     type="button"
-                    disabled={isDeduplicatingAll || isClassifyingIntake || bulkCleanProgress !== null}
+                    disabled={
+                      isDeduplicatingAll ||
+                      isClassifyingIntake ||
+                      bulkCleanProgress !== null ||
+                      visualScanProgress !== null ||
+                      deepAuditProgress !== null
+                    }
                     onClick={() => setConfirmDeduplicateAll(true)}
                     title="0 Kota: Her birebir SHA-256 duble grubunda kategorili ve temiz başlıklı 1 ana kopyayı koruyup fazla kopyaları güvenle sil"
                     className="flex items-center gap-1.5 rounded-md border border-violet-400/45 bg-violet-500/15 px-2.5 py-1 font-medium text-violet-100 transition-colors hover:bg-violet-500/25 disabled:opacity-45"
@@ -1870,6 +2159,98 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                     <span>🧹 Dubleleri Temizle ({extraDuplicateCount})</span>
                   </button>
                 ))}
+
+              {/* 4. v5.2.11 — 0-Quota Perceptual Image & Trimmed-Video Twin Finder (`dHash`) */}
+              {visualScanProgress !== null ? (
+                <div
+                  data-testid="visual-dhash-scan-progress"
+                  className="flex items-center gap-1.5 rounded-md border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1 text-cyan-100"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+                  <span className="font-mono tabular-nums">
+                    %{visualScanProgress.percent} · {visualScanProgress.done}/
+                    {visualScanProgress.total}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStopVisualScan}
+                    className="ml-1 inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/35"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>Durdur</span>
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    isClassifyingIntake ||
+                    bulkCleanProgress !== null ||
+                    isDeduplicatingAll ||
+                    deepAuditProgress !== null ||
+                    (archiveStats?.total ?? archiveItems.length) < 2
+                  }
+                  onClick={() => void handleScanVisualDuplicates()}
+                  title="0 Kota (dHash): Format/boyut değişmiş resimleri, 4:3→16:9 genişletilmiş kopyaları ve başı-sonu kesilmiş video ikizlerini bulur (ASLA otomatik silmez)"
+                  className="flex items-center gap-1.5 rounded-md border border-cyan-400/45 bg-cyan-500/15 px-2.5 py-1 font-medium text-cyan-100 transition-colors hover:bg-cyan-500/25 disabled:opacity-45"
+                >
+                  <span>🪞 Görsel/Video İkiz Tara</span>
+                </button>
+              )}
+
+              {/* 5. v5.2.11 — Optional Resumable Deep Archive Audit (Vision + Iconography + 10-Category Lock) */}
+              {deepAuditProgress !== null ? (
+                <div
+                  data-testid="deep-archive-audit-progress"
+                  className="flex items-center gap-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1 text-emerald-100"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+                  <span className="font-mono tabular-nums">
+                    %{deepAuditProgress.percent} · {deepAuditProgress.done}/
+                    {deepAuditProgress.total} · ✓ {deepAuditProgress.verified} Doğrulandı · ✨{' '}
+                    {deepAuditProgress.fixed} Düzeltildi
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStopDeepAudit}
+                    className="ml-1 inline-flex items-center gap-1 rounded border border-rose-400/50 bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-100 hover:bg-rose-500/35"
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    <span>Durdur</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={
+                      isClassifyingIntake ||
+                      bulkCleanProgress !== null ||
+                      isDeduplicatingAll ||
+                      visualScanProgress !== null ||
+                      (archiveStats?.total ?? archiveItems.length) === 0
+                    }
+                    onClick={() => void handleRunDeepArchiveAudit()}
+                    title="İsteğe bağlı derin denetim: Gerçek görsel/video karesini Vision + 22 maddelik İkonografi Sözlüğü ile denetler, çelişkili başlık/kategorileri düzeltir ve kaldığı yerden devam eder"
+                    className="flex items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 font-medium text-emerald-100 transition-colors hover:bg-emerald-500/25 disabled:opacity-45"
+                  >
+                    <span>🔍 Derin İsim Denetimi</span>
+                  </button>
+                  <select
+                    value={deepAuditScopeMode}
+                    onChange={(e) => setDeepAuditScopeMode(e.target.value as DeepAuditScopeMode)}
+                    aria-label="Derin İsim Denetimi kapsamı"
+                    className="rounded-md border border-white/[0.1] bg-[#131924] px-2 py-1 text-[10px] text-[#CBD5E1] focus:border-emerald-400/60 focus:outline-none"
+                  >
+                    <option value="resume">Kaldığı Yerden (Kalan {deepUnauditedCount})</option>
+                    <option value="restart_scope">
+                      {archiveCategoryFilter
+                        ? `Seçili Kategoriyi Baştan Tara (${archiveCategoryFilter})`
+                        : 'Tüm Arşivi Baştan Tara'}
+                    </option>
+                  </select>
+                </div>
+              )}
             </div>
           </div>
 
@@ -1890,6 +2271,10 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                     label: `Sorunlu/Düşük Kalite (${archiveStats?.problematic ?? 0})`,
                   },
                   { id: 'duplicate', label: `Tekrar (${archiveStats?.duplicates ?? 0})` },
+                  {
+                    id: 'visual_similar',
+                    label: `🪞 Benzer / İkiz (${visualSimilarTotalCount})`,
+                  },
                   { id: 'bad_name', label: `🏷️ Bozuk İsim (${archiveStats?.badNames ?? 0})` },
                 ] as Array<{ id: ArchiveFilterChip; label: string }>
               ).map((chip) => (
@@ -2083,6 +2468,60 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           ) : archiveItems.length === 0 ? (
             <div className="flex min-h-0 flex-1 items-center justify-center py-10 text-center text-xs text-[#64748B]">
               Bu filtreye uyan arşiv medyası bulunamadı.
+            </div>
+          ) : archiveFilterChip === 'visual_similar' ? (
+            <div
+              ref={archiveScrollRef}
+              data-testid="archive-visual-twins-container"
+              className={
+                standaloneModal
+                  ? 'flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
+                  : 'max-h-[460px] flex-1 min-h-0 overflow-y-auto pr-1 space-y-3'
+              }
+            >
+              <div className="rounded-md border border-cyan-500/30 bg-cyan-950/20 px-3 py-1.5 text-[11px] text-cyan-100">
+                🛡️ <strong>Güvenli Karşılaştırma:</strong> Algısal (<code>dHash</code>) ikizler asla
+                otomatik silinmez. Her gruptaki kopyaları çözünürlük, <code>16:9</code> oranı, süre ve
+                boyutuna göre yan yana inceleyip yalnızca istemediğinize <strong>Eskiyi/Bunu Sil</strong>{' '}
+                diyebilirsiniz.
+              </div>
+              {visualSimilarGroupedItems.map((group, gIdx) => (
+                <div
+                  key={group.groupId}
+                  data-testid="visual-twin-group"
+                  className="rounded-lg border border-cyan-500/25 bg-[#0B0F17]/90 p-3"
+                >
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-[#F1F5F9]">
+                        🪞 İkiz Grubu #{gIdx + 1} ({group.items.length} öğe)
+                      </span>
+                      <span className="rounded border border-cyan-400/45 bg-cyan-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-100">
+                        %{group.similarityPct} Benzer
+                      </span>
+                      <span className="rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                        {group.matchReason}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                    {group.items.map((item) => (
+                      <ArchiveManagerCard
+                        key={item.id}
+                        item={item}
+                        selected={selectedArchiveIds.has(item.id)}
+                        isDeleting={isDeletingArchive}
+                        isSavingEdit={savingItemId === item.id}
+                        visualTwinMode={true}
+                        onToggleSelect={() => handleToggleArchiveSelect(item.id)}
+                        onSuggestCleanName={() => handleSuggestArchiveCleanName(item.id)}
+                        onSaveEdit={(patch) => handleSaveArchiveEdit(item.id, patch)}
+                        onDeleteSingle={() => handleDeleteArchiveIds([item.id])}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
             </div>
           ) : (
             <div

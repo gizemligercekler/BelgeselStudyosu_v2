@@ -10,6 +10,7 @@ import {
   ArchivePatchInput,
   ArchiveRenameInput,
   ArchiveRenameResponse,
+  ArchiveVisualDuplicateScanResponse,
   AtmosphereFxMode,
   BrandMusicTrackInfo,
   BrandPackagingConfig,
@@ -18,6 +19,7 @@ import {
   clampChapterSilenceThresholdSec,
   CulturalMotifId,
   CulturalMotifMeta,
+  DeepArchiveAuditResponse,
   DialogueSubtitleEntry,
   DialogueSubtitleKind,
   EditorSettings,
@@ -5539,7 +5541,15 @@ export async function generateMusicPromptApi(
 export async function fetchArchiveItemsApi(
   filters?: {
     kind?: 'all' | 'image' | 'video';
-    quality?: 'all' | 'problematic' | 'non_16_9' | 'duplicate' | 'bad_name' | 'ok' | 'untagged';
+    quality?:
+      | 'all'
+      | 'problematic'
+      | 'non_16_9'
+      | 'duplicate'
+      | 'visual_similar'
+      | 'bad_name'
+      | 'ok'
+      | 'untagged';
     category?: string;
     era?: string;
     search?: string;
@@ -5736,6 +5746,89 @@ export async function exportNon169ArchivePackApi(
       }),
     },
     'Nano Banana 16:9 Edit Paketi (Kopya)',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function scanVisualDuplicatesApi(
+  options?: { maxItems?: number; forceRescan?: boolean },
+  signal?: AbortSignal
+): Promise<ArchiveVisualDuplicateScanResponse> {
+  const result = await runSingleFetch<ArchiveVisualDuplicateScanResponse>(
+    '/api/archive/items/scan-visual-duplicates',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(typeof options?.maxItems === 'number' && options.maxItems > 0
+          ? { maxItems: options.maxItems }
+          : {}),
+        forceRescan: options?.forceRescan === true,
+      }),
+    },
+    'Algısal Görsel/Video İkiz Taraması',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function deepAuditArchiveItemsApi(
+  payload: {
+    category?: string;
+    onlyUnaudited?: boolean;
+    maxItems?: number;
+    resetAuditMarks?: boolean;
+    allowFlashFallback?: boolean;
+  },
+  settingsOrSignal?: EditorSettings | AbortSignal,
+  maybeSignal?: AbortSignal
+): Promise<DeepArchiveAuditResponse> {
+  const isSignalArg =
+    settingsOrSignal &&
+    typeof settingsOrSignal === 'object' &&
+    'aborted' in settingsOrSignal;
+  const settings = isSignalArg ? undefined : (settingsOrSignal as EditorSettings | undefined);
+  const signal = isSignalArg ? (settingsOrSignal as AbortSignal) : maybeSignal;
+
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    payload.allowFlashFallback,
+    settings,
+    true
+  );
+  const headers: Record<string, string> = settings
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
+    : {
+        'Content-Type': 'application/json',
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
+      };
+  if (
+    settings?.llmProvider !== 'custom_openai' &&
+    settings?.llmProvider !== 'custom_with_gemini_fallback'
+  ) {
+    headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  }
+
+  const result = await runSingleFetch<DeepArchiveAuditResponse>(
+    '/api/archive/items/deep-audit',
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        ...(payload.category ? { category: payload.category } : {}),
+        onlyUnaudited: payload.onlyUnaudited !== false,
+        ...(typeof payload.maxItems === 'number' ? { maxItems: payload.maxItems } : {}),
+        resetAuditMarks: payload.resetAuditMarks === true,
+        allowFlashFallback: effectiveAllowFlash,
+      }),
+    },
+    'Derin İsim ve Görsel Denetimi',
     signal
   );
   if (!result.ok) {

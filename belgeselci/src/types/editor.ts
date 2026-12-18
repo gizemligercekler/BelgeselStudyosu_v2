@@ -1551,6 +1551,11 @@ export type ArchiveQualityFlag =
   | 'bad_name'
   | 'ok';
 
+export type VisualMatchReason =
+  | 'Görsel İkiz (Format/Boyut)'
+  | '16:9 Genişletilmiş / Kırpılmış İkiz'
+  | 'Kesilmiş Video İkizi';
+
 export interface ArchiveManagedItem {
   id: string;
   relPath: string;
@@ -1576,6 +1581,11 @@ export interface ArchiveManagedItem {
   badNameReasons?: string[];
   isDuplicate: boolean;
   duplicateGroupHash?: string;
+  visualSimilarGroupId?: string;
+  visualSimilarityPct?: number;
+  visualMatchReason?: VisualMatchReason;
+  deepAuditedAt?: string;
+  deepAuditVersion?: string;
   sha256: string;
   indexed: boolean;
   previewUrl: string;
@@ -1593,6 +1603,11 @@ export interface ArchiveListStats {
   duplicates: number;
   extraDuplicates?: number;
   duplicateGroups?: number;
+  visualSimilarCount?: number;
+  visualSimilarGroups?: number;
+  visualFingerprintsCached?: number;
+  deepAuditedCount?: number;
+  deepUnauditedCount?: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -1712,6 +1727,60 @@ export interface ArchiveCopyPackResult {
     titleTr: string;
   }>;
   summaryTr: string;
+}
+
+// ---------------------------------------------------------------------------
+// v5.2.11: Perceptual Visual/Video Duplicate Finder (`dHash`) & Deep Archive Audit
+// ---------------------------------------------------------------------------
+export interface VisualSimilarityGroup {
+  groupId: string;
+  mediaKind: 'image' | 'video';
+  similarityPct: number;
+  matchReason: VisualMatchReason;
+  memberRelPaths: string[];
+}
+
+export interface ArchiveVisualDuplicateScanResponse {
+  ok: true;
+  totalMediaCount: number;
+  cachedCount: number;
+  computedNow: number;
+  failedCount: number;
+  remainingToCompute: number;
+  done: boolean;
+  aborted: boolean;
+  cacheFilePath: string;
+  groups: VisualSimilarityGroup[];
+  similarItemCount: number;
+  summaryTr: string;
+}
+
+export interface DeepArchiveAuditDetail {
+  id: string;
+  action: 'verified' | 'fixed' | 'skipped' | 'error';
+  oldTitleTr: string;
+  newTitleTr: string;
+  oldCategory: string;
+  newCategory: string;
+  oldRelPath: string;
+  newRelPath: string;
+  reason: string;
+}
+
+export interface DeepArchiveAuditResponse {
+  ok: true;
+  processed: number;
+  verifiedCount: number;
+  fixedCount: number;
+  skippedCount: number;
+  remainingCount: number;
+  totalScopeCount: number;
+  auditedScopeCount: number;
+  resetApplied: boolean;
+  modelUsed: string;
+  deferredLlmOffline?: boolean;
+  warningMessage?: string;
+  details: DeepArchiveAuditDetail[];
 }
 
 // ---------------------------------------------------------------------------

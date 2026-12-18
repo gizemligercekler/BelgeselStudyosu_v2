@@ -15,11 +15,14 @@ import path from 'node:path';
 import { writeJsonFileAtomic } from './timelineIo.ts';
 import {
   APPROVED_ARCHIVE_CATEGORIES_TR,
+  auditArchiveItemsWithVision,
   buildCleanTurkishArchiveSlug,
   canonicalizeArchiveCategory,
   computeFileSha256,
   detectBrokenArchiveName,
   hasMojibake,
+  IntakeVideoFrameExtractor,
+  IntakeVisionInvoker,
   isMeaninglessFilename,
   isOfficialArchiveCategory,
   normalizeApprovedArchiveEra,
@@ -30,6 +33,14 @@ import {
   sanitizeCategoryFolderName,
   sanitizeCleanTurkishTitle,
 } from './services/mediaIntakeClassifier.ts';
+import {
+  computeVisualSimilarityGroups,
+  readVisualFingerprintCacheSync,
+  scanVisualDuplicatesInArchive,
+  ScanVisualDuplicatesResult,
+  VisualMatchReason,
+  VisualSimilarityGroup,
+} from './services/mediaVisualSimilarity.ts';
 
 export {
   canonicalizeArchiveCategory,
@@ -152,6 +163,8 @@ export interface ArchiveLibraryRecord {
   sha256?: string;
   addedAt?: string;
   sourceProject?: string;
+  deepAuditedAt?: string;
+  deepAuditVersion?: string;
   [key: string]: unknown;
 }
 
@@ -180,6 +193,11 @@ export interface ArchiveManagedItem {
   badNameReasons?: string[];
   isDuplicate: boolean;
   duplicateGroupHash?: string;
+  visualSimilarGroupId?: string;
+  visualSimilarityPct?: number;
+  visualMatchReason?: VisualMatchReason;
+  deepAuditedAt?: string;
+  deepAuditVersion?: string;
   sha256: string;
   indexed: boolean;
   previewUrl: string;
@@ -197,6 +215,11 @@ export interface ArchiveListStats {
   duplicates: number;
   extraDuplicates: number;
   duplicateGroups: number;
+  visualSimilarCount: number;
+  visualSimilarGroups: number;
+  visualFingerprintsCached: number;
+  deepAuditedCount: number;
+  deepUnauditedCount: number;
   untagged: number;
   badNames: number;
   totalSizeBytes: number;
@@ -204,7 +227,16 @@ export interface ArchiveListStats {
 
 export interface ArchiveListFilters {
   kind?: 'all' | 'image' | 'video' | string;
-  quality?: 'all' | 'problematic' | 'non_16_9' | 'duplicate' | 'bad_name' | 'ok' | 'untagged' | string;
+  quality?:
+    | 'all'
+    | 'problematic'
+    | 'non_16_9'
+    | 'duplicate'
+    | 'visual_similar'
+    | 'bad_name'
+    | 'ok'
+    | 'untagged'
+    | string;
   category?: string;
   era?: string;
   search?: string;
@@ -626,9 +658,11 @@ export async function listArchiveItems(options: {
   const managedItems: ArchiveManagedItem[] = [];
   const categoriesSet = new Set<string>();
   const erasSet = new Set<string>();
+  const visualCacheDoc = readVisualFingerprintCacheSync(rootReal);
 
   for (const df of diskFiles) {
     const rec = byRelPath.get(df.relPath.toLowerCase());
+    const cachedFp = visualCacheDoc.entries[df.relPath.toLowerCase()];
     const sha = fileHashes.get(df.relPath.toLowerCase()) || '';
     const isDuplicate = Boolean(sha && (hashCounts.get(sha) || 0) > 1);
 
@@ -645,7 +679,20 @@ export async function listArchiveItems(options: {
           height = dims.height;
         }
       }
+    } else if (df.mediaKind === 'video' && (width === 0 || height === 0)) {
+      if (cachedFp && typeof cachedFp.width === 'number' && cachedFp.width > 0) {
+        width = cachedFp.width;
+      }
+      if (cachedFp && typeof cachedFp.height === 'number' && cachedFp.height > 0) {
+        height = cachedFp.height;
+      }
     }
+    const resolvedDurationSec =
+      typeof rec?.durationSec === 'number' && rec.durationSec > 0
+        ? rec.durationSec
+        : typeof cachedFp?.durationSec === 'number' && cachedFp.durationSec > 0
+          ? cachedFp.durationSec
+          : null;
 
     const topFolder = df.relPath.includes('/') ? df.relPath.split('/')[0] : '';
     const topFolderLower = topFolder.toLowerCase();
@@ -735,7 +782,7 @@ export async function listArchiveItems(options: {
       width,
       height,
       aspectRatio: width > 0 && height > 0 ? Number((width / height).toFixed(3)) : null,
-      durationSec: typeof rec?.durationSec === 'number' && rec.durationSec > 0 ? rec.durationSec : null,
+      durationSec: resolvedDurationSec,
       category,
       ...(suggestedCategory ? { suggestedCategory } : {}),
       ...(hasNonOfficialCategory ? { hasNonOfficialCategory: true } : {}),
@@ -750,15 +797,46 @@ export async function listArchiveItems(options: {
       ...(isBadName ? { badNameReasons: combinedBadNameReasons } : {}),
       isDuplicate,
       ...(isDuplicate && sha ? { duplicateGroupHash: sha.slice(0, 12) } : {}),
+      ...(typeof rec?.deepAuditedAt === 'string' && rec.deepAuditedAt.trim()
+        ? { deepAuditedAt: rec.deepAuditedAt.trim() }
+        : {}),
+      ...(typeof rec?.deepAuditVersion === 'string' && rec.deepAuditVersion.trim()
+        ? { deepAuditVersion: rec.deepAuditVersion.trim() }
+        : {}),
       sha256: sha,
       indexed: Boolean(rec),
       previewUrl: `/api/archive/file/${encodeURIComponent(id)}`,
     });
   }
 
+  // Merge 0-ms cached perceptual dHash similarity annotations (without spawning FFmpeg)
+  const visualSim = computeVisualSimilarityGroups(
+    managedItems.map((it) => ({
+      relPath: it.relPath,
+      mediaKind: it.mediaKind,
+      sha256: it.sha256,
+      sizeBytes: it.sizeBytes,
+      mtimeMs: it.mtimeMs,
+      width: it.width,
+      height: it.height,
+      durationSec: it.durationSec,
+    })),
+    visualCacheDoc.entries
+  );
+  for (const it of managedItems) {
+    const ann = visualSim.annotationsByRelPath[it.relPath.toLowerCase()];
+    if (ann) {
+      it.visualSimilarGroupId = ann.visualSimilarGroupId;
+      it.visualSimilarityPct = ann.visualSimilarityPct;
+      it.visualMatchReason = ann.visualMatchReason;
+    }
+  }
+
   managedItems.sort((a, b) => b.mtimeMs - a.mtimeMs || a.filename.localeCompare(b.filename));
 
   const non169Count = managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length;
+  const visualSimilarCount = managedItems.filter((i) => Boolean(i.visualSimilarGroupId)).length;
+  const deepAuditedCount = managedItems.filter((i) => Boolean(i.deepAuditedAt)).length;
   const stats: ArchiveListStats = {
     total: managedItems.length,
     images: managedItems.filter((i) => i.mediaKind === 'image').length,
@@ -771,6 +849,11 @@ export async function listArchiveItems(options: {
     duplicates: managedItems.filter((i) => i.isDuplicate).length,
     extraDuplicates,
     duplicateGroups,
+    visualSimilarCount,
+    visualSimilarGroups: visualSim.groups.length,
+    visualFingerprintsCached: Object.keys(visualCacheDoc.entries).length,
+    deepAuditedCount,
+    deepUnauditedCount: Math.max(0, managedItems.length - deepAuditedCount),
     untagged: managedItems.filter((i) => i.qualityFlags.includes('untagged')).length,
     badNames: managedItems.filter((i) => i.hasBadName).length,
     totalSizeBytes: managedItems.reduce((sum, i) => sum + i.sizeBytes, 0),
@@ -791,6 +874,8 @@ export async function listArchiveItems(options: {
       filteredItems = filteredItems.filter((it) => it.qualityFlags.includes('non_16_9'));
     } else if (quality === 'duplicate') {
       filteredItems = filteredItems.filter((it) => it.isDuplicate);
+    } else if (quality === 'visual_similar') {
+      filteredItems = filteredItems.filter((it) => Boolean(it.visualSimilarGroupId));
     } else if (quality === 'bad_name') {
       filteredItems = filteredItems.filter((it) => it.hasBadName);
     } else if (quality === 'untagged') {
@@ -1930,6 +2015,370 @@ export async function exportArchiveItemsCopyPack(options: {
     manifestAbsPath: manifestCheck.absPath,
     copiedItems,
     summaryTr,
+  };
+}
+
+// =============================================================================
+// v5.2.11 — Perceptual Visual/Video Duplicate Scanner & Resumable Deep Audit
+// =============================================================================
+
+export const DEEP_AUDIT_VERSION = 'v5.2.11';
+
+export interface ArchiveVisualDuplicateScanResponse extends ScanVisualDuplicatesResult {
+  groups: VisualSimilarityGroup[];
+  summaryTr: string;
+}
+
+/**
+ * 0-Quota perceptual visual/video duplicate scan (`dHash` / `centerDHash` / multi-frame video `dHash`)
+ * with atomic cache persistence (`media-library/visual_fingerprints.cache.json`).
+ * NEVER auto-deletes any file.
+ */
+export async function scanArchiveVisualDuplicates(options: {
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+  maxItems?: number;
+  forceRescan?: boolean;
+  signal?: AbortSignal;
+  ffmpegBin?: string;
+  ffprobeBin?: string;
+}): Promise<ArchiveVisualDuplicateScanResponse> {
+  const listed = await listArchiveItems({
+    mediaLibraryRoot: options.mediaLibraryRoot,
+    localLibraryJsonPath: options.localLibraryJsonPath,
+  });
+  const shaByRelPath = new Map<string, string>();
+  for (const it of listed.items) {
+    if (it.sha256) {
+      shaByRelPath.set(it.relPath.toLowerCase(), it.sha256);
+    }
+  }
+
+  const scanRes = await scanVisualDuplicatesInArchive({
+    mediaLibraryRoot: options.mediaLibraryRoot,
+    shaByRelPath,
+    maxItems: options.maxItems,
+    forceRescan: options.forceRescan,
+    signal: options.signal,
+    ffmpegBin: options.ffmpegBin,
+    ffprobeBin: options.ffprobeBin,
+  });
+
+  const summaryTr = scanRes.aborted
+    ? `Görsel/Video ikiz taraması durduruldu (${scanRes.cachedCount}/${scanRes.totalMediaCount} önbellekte · ${scanRes.groups.length} ikiz grubu).`
+    : scanRes.done
+      ? scanRes.groups.length > 0
+        ? `${scanRes.totalMediaCount} medya tarandı · ${scanRes.groups.length} algısal ikiz grubunda ${scanRes.similarItemCount} benzer öğe bulundu (hiçbir dosya otomatik silinmedi).`
+        : `${scanRes.totalMediaCount} medya tarandı · algısal görsel/video ikizi bulunamadı.`
+      : `${scanRes.cachedCount}/${scanRes.totalMediaCount} parmak izi hazır (kalan ${scanRes.remainingToCompute}) · şu ana kadar ${scanRes.groups.length} ikiz grubu.`;
+
+  return {
+    ...scanRes,
+    summaryTr,
+  };
+}
+
+export interface DeepArchiveAuditDetail {
+  id: string;
+  action: 'verified' | 'fixed' | 'skipped' | 'error';
+  oldTitleTr: string;
+  newTitleTr: string;
+  oldCategory: string;
+  newCategory: string;
+  oldRelPath: string;
+  newRelPath: string;
+  reason: string;
+}
+
+export interface DeepArchiveAuditResult {
+  ok: true;
+  processed: number;
+  verifiedCount: number;
+  fixedCount: number;
+  skippedCount: number;
+  remainingCount: number;
+  totalScopeCount: number;
+  auditedScopeCount: number;
+  resetApplied: boolean;
+  modelUsed: string;
+  deferredLlmOffline?: boolean;
+  warningMessage?: string;
+  details: DeepArchiveAuditDetail[];
+}
+
+export interface RunDeepArchiveAuditOptions {
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+  category?: string;
+  onlyUnaudited?: boolean;
+  maxItems?: number;
+  resetAuditMarks?: boolean;
+  visionInvoker?: IntakeVisionInvoker;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
+  parseJsonArray?: <T = Record<string, unknown>>(rawText: string) => T[];
+  signal?: AbortSignal;
+}
+
+/**
+ * v5.2.11 — Optional Resumable Deep Archive Audit (`Deep Archive Audit`).
+ * Inspects actual image/video frames with Vision + 22-rule Universal Iconography Dictionary
+ * + Closed 10 Official Category Lock. Stamps `deepAuditedAt` / `deepAuditVersion` atomically
+ * so stopping today and resuming tomorrow continues right where it left off.
+ */
+export async function runDeepArchiveAudit(
+  options: RunDeepArchiveAuditOptions
+): Promise<DeepArchiveAuditResult> {
+  const rootReal = getRealRoot(options.mediaLibraryRoot);
+  const categoryFilter = String(options.category || '').trim();
+  const onlyUnaudited = options.onlyUnaudited !== false;
+  const resetAuditMarks = options.resetAuditMarks === true;
+  const rawMax =
+    typeof options.maxItems === 'number' && Number.isFinite(options.maxItems)
+      ? Math.floor(options.maxItems)
+      : 6;
+  const maxItems = Math.max(0, Math.min(25, rawMax));
+
+  const listScope = async () =>
+    listArchiveItems({
+      mediaLibraryRoot: rootReal,
+      localLibraryJsonPath: options.localLibraryJsonPath,
+      filters: categoryFilter ? { category: categoryFilter } : undefined,
+    });
+
+  let listed = await listScope();
+  let resetApplied = false;
+
+  if (resetAuditMarks && listed.items.length > 0) {
+    const scopeIds = new Set(listed.items.map((it) => it.id));
+    const scopeRels = new Set(listed.items.map((it) => it.relPath.toLowerCase()));
+    const { rawDoc, items: libItems } = readLocalLibraryDoc(options.localLibraryJsonPath);
+    let mutated = false;
+    for (const rec of libItems) {
+      if (!rec) continue;
+      const recPath = getRecordPath(rec);
+      const check = recPath ? resolveStrictlyInsideMediaLibrary(rootReal, recPath) : null;
+      const inScope =
+        scopeIds.has(rec.id) || (check?.safe === true && scopeRels.has(check.relPath.toLowerCase()));
+      if (inScope && (rec.deepAuditedAt || rec.deepAuditVersion)) {
+        delete rec.deepAuditedAt;
+        delete rec.deepAuditVersion;
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      await writeLocalLibraryDoc(options.localLibraryJsonPath, rawDoc, libItems);
+      listed = await listScope();
+    }
+    resetApplied = true;
+  }
+
+  const totalScopeCount = listed.items.length;
+  const candidates = onlyUnaudited
+    ? listed.items.filter((it) => !it.deepAuditedAt)
+    : listed.items;
+
+  if (candidates.length === 0 || maxItems === 0) {
+    const auditedScopeCount = listed.items.filter((it) => Boolean(it.deepAuditedAt)).length;
+    return {
+      ok: true,
+      processed: 0,
+      verifiedCount: 0,
+      fixedCount: 0,
+      skippedCount: 0,
+      remainingCount: Math.max(0, totalScopeCount - auditedScopeCount),
+      totalScopeCount,
+      auditedScopeCount,
+      resetApplied,
+      modelUsed: '',
+      details: [],
+    };
+  }
+
+  const batchItems = candidates.slice(0, maxItems);
+  const visionTargets = [];
+  for (const it of batchItems) {
+    const check = resolveStrictlyInsideMediaLibrary(rootReal, it.relPath);
+    if (!check.safe || !fs.existsSync(check.absPath)) continue;
+    visionTargets.push({
+      id: it.id,
+      absPath: check.absPath,
+      relPath: check.relPath,
+      filename: it.filename,
+      mediaKind: it.mediaKind,
+      titleTr: it.titleTr,
+      category: it.category,
+      era: it.era,
+      tagsTr: it.tagsTr,
+      tagsEn: it.tagsEn,
+      hasBadName: it.hasBadName,
+    });
+  }
+
+  const visionRes = await auditArchiveItemsWithVision({
+    items: visionTargets,
+    visionInvoker: options.visionInvoker,
+    extractVideoFrame: options.extractVideoFrame,
+    parseJsonArray: options.parseJsonArray,
+    signal: options.signal,
+  });
+
+  const decisionById = new Map(visionRes.decisions.map((d) => [d.id, d]));
+  const unreadableSet = new Set(visionRes.unreadableIds);
+
+  const stampDeepAuditMark = async (item: ArchiveManagedItem, updatedRelPath?: string) => {
+    const { rawDoc, items: libItems } = readLocalLibraryDoc(options.localLibraryJsonPath);
+    const nowIso = new Date().toISOString();
+    const targetRel = (updatedRelPath || item.relPath).toLowerCase();
+    let idx = libItems.findIndex((rec) => {
+      if (!rec) return false;
+      if (rec.id === item.id) return true;
+      const p = getRecordPath(rec);
+      if (!p) return false;
+      const check = resolveStrictlyInsideMediaLibrary(rootReal, p);
+      return check.safe && check.relPath.toLowerCase() === targetRel;
+    });
+
+    if (idx < 0) {
+      const check = resolveStrictlyInsideMediaLibrary(rootReal, updatedRelPath || item.relPath);
+      if (!check.safe) return;
+      const newRec: ArchiveLibraryRecord = {
+        id: item.id,
+        filePath: check.absPath,
+        filename: path.basename(check.absPath),
+        cleanName: item.titleTr,
+        mediaKind: item.mediaKind,
+        category: item.category,
+        era: item.era,
+        titleTr: item.titleTr,
+        tagsTr: item.tagsTr,
+        tagsEn: item.tagsEn,
+        width: item.width,
+        height: item.height,
+        ...(item.durationSec ? { durationSec: item.durationSec } : {}),
+        sha256: item.sha256,
+        addedAt: nowIso,
+        deepAuditedAt: nowIso,
+        deepAuditVersion: DEEP_AUDIT_VERSION,
+      };
+      libItems.push(newRec);
+    } else {
+      libItems[idx] = {
+        ...libItems[idx],
+        deepAuditedAt: nowIso,
+        deepAuditVersion: DEEP_AUDIT_VERSION,
+      };
+    }
+    await writeLocalLibraryDoc(options.localLibraryJsonPath, rawDoc, libItems);
+  };
+
+  let verifiedCount = 0;
+  let fixedCount = 0;
+  let skippedCount = 0;
+  const details: DeepArchiveAuditDetail[] = [];
+
+  for (const item of batchItems) {
+    if (options.signal?.aborted) break;
+
+    if (unreadableSet.has(item.id)) {
+      skippedCount += 1;
+      await stampDeepAuditMark(item);
+      details.push({
+        id: item.id,
+        action: 'skipped',
+        oldTitleTr: item.titleTr,
+        newTitleTr: item.titleTr,
+        oldCategory: item.category,
+        newCategory: item.category,
+        oldRelPath: item.relPath,
+        newRelPath: item.relPath,
+        reason: 'Görsel/video karesi okunamadığı için denetimden atlandı.',
+      });
+      continue;
+    }
+
+    const dec = decisionById.get(item.id);
+    if (!dec) {
+      // Deferred or omitted -> do not stamp so next run retries it
+      continue;
+    }
+
+    if (dec.isConsistent) {
+      await stampDeepAuditMark(item);
+      verifiedCount += 1;
+      details.push({
+        id: item.id,
+        action: 'verified',
+        oldTitleTr: item.titleTr,
+        newTitleTr: item.titleTr,
+        oldCategory: item.category,
+        newCategory: item.category,
+        oldRelPath: item.relPath,
+        newRelPath: item.relPath,
+        reason: dec.reason,
+      });
+      continue;
+    }
+
+    try {
+      const renamed = await renameArchiveItem({
+        id: item.id,
+        input: {
+          titleTr: dec.titleTr,
+          category: dec.category,
+          era: dec.era,
+          tagsTr: dec.tagsTr,
+          renameDiskFile: true,
+        },
+        mediaLibraryRoot: rootReal,
+        localLibraryJsonPath: options.localLibraryJsonPath,
+      });
+      await stampDeepAuditMark(renamed.item, renamed.newRelPath);
+      fixedCount += 1;
+      details.push({
+        id: item.id,
+        action: 'fixed',
+        oldTitleTr: item.titleTr,
+        newTitleTr: renamed.item.titleTr,
+        oldCategory: item.category,
+        newCategory: renamed.item.category,
+        oldRelPath: item.relPath,
+        newRelPath: renamed.newRelPath,
+        reason: dec.reason,
+      });
+    } catch (err) {
+      skippedCount += 1;
+      details.push({
+        id: item.id,
+        action: 'error',
+        oldTitleTr: item.titleTr,
+        newTitleTr: dec.titleTr,
+        oldCategory: item.category,
+        newCategory: dec.category,
+        oldRelPath: item.relPath,
+        newRelPath: item.relPath,
+        reason: err instanceof Error ? err.message : 'Düzeltme uygulanamadı.',
+      });
+    }
+  }
+
+  const afterScope = await listScope();
+  const auditedScopeCount = afterScope.items.filter((it) => Boolean(it.deepAuditedAt)).length;
+  const remainingCount = Math.max(0, afterScope.items.length - auditedScopeCount);
+
+  return {
+    ok: true,
+    processed: verifiedCount + fixedCount + skippedCount,
+    verifiedCount,
+    fixedCount,
+    skippedCount,
+    remainingCount,
+    totalScopeCount: afterScope.items.length,
+    auditedScopeCount,
+    resetApplied,
+    modelUsed: visionRes.modelUsed,
+    ...(visionRes.deferredLlmOffline ? { deferredLlmOffline: true } : {}),
+    ...(visionRes.warningMessage ? { warningMessage: visionRes.warningMessage } : {}),
+    details,
   };
 }
 

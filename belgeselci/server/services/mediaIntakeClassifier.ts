@@ -4004,3 +4004,374 @@ export async function cleanArchiveItemNamesWithLlm(params: {
   };
 }
 
+// =============================================================================
+// v5.2.11 — Resumable Deep Archive Audit (Vision + Iconography + 10-Category Lock)
+// =============================================================================
+
+export interface DeepAuditVisionTargetItem {
+  id: string;
+  absPath: string;
+  relPath: string;
+  filename: string;
+  mediaKind: 'image' | 'video';
+  titleTr: string;
+  category: string;
+  era: string;
+  tagsTr: string[];
+  tagsEn?: string[];
+  hasBadName?: boolean;
+}
+
+export interface DeepAuditVisionDecision {
+  id: string;
+  isConsistent: boolean;
+  titleTr: string;
+  category: string;
+  era: string;
+  tagsTr: string[];
+  reason: string;
+}
+
+interface RawDeepAuditVisionDecision {
+  index?: number;
+  id?: string;
+  isConsistent?: boolean;
+  is_consistent?: boolean;
+  consistent?: boolean;
+  titleTr?: string;
+  title_tr?: string;
+  category?: string;
+  era?: string;
+  tagsTr?: string[];
+  tags?: string[];
+  reason?: string;
+}
+
+export function buildDeepArchiveAuditSystemInstruction(): string {
+  const approvedCats = APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => `${c.id} (${c.label})`).join(', ');
+  const approvedEras = APPROVED_ARCHIVE_ERAS_TR.map((e) => e.label).join(', ');
+  return [
+    'Sen bir belgesel medya arşivi görsel doğrulama ve derin isim denetim editörüsün (Deep Archive Audit).',
+    'Sana verilen her gerçek görsele (videolarda orta kareye) dikkatle bak ve mevcut titleTr / category / era bilgisinin görselle gerçekten uyumlu olup olmadığını denetle.',
+    'YALNIZCA geçerli bir JSON DİZİSİ döndür.',
+    'KESİN KURALLAR (İSTİSNASIZ):',
+    '1. Mevcut başlık görselle gerçekten uyumlu, temiz duru Türkçe ve doğru resmi kategorideyse "isConsistent": true döndür.',
+    '2. Mevcut başlık görselle çelişiyorsa (ör. eski Qwen halüsinasyonu), anlamsız/İngilizce/bozuksa veya yanlış kategorideyse "isConsistent": false döndür ve görsele tam uyan 2–5 kelimelik temiz Türkçe titleTr, doğru category, era ve 3–6 Türkçe tagsTr üret.',
+    `3. category: YALNIZCA şu kapalı 10 resmi listeden bir ID seç: [${approvedCats}].`,
+    `4. era: YALNIZCA şu kapalı listeden bir dönem seç: [${approvedEras}].`,
+    '5. Serbest bozuk ek veya İngilizce-Türkçe karışım uydurmak KESİNLİKLE YASAKTIR.',
+    '6. Her eleman şu JSON şemasında olsun: { "index": 0, "id": "...", "isConsistent": true, "titleTr": "...", "category": "...", "era": "...", "tagsTr": ["..."], "reason": "..." }',
+    formatIconographyRulesForPrompt('intake'),
+  ].join('\n');
+}
+
+function getImageMimeForDeepAudit(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/jpeg';
+}
+
+export async function auditArchiveItemsWithVision(params: {
+  items: DeepAuditVisionTargetItem[];
+  visionInvoker?: IntakeVisionInvoker;
+  extractVideoFrame?: IntakeVideoFrameExtractor;
+  parseJsonArray?: <T = Record<string, unknown>>(rawText: string) => T[];
+  batchSize?: number;
+  signal?: AbortSignal;
+}): Promise<{
+  decisions: DeepAuditVisionDecision[];
+  unreadableIds: string[];
+  modelUsed: string;
+  deferredLlmOffline: boolean;
+  warningMessage?: string;
+}> {
+  const items = Array.isArray(params.items) ? params.items : [];
+  if (items.length === 0) {
+    return { decisions: [], unreadableIds: [], modelUsed: '', deferredLlmOffline: false };
+  }
+
+  if (!params.visionInvoker) {
+    return {
+      decisions: [],
+      unreadableIds: [],
+      modelUsed: '',
+      deferredLlmOffline: true,
+      warningMessage:
+        'Derin İsim Denetimi için Vision modeli (Hydrogen / Flash / Colab) yapılandırılmamış veya çevrimdışı.',
+    };
+  }
+
+  const parseArray = params.parseJsonArray || fallbackParseJsonArray;
+  const frameExtractor = params.extractVideoFrame || extractVideoMiddleFrameToBase64;
+  const systemInstruction = buildDeepArchiveAuditSystemInstruction();
+  const visionBatchSize = Math.max(
+    1,
+    Math.min(MAX_VISION_BATCH_SIZE, Math.round(params.batchSize ?? MAX_VISION_BATCH_SIZE))
+  );
+
+  const decisions: DeepAuditVisionDecision[] = [];
+  const unreadableIds: string[] = [];
+  let modelUsed = '';
+  let deferredLlmOffline = false;
+  let warningMessage: string | undefined;
+
+  const isContextLengthErr = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    return /context\s*length|maximum\s*context|too\s*many\s*tokens|payload\s*too\s*large|413/i.test(
+      msg
+    );
+  };
+
+  const evaluateChunk = async (
+    chunk: Array<{
+      item: DeepAuditVisionTargetItem;
+      mimeType: string;
+      dataBase64: string;
+    }>,
+    batchLabel: string
+  ): Promise<Map<string, RawDeepAuditVisionDecision>> => {
+    const images: IntakeVisionImageInput[] = chunk.map((entry, idx) => ({
+      index: idx,
+      filename: entry.item.filename,
+      mimeType: entry.mimeType,
+      dataBase64: entry.dataBase64,
+    }));
+    const prompt = [
+      'Aşağıdaki arşiv görsellerini (veya video orta karelerini) mevcut başlık/kategori bilgileriyle karşılaştırıp denetle ve JSON dizisi döndür:',
+      JSON.stringify(
+        chunk.map((entry, idx) => ({
+          index: idx,
+          id: entry.item.id,
+          filename: entry.item.filename,
+          mediaKind: entry.item.mediaKind,
+          currentTitleTr: entry.item.titleTr,
+          currentCategory: entry.item.category,
+          currentEra: entry.item.era,
+          currentTagsTr: (entry.item.tagsTr || []).slice(0, 6),
+        })),
+        null,
+        2
+      ),
+    ].join('\n');
+
+    try {
+      const res = await params.visionInvoker!({
+        prompt,
+        systemInstruction,
+        images,
+        label: batchLabel,
+        expectJsonArray: true,
+        signal: params.signal,
+      });
+      if (res.modelUsed) modelUsed = res.modelUsed;
+      let parsed: RawDeepAuditVisionDecision[];
+      try {
+        parsed = parseArray<RawDeepAuditVisionDecision>(res.text);
+      } catch (parseErr) {
+        if (chunk.length > 1) {
+          const mid = Math.ceil(chunk.length / 2);
+          const left = await evaluateChunk(chunk.slice(0, mid), `${batchLabel}a`);
+          const right = await evaluateChunk(chunk.slice(mid), `${batchLabel}b`);
+          return new Map([...left, ...right]);
+        }
+        throw parseErr;
+      }
+
+      const map = new Map<string, RawDeepAuditVisionDecision>();
+      for (const dec of parsed) {
+        if (!dec || typeof dec !== 'object') continue;
+        let target: DeepAuditVisionTargetItem | undefined;
+        if (typeof dec.id === 'string' && dec.id.trim()) {
+          target = chunk.find((c) => c.item.id === dec.id?.trim())?.item;
+        }
+        if (
+          !target &&
+          typeof dec.index === 'number' &&
+          Number.isInteger(dec.index) &&
+          chunk[dec.index]
+        ) {
+          target = chunk[dec.index].item;
+        }
+        if (target) {
+          map.set(target.id, dec);
+        }
+      }
+      return map;
+    } catch (err) {
+      if (isContextLengthErr(err) && chunk.length > 1) {
+        const mid = Math.ceil(chunk.length / 2);
+        const left = await evaluateChunk(chunk.slice(0, mid), `${batchLabel}a`);
+        const right = await evaluateChunk(chunk.slice(mid), `${batchLabel}b`);
+        return new Map([...left, ...right]);
+      }
+      throw err;
+    }
+  };
+
+  // Load visual payloads first
+  const prepared: Array<{
+    item: DeepAuditVisionTargetItem;
+    mimeType: string;
+    dataBase64: string;
+  }> = [];
+
+  for (const item of items) {
+    if (params.signal?.aborted) break;
+    try {
+      if (item.mediaKind === 'image') {
+        const st = await fsp.stat(item.absPath);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_VISION_IMAGE_BYTES) {
+          unreadableIds.push(item.id);
+          continue;
+        }
+        const bytes = await fsp.readFile(item.absPath);
+        prepared.push({
+          item,
+          mimeType: getImageMimeForDeepAudit(item.absPath),
+          dataBase64: bytes.toString('base64'),
+        });
+      } else {
+        const frame = await frameExtractor(item.absPath, params.signal).catch(() => null);
+        if (!frame || !frame.dataBase64) {
+          unreadableIds.push(item.id);
+          continue;
+        }
+        prepared.push({
+          item,
+          mimeType: frame.mimeType || 'image/jpeg',
+          dataBase64: frame.dataBase64,
+        });
+      }
+    } catch {
+      unreadableIds.push(item.id);
+    }
+  }
+
+  for (let offset = 0; offset < prepared.length; offset += visionBatchSize) {
+    if (params.signal?.aborted) break;
+    const chunk = prepared.slice(offset, offset + visionBatchSize);
+    let rawMap: Map<string, RawDeepAuditVisionDecision>;
+    try {
+      rawMap = await evaluateChunk(
+        chunk,
+        `deep-archive-audit-b${Math.floor(offset / visionBatchSize) + 1}`
+      );
+    } catch (err) {
+      if (params.signal?.aborted) break;
+      if (isFlashApprovalErr(err) || isLlmOfflineOrUnreachableErr(err)) {
+        deferredLlmOffline = true;
+        warningMessage = isFlashApprovalErr(err)
+          ? 'Hydrogen ve Colab şu an meşgul/ulaşılamıyor; izinsiz Flash kullanılmadı. Kalan öğeler denetlenmeden güvenle korundu.'
+          : 'Vision LLM şu an erişilemiyor. Kalan öğeler denetlenmeden güvenle korundu; hazır olduğunuzda kaldığı yerden devam edebilirsiniz.';
+        break;
+      }
+      deferredLlmOffline = true;
+      warningMessage = `Derin denetim Vision çağrısı tamamlanamadı (${err instanceof Error ? err.message : String(err)}). Kalan öğeler güvenle korundu.`;
+      break;
+    }
+
+    for (const entry of chunk) {
+      const { item } = entry;
+      const dec = rawMap.get(item.id);
+      if (!dec) {
+        // Vision omitted this item -> leave unaudited so next pass retries it
+        continue;
+      }
+
+      const rawIsConsistent =
+        dec.isConsistent === true ||
+        dec.is_consistent === true ||
+        dec.consistent === true;
+
+      const rawTitle = repairTurkishMojibake(
+        String(dec.titleTr || dec.title_tr || item.titleTr || '').trim()
+      );
+      const cleanedTitle = sanitizeCleanTurkishTitle(rawTitle || item.titleTr || item.filename);
+      const rawTags = Array.isArray(dec.tagsTr)
+        ? dec.tagsTr
+        : Array.isArray(dec.tags)
+          ? dec.tags
+          : item.tagsTr || [];
+      const cleanedTags = Array.from(
+        new Set(
+          rawTags
+            .map((t) => repairTurkishMojibake(String(t || '').trim()))
+            .filter(
+              (t) =>
+                t.length >= 2 &&
+                !detectBrokenArchiveName({ titleTr: t, tagsTr: [t] }).isBroken
+            )
+        )
+      ).slice(0, 6);
+
+      const reason = repairTurkishMojibake(String(dec.reason || '').trim()).slice(0, 180);
+      const iconMatch = matchIconographyRuleFromText(
+        `${cleanedTitle} ${reason} ${cleanedTags.join(' ')}`
+      );
+      const forceIconOverride = Boolean(iconMatch && iconMatch.strictTitleOverride === true);
+
+      const finalTitle =
+        forceIconOverride && iconMatch
+          ? iconMatch.canonicalTitleTr
+          : cleanedTitle || item.titleTr;
+
+      const finalCategory = canonicalizeArchiveCategory(
+        forceIconOverride && iconMatch
+          ? iconMatch.category
+          : dec.category || item.category,
+        `${finalTitle} ${reason} ${cleanedTags.join(' ')}`
+      );
+
+      const finalEra = normalizeApprovedArchiveEra(
+        (forceIconOverride && iconMatch ? iconMatch.era : dec.era) ||
+          item.era ||
+          `${finalTitle} ${reason}`
+      );
+
+      const finalTagsTr =
+        iconMatch && cleanedTags.length < 3
+          ? Array.from(new Set([...iconMatch.tagsTr, ...cleanedTags])).slice(0, 6)
+          : cleanedTags.length > 0
+            ? cleanedTags
+            : item.tagsTr || [];
+
+      const topFolder = item.relPath.includes('/') ? item.relPath.split('/')[0] : '';
+      const categoryMismatch =
+        !isOfficialArchiveCategory(item.category) ||
+        !isOfficialArchiveCategory(topFolder) ||
+        item.category !== finalCategory ||
+        topFolder !== finalCategory;
+      const titleMismatch =
+        Boolean(item.hasBadName) ||
+        hasMojibake(item.titleTr) ||
+        (forceIconOverride &&
+          sanitizeAsciiSlug(item.titleTr, 48) !== sanitizeAsciiSlug(finalTitle, 48));
+
+      const effectiveConsistent = rawIsConsistent && !categoryMismatch && !titleMismatch;
+
+      decisions.push({
+        id: item.id,
+        isConsistent: effectiveConsistent,
+        titleTr: finalTitle,
+        category: finalCategory,
+        era: finalEra,
+        tagsTr: finalTagsTr,
+        reason:
+          reason ||
+          (effectiveConsistent
+            ? 'Görsel, başlık ve resmi kategori birbiriyle uyumlu.'
+            : 'Görsel içeriğine göre başlık/kategori güncellendi.'),
+      });
+    }
+  }
+
+  return {
+    decisions,
+    unreadableIds,
+    modelUsed,
+    deferredLlmOffline,
+    ...(warningMessage ? { warningMessage } : {}),
+  };
+}
+
