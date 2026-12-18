@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<title>Trailer Title Card — Flat 2D Broadcast</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  html, body {
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background: #06090F;
+    color: #F8FAFC;
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .stage {
+    position: relative;
+    width: 1920px;
+    height: 1080px;
+    overflow: hidden;
+    background:
+      radial-gradient(ellipse 76% 54% at 50% 50%, rgba(217, 155, 38, 0.11) 0%, rgba(12, 18, 30, 0.72) 55%, #05070C 100%),
+      linear-gradient(160deg, #0D1320 0%, #05080F 100%);
+  }
+
+  .stage[data-tone="red"] {
+    background:
+      radial-gradient(ellipse 76% 54% at 50% 50%, rgba(225, 29, 72, 0.14) 0%, rgba(18, 12, 20, 0.74) 55%, #06070B 100%),
+      linear-gradient(160deg, #160D14 0%, #05080F 100%);
+  }
+
+  .hairline-grid {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+    background-size: 96px 96px;
+    pointer-events: none;
+  }
+
+  .frame-border {
+    position: absolute;
+    top: 64px;
+    right: 64px;
+    bottom: 64px;
+    left: 64px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    pointer-events: none;
+  }
+
+  .corner {
+    position: absolute;
+    width: 34px;
+    height: 34px;
+    border-color: var(--accent-color, #D99B26);
+    border-style: solid;
+    pointer-events: none;
+  }
+  .corner-tl { top: 64px; left: 64px; border-width: 3px 0 0 3px; }
+  .corner-tr { top: 64px; right: 64px; border-width: 3px 3px 0 0; }
+  .corner-bl { bottom: 64px; left: 64px; border-width: 0 0 3px 3px; }
+  .corner-br { bottom: 64px; right: 64px; border-width: 0 3px 3px 0; }
+
+  .card-center {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 0 180px;
+    text-align: center;
+  }
+
+  .kicker-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 28px;
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+
+  .accent-line {
+    width: 48px;
+    height: 3px;
+    background: var(--accent-color, #D99B26);
+  }
+
+  .kicker {
+    font-size: 23px;
+    font-weight: 700;
+    letter-spacing: 0.28em;
+    text-transform: uppercase;
+    color: var(--accent-soft, #F5CE75);
+  }
+
+  .headline {
+    max-width: 1480px;
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 86px;
+    font-weight: 700;
+    line-height: 1.12;
+    letter-spacing: 0.015em;
+    color: #FFFFFF;
+    opacity: 0;
+    transform: translate3d(0, 18px, 0);
+  }
+
+  .divider-bar {
+    width: 240px;
+    height: 3px;
+    margin-top: 34px;
+    margin-bottom: 28px;
+    background: var(--accent-color, #D99B26);
+    transform-origin: center center;
+    transform: scaleX(0);
+    opacity: 0;
+  }
+
+  .subline {
+    max-width: 1200px;
+    font-size: 32px;
+    font-weight: 500;
+    line-height: 1.42;
+    letter-spacing: 0.04em;
+    color: #CBD5E1;
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+
+  .subline.is-empty {
+    display: none;
+  }
+
+  .bottom-progress {
+    position: absolute;
+    left: 64px;
+    right: 64px;
+    bottom: 64px;
+    height: 3px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .bottom-progress-fill {
+    width: 100%;
+    height: 100%;
+    background: var(--accent-color, #D99B26);
+    transform-origin: left center;
+    transform: scaleX(0);
+  }
+</style>
+</head>
+<body>
+  <div id="stage" class="stage" data-tone="gold">
+    <div class="hairline-grid"></div>
+    <div class="frame-border"></div>
+    <div class="corner corner-tl"></div>
+    <div class="corner corner-tr"></div>
+    <div class="corner corner-bl"></div>
+    <div class="corner corner-br"></div>
+
+    <div class="card-center">
+      <div id="kickerRow" class="kicker-row">
+        <span class="accent-line"></span>
+        <span id="kickerText" class="kicker">BÜYÜK GİZEM</span>
+        <span class="accent-line"></span>
+      </div>
+
+      <h1 id="headlineText" class="headline">TARİH YENİDEN YAZILIYOR</h1>
+
+      <div id="dividerBar" class="divider-bar"></div>
+
+      <p id="sublineText" class="subline">Cevap bekleyen sırlar gün yüzüne çıkıyor</p>
+    </div>
+
+    <div class="bottom-progress">
+      <div id="progressFill" class="bottom-progress-fill"></div>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var activeDuration = 2.2;
+
+  function clamp01(v) {
+    return v < 0 ? 0 : v > 1 ? 1 : v;
+  }
+
+  function easeOutCubic(u) {
+    var inv = 1 - clamp01(u);
+    return 1 - inv * inv * inv;
+  }
+
+  window.initMotion = function (data) {
+    var d = data || window.__MOTION_DATA__ || {};
+    var dur = Number(d.durationSec || d.duration || 2.2);
+    activeDuration = Number.isFinite(dur) && dur > 0.2 ? dur : 2.2;
+
+    var stage = document.getElementById('stage');
+    var tone = String(d.accentTone || d.tone || 'gold').toLowerCase() === 'red' ? 'red' : 'gold';
+    if (stage) {
+      stage.setAttribute('data-tone', tone);
+      if (tone === 'red') {
+        stage.style.setProperty('--accent-color', '#E11D48');
+        stage.style.setProperty('--accent-soft', '#FDA4AF');
+      } else {
+        stage.style.setProperty('--accent-color', '#D99B26');
+        stage.style.setProperty('--accent-soft', '#F5CE75');
+      }
+    }
+
+    var kickerEl = document.getElementById('kickerText');
+    var headlineEl = document.getElementById('headlineText');
+    var sublineEl = document.getElementById('sublineText');
+
+    var kicker = String(d.kicker || d.subtitle || d.actLabel || 'BÜYÜK GİZEM').trim();
+    var headline = String(d.headline || d.title || 'BİR KEŞİF HER ŞEYİ DEĞİŞTİRDİ').trim();
+    var subline = String(d.subline || d.caption || '').trim();
+
+    if (kickerEl) kickerEl.textContent = kicker || 'BÜYÜK GİZEM';
+    if (headlineEl) headlineEl.textContent = headline;
+    if (sublineEl) {
+      sublineEl.textContent = subline;
+      if (subline) {
+        sublineEl.classList.remove('is-empty');
+      } else {
+        sublineEl.classList.add('is-empty');
+      }
+    }
+
+    window.setTime(0, activeDuration);
+  };
+
+  window.setTime = function (t, duration) {
+    var dur = Number(duration) > 0.2 ? Number(duration) : activeDuration;
+    var time = Math.max(0, Number(t) || 0);
+    var p = clamp01(time / dur);
+
+    // Sharp flat 2D entrance (first 0.35s) and clean exit (last 0.22s)
+    var fadeOut = p > 0.86 ? 1 - clamp01((p - 0.86) / 0.14) : 1;
+
+    var uKicker = easeOutCubic(time / 0.30);
+    var uHead = easeOutCubic((time - 0.08) / 0.34);
+    var uBar = easeOutCubic((time - 0.18) / 0.34);
+    var uSub = easeOutCubic((time - 0.24) / 0.36);
+
+    var kickerRow = document.getElementById('kickerRow');
+    var headlineEl = document.getElementById('headlineText');
+    var dividerBar = document.getElementById('dividerBar');
+    var sublineEl = document.getElementById('sublineText');
+    var progressFill = document.getElementById('progressFill');
+
+    if (kickerRow) {
+      kickerRow.style.opacity = (uKicker * fadeOut).toFixed(4);
+      kickerRow.style.transform = 'translate3d(0px, ' + ((1 - uKicker) * 14).toFixed(2) + 'px, 0px)';
+    }
+    if (headlineEl) {
+      headlineEl.style.opacity = (uHead * fadeOut).toFixed(4);
+      headlineEl.style.transform = 'translate3d(0px, ' + ((1 - uHead) * 18).toFixed(2) + 'px, 0px)';
+    }
+    if (dividerBar) {
+      dividerBar.style.opacity = (uBar * fadeOut).toFixed(4);
+      dividerBar.style.transform = 'scaleX(' + (0.15 + 0.85 * uBar).toFixed(4) + ')';
+    }
+    if (sublineEl) {
+      sublineEl.style.opacity = (uSub * fadeOut).toFixed(4);
+      sublineEl.style.transform = 'translate3d(0px, ' + ((1 - uSub) * 12).toFixed(2) + 'px, 0px)';
+    }
+    if (progressFill) {
+      progressFill.style.transform = 'scaleX(' + p.toFixed(4) + ')';
+    }
+  };
+
+  window.addEventListener('DOMContentLoaded', function () {
+    window.initMotion(window.__MOTION_DATA__ || {});
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,6 +1,7 @@
 import {
   AmbienceStatusResponse,
   ArchiveCleanNamesResponse,
+  ArchiveCopyPackResult,
   ArchiveDeduplicateResult,
   ArchiveDeleteResult,
   ArchiveExportApprovedResult,
@@ -45,6 +46,8 @@ import {
   StudioFlowSettings,
   TimelineScene,
   TimingPlanEntry,
+  TrailerPlan,
+  TrailerRenderJobStatus,
   TranscriptSegment,
   UploadedImage,
   VideoEncoderMode,
@@ -5536,7 +5539,7 @@ export async function generateMusicPromptApi(
 export async function fetchArchiveItemsApi(
   filters?: {
     kind?: 'all' | 'image' | 'video';
-    quality?: 'all' | 'problematic' | 'duplicate' | 'bad_name' | 'ok' | 'untagged';
+    quality?: 'all' | 'problematic' | 'non_16_9' | 'duplicate' | 'bad_name' | 'ok' | 'untagged';
     category?: string;
     era?: string;
     search?: string;
@@ -5718,6 +5721,29 @@ export async function exportApprovedProjectMediaToArchiveApi(
   return result.data;
 }
 
+export async function exportNon169ArchivePackApi(
+  options?: { ids?: string[]; onlyImages?: boolean },
+  signal?: AbortSignal
+): Promise<ArchiveCopyPackResult> {
+  const result = await runSingleFetch<ArchiveCopyPackResult>(
+    '/api/archive/items/export-non-16-9-pack',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(Array.isArray(options?.ids) && options.ids.length > 0 ? { ids: options.ids } : {}),
+        ...(typeof options?.onlyImages === 'boolean' ? { onlyImages: options.onlyImages } : {}),
+      }),
+    },
+    'Nano Banana 16:9 Edit Paketi (Kopya)',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
 // ---------------------------------------------------------------------------
 // v4.9.8: Seçme Altyazılar (subtitles.srt) Dahili Düzenleyici API
 // ---------------------------------------------------------------------------
@@ -5775,6 +5801,143 @@ export async function saveSelectiveSubtitles(
       body: JSON.stringify({ entries }),
     },
     'Seçme altyazıları (subtitles.srt) kaydetme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+// ---------------------------------------------------------------------------
+// v5.2.10: Post-Project 60-Second Cinematic Trailer API Helpers
+// ---------------------------------------------------------------------------
+export interface TrailerPlanResponse {
+  ok: boolean;
+  exists: boolean;
+  plan: TrailerPlan | null;
+}
+
+export interface TrailerRenderStatusResponse {
+  ok: boolean;
+  job: TrailerRenderJobStatus;
+}
+
+export function buildTrailerVideoUrl(projectSlug: string, download = false): string {
+  const cleanSlug = String(projectSlug || '').trim();
+  if (!cleanSlug) return '';
+  return `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/video${download ? '?download=1' : ''}`;
+}
+
+export async function fetchTrailerPlanApi(
+  projectSlug: string,
+  signal?: AbortSignal
+): Promise<TrailerPlanResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<TrailerPlanResponse>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/plan`,
+    { method: 'GET', cache: 'no-store' },
+    'Fragman planı okuma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function generateTrailerPlanApi(
+  projectSlug: string,
+  settings?: EditorSettings,
+  opts?: { useLlm?: boolean; targetDurationSec?: number },
+  signal?: AbortSignal
+): Promise<{ ok: boolean; exists: boolean; plan: TrailerPlan }> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const headers = settings
+    ? buildLlmJsonHeaders(settings)
+    : { 'Content-Type': 'application/json' };
+  const result = await runSingleFetch<{ ok: boolean; exists: boolean; plan: TrailerPlan }>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/plan`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        useLlm: opts?.useLlm !== false,
+        ...(typeof opts?.targetDurationSec === 'number'
+          ? { targetDurationSec: opts.targetDurationSec }
+          : {}),
+      }),
+    },
+    '60sn sinematik fragman planı oluşturma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function saveTrailerPlanApi(
+  projectSlug: string,
+  plan: TrailerPlan,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; exists: boolean; plan: TrailerPlan }> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<{ ok: boolean; exists: boolean; plan: TrailerPlan }>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/plan`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plan }),
+    },
+    'Fragman planı kaydetme',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function startTrailerRenderApi(
+  projectSlug: string,
+  opts?: {
+    plan?: TrailerPlan;
+    videoEncoderMode?: VideoEncoderMode;
+    cpu?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<TrailerRenderStatusResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<TrailerRenderStatusResponse>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/render`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(opts?.plan ? { plan: opts.plan } : {}),
+        ...(opts?.videoEncoderMode ? { videoEncoderMode: opts.videoEncoderMode } : {}),
+        ...(typeof opts?.cpu === 'boolean' ? { cpu: opts.cpu } : {}),
+      }),
+    },
+    '60sn sinematik fragman render başlatma',
+    signal
+  );
+  if (!result.ok) {
+    throw new Error(result.errorMessage);
+  }
+  return result.data;
+}
+
+export async function fetchTrailerRenderStatusApi(
+  projectSlug: string,
+  signal?: AbortSignal
+): Promise<TrailerRenderStatusResponse> {
+  const cleanSlug = String(projectSlug || '').trim();
+  const result = await runSingleFetch<TrailerRenderStatusResponse>(
+    `/api/projects/${encodeURIComponent(cleanSlug)}/trailer/render-status`,
+    { method: 'GET', cache: 'no-store' },
+    'Fragman render durumu okuma',
     signal
   );
   if (!result.ok) {

@@ -1589,6 +1589,7 @@ export interface ArchiveListStats {
   problematic: number;
   lowRes: number;
   non169: number;
+  non16By9Count?: number;
   duplicates: number;
   extraDuplicates?: number;
   duplicateGroups?: number;
@@ -1688,3 +1689,100 @@ export interface ArchiveExportApprovedResult {
   summaryTr: string;
 }
 
+export interface ArchiveCopyPackResult {
+  ok: boolean;
+  copyOnly: true;
+  copiedCount: number;
+  skippedCount: number;
+  targetFolderName: string;
+  targetFolderRelPath: string;
+  targetFolderAbsPath: string;
+  manifestRelPath: string;
+  manifestAbsPath: string;
+  copiedItems: Array<{
+    id: string;
+    sourceRelPath: string;
+    sourceFilename: string;
+    copiedRelPath: string;
+    copiedFilename: string;
+    width: number;
+    height: number;
+    aspectRatio: number | null;
+    category: string;
+    titleTr: string;
+  }>;
+  summaryTr: string;
+}
+
+// ---------------------------------------------------------------------------
+// v5.2.10: Post-Project 60-Second Cinematic Trailer Generator
+// ---------------------------------------------------------------------------
+export type TrailerActNumber = 1 | 2 | 3 | 4;
+export type TrailerItemKind = 'clip' | 'title_card' | 'cta_end';
+
+export interface TrailerPlanItem {
+  id: string;
+  act: TrailerActNumber;
+  actLabel: string;
+  kind: TrailerItemKind;
+  durationSec: number;
+  sceneIndex?: number;
+  sceneOrderNumber?: number;
+  sceneTitle?: string;
+  mediaType?: string;
+  mediaPath?: string;
+  cameraMotion?: string;
+  useAudio?: boolean;
+  audioStartSec?: number;
+  audioEndSec?: number;
+  wordAligned?: boolean;
+  hookLineTr?: string;
+  kicker?: string;
+  headline?: string;
+  subline?: string;
+  accentTone?: 'gold' | 'red';
+}
+
+export interface TrailerPlan {
+  schemaVersion: '1.0';
+  generatedAt: string;
+  projectSlug: string;
+  projectTitle: string;
+  modelUsed: string;
+  usedLlm: boolean;
+  totalDurationSec: number;
+  actSummary: Array<{
+    act: TrailerActNumber;
+    label: string;
+    durationSec: number;
+    itemCount: number;
+  }>;
+  audioPath: string | null;
+  bgmPath: string | null;
+  bgmDuckDb: number;
+  channelName: string | null;
+  logoPath: string | null;
+  ctaTemplateVersion: 'v5.2.6-posfix';
+  ctaLabelTr: string;
+  items: TrailerPlanItem[];
+}
+
+export interface TrailerRenderJobStatus {
+  projectSlug: string;
+  status: 'idle' | 'running' | 'done' | 'error';
+  startedAt: string | null;
+  finishedAt: string | null;
+  progressPct: number;
+  phase: number | null;
+  phaseLabel: string | null;
+  etaSec: number | null;
+  lastLogAt: number | null;
+  currentStage: string;
+  logs: string[];
+  outputFile: string | null;
+  outputPath: string | null;
+  outputSizeBytes: number | null;
+  videoUrl: string | null;
+  error: string | null;
+  exitCode: number | null;
+}

@@ -221,6 +221,7 @@ import {
   deduplicateArchiveItems,
   deleteArchiveItems,
   exportApprovedProjectMediaToArchive,
+  exportArchiveItemsCopyPack,
   listArchiveItems,
   renameArchiveItem,
   resolveArchiveItemFileById,
@@ -298,6 +299,13 @@ import {
   type MusicDirectorEraAnchorInput,
   type MusicDirectorLlmInvoker,
 } from './server/musicDirector.ts';
+import {
+  generateTrailerPlan,
+  readProjectTrailerPlan,
+  saveProjectTrailerPlan,
+  type TrailerPlan,
+  type TrailerPlannerLlmInvoker,
+} from './server/services/trailerPlanner.ts';
 
 export {
   ANNOTATED_PHOTO_GROUNDING_SCHEMA,
@@ -399,6 +407,7 @@ const BRAND_STORE_CTX: BrandStoreContext = {
   globalBrandConfigFile: BRAND_CONFIG_FILE,
 };
 const RENDER_V2_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_v2.py');
+const RENDER_TRAILER_SCRIPT = path.resolve(WORKSPACE_ROOT, 'render-engine', 'render_trailer.py');
 const DOCS_DIR = path.resolve(WORKSPACE_ROOT, 'docs');
 const USER_GUIDE_HTML_FILE = path.resolve(DOCS_DIR, 'BELGESEL_STUDYOSU_KULLANIM_KILAVUZU.html');
 const PEXELS_BROWSER_SCRIPT = path.resolve(__dirname, 'scripts', 'pexels_browser.py');
@@ -6094,6 +6103,9 @@ export async function callOpenAiCompatibleChat(params: {
   };
 }
 
+export const HYDROGEN_FAST_FAILOVER_SHORT_MS = 55_000;
+export const HYDROGEN_FAST_FAILOVER_LONG_MS = 110_000;
+
 interface GeminiFailoverCallParams {
   keyPool: string[];
   requestedModel?: string;
@@ -6106,6 +6118,7 @@ interface GeminiFailoverCallParams {
   llmConfig?: ResolvedLlmRequestConfig;
   allowFlashFallback?: boolean;
   geminiTimeoutMs?: number;
+  hydrogenFastFailoverMs?: number;
   customTimeoutMs?: number;
   customMaxTokens?: number;
   skipPrimaryGemini?: boolean;
@@ -6117,6 +6130,7 @@ interface GeminiFailoverCallParams {
       model: string;
       contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
       config?: Parameters<GoogleGenAI['models']['generateContent']>[0]['config'];
+      signal?: AbortSignal;
     }) => Promise<Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>>;
     callCustomChat?: typeof callOpenAiCompatibleChat;
   };
@@ -6236,6 +6250,7 @@ export async function generateContentWithKeyAndModelFailover(
     keyStartOffset,
     llmConfig,
     geminiTimeoutMs,
+    hydrogenFastFailoverMs,
     customTimeoutMs,
     customMaxTokens,
     skipPrimaryGemini = false,
@@ -6562,6 +6577,39 @@ export async function generateContentWithKeyAndModelFailover(
 
     let primaryRetryableFailures = 0;
 
+    // v5.2.10: Smart fast timeout ONLY when `gemini-4-hydrogen` is active AND `gemini-3.8-flash`
+    // failover is allowed (`allowFlashFallback !== false`). If `allowFlashFallback === false`,
+    // this fast Flash transition NEVER triggers.
+    const nextGeminiModelForAttempt = hasNextGeminiModel ? modelChain[mIdx + 1] : '';
+    const canUseHydrogenFastFailover =
+      currentModel === 'gemini-4-hydrogen' &&
+      allowFlashFallback &&
+      hasNextGeminiModel &&
+      isFlashModelName(nextGeminiModelForAttempt);
+    const resolvedFastFailoverMs = canUseHydrogenFastFailover
+      ? typeof hydrogenFastFailoverMs === 'number' &&
+        Number.isFinite(hydrogenFastFailoverMs) &&
+        hydrogenFastFailoverMs > 0
+        ? Math.round(hydrogenFastFailoverMs)
+        : HYDROGEN_FAST_FAILOVER_SHORT_MS
+      : undefined;
+    const explicitGeminiTimeoutMs =
+      typeof geminiTimeoutMs === 'number' &&
+      Number.isFinite(geminiTimeoutMs) &&
+      geminiTimeoutMs > 0
+        ? Math.round(geminiTimeoutMs)
+        : undefined;
+    const effectiveAttemptTimeoutMs =
+      typeof resolvedFastFailoverMs === 'number' && typeof explicitGeminiTimeoutMs === 'number'
+        ? Math.min(explicitGeminiTimeoutMs, resolvedFastFailoverMs)
+        : typeof resolvedFastFailoverMs === 'number'
+          ? resolvedFastFailoverMs
+          : explicitGeminiTimeoutMs;
+    const isFastHydrogenTimeoutActive =
+      canUseHydrogenFastFailover &&
+      typeof resolvedFastFailoverMs === 'number' &&
+      effectiveAttemptTimeoutMs === resolvedFastFailoverMs;
+
     for (let kStep = 0; kStep < keysToTry.length; kStep++) {
       if (signal?.aborted) {
         throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
@@ -6575,20 +6623,22 @@ export async function generateContentWithKeyAndModelFailover(
 
       try {
         const callGemini = async () => {
-          if (_testHooks?.generateGeminiContent) {
-            return await _testHooks.generateGeminiContent({
-              apiKey,
-              model: currentModel,
-              contents,
-              ...(config ? { config } : {}),
-            });
-          }
-          const ai = createGenAIClient(apiKey);
           const hasPerCallTimeout =
-            typeof geminiTimeoutMs === 'number' &&
-            Number.isFinite(geminiTimeoutMs) &&
-            geminiTimeoutMs > 0;
+            typeof effectiveAttemptTimeoutMs === 'number' &&
+            Number.isFinite(effectiveAttemptTimeoutMs) &&
+            effectiveAttemptTimeoutMs > 0;
+
           if (!hasPerCallTimeout) {
+            if (_testHooks?.generateGeminiContent) {
+              return await _testHooks.generateGeminiContent({
+                apiKey,
+                model: currentModel,
+                contents,
+                ...(config ? { config } : {}),
+                ...(signal ? { signal } : {}),
+              });
+            }
+            const ai = createGenAIClient(apiKey);
             const effectiveConfig = signal
               ? ({ ...(config || {}), abortSignal: signal } as typeof config)
               : config;
@@ -6609,17 +6659,25 @@ export async function generateContentWithKeyAndModelFailover(
               signal.addEventListener('abort', onParentAbort, { once: true });
             }
           }
+
+          const timeoutSecDisplay = Math.max(1, Math.round(effectiveAttemptTimeoutMs! / 1000));
+          const makeTimeoutErr = () => {
+            const timeoutErr = new Error(
+              `${currentModel} isteği ${timeoutSecDisplay}sn içinde yanıt vermedi (timeout)`
+            ) as Error & { isHydrogenFastTimeout?: boolean };
+            if (isFastHydrogenTimeoutActive) {
+              timeoutErr.isHydrogenFastTimeout = true;
+            }
+            return timeoutErr;
+          };
+
           let timerId: ReturnType<typeof setTimeout> | null = null;
           const timeoutPromise = new Promise<never>((_, reject) => {
             timerId = setTimeout(() => {
               timedOut = true;
               attemptCtrl.abort();
-              reject(
-                new Error(
-                  `${currentModel} isteği ${Math.round(geminiTimeoutMs / 1000)}sn içinde yanıt vermedi (timeout)`
-                )
-              );
-            }, geminiTimeoutMs);
+              reject(makeTimeoutErr());
+            }, effectiveAttemptTimeoutMs);
           });
 
           const effectiveConfig = {
@@ -6627,20 +6685,29 @@ export async function generateContentWithKeyAndModelFailover(
             abortSignal: attemptCtrl.signal,
           } as typeof config;
 
-          try {
-            return await Promise.race([
-              ai.models.generateContent({
+          const runUnderlyingCall = () => {
+            if (_testHooks?.generateGeminiContent) {
+              return _testHooks.generateGeminiContent({
+                apiKey,
                 model: currentModel,
                 contents,
-                config: effectiveConfig,
-              }),
-              timeoutPromise,
-            ]);
+                ...(config ? { config } : {}),
+                signal: attemptCtrl.signal,
+              });
+            }
+            const ai = createGenAIClient(apiKey);
+            return ai.models.generateContent({
+              model: currentModel,
+              contents,
+              config: effectiveConfig,
+            });
+          };
+
+          try {
+            return await Promise.race([runUnderlyingCall(), timeoutPromise]);
           } catch (innerErr) {
             if (timedOut && !signal?.aborted) {
-              throw new Error(
-                `${currentModel} isteği ${Math.round(geminiTimeoutMs / 1000)}sn içinde yanıt vermedi (timeout)`
-              );
+              throw makeTimeoutErr();
             }
             throw innerErr;
           } finally {
@@ -6683,6 +6750,30 @@ export async function generateContentWithKeyAndModelFailover(
           throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
         }
         lastErr = err;
+        const isHydrogenFastTimeout = Boolean(
+          (err as { isHydrogenFastTimeout?: boolean } | null)?.isHydrogenFastTimeout
+        );
+        if (isHydrogenFastTimeout && canUseHydrogenFastFailover) {
+          hadRetryableOrBusyFailure = true;
+          const timeoutSecDisplay = Math.max(
+            1,
+            Math.round((resolvedFastFailoverMs || HYDROGEN_FAST_FAILOVER_SHORT_MS) / 1000)
+          );
+          fallbackFrom = fallbackFrom || currentModel;
+          fallbackReason = `${currentModel} ${timeoutSecDisplay}sn hızlı timeout`;
+          const fastFailMsg = `[LLM] gemini-4-hydrogen ${timeoutSecDisplay}sn yanıt vermedi (hızlı timeout) → ${nextGeminiModelForAttempt} yedeğine geçiliyor`;
+          console.warn(fastFailMsg);
+          studioLogger.llm(label, fastFailMsg, {
+            context: {
+              provider: 'gemini',
+              model: nextGeminiModelForAttempt,
+              fallbackFrom,
+              fallbackReason,
+            },
+          });
+          break;
+        }
+
         const parsed = parseErrorStatus(err);
         const rawErrMsg = err instanceof Error ? err.message : String(err || '');
         const isInvalidKey =
@@ -6720,6 +6811,7 @@ export async function generateContentWithKeyAndModelFailover(
           parsed.upstreamStatus === 504 ||
           parsed.code === 'UNAVAILABLE';
         const isNetworkError =
+          isHydrogenFastTimeout ||
           /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|ECONNREFUSED|socket|timeout|network/i.test(
             rawErrMsg
           );
@@ -18197,6 +18289,7 @@ ${isHybridMode
           label: attempt > 1 ? `${logLabel}:json-retry` : logLabel,
           prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
           llmConfig,
+          hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_LONG_MS,
           config: {
             systemInstruction,
             responseMimeType: 'application/json',
@@ -18380,6 +18473,7 @@ ${subTranscript}`;
             label: `${logLabel}:mega-replan`,
             prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
             llmConfig,
+            hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_LONG_MS,
             config: {
               systemInstruction,
               responseMimeType: 'application/json',
@@ -18470,6 +18564,7 @@ ${subTranscript}`;
               label: `${logLabel}:split`,
               prioritizeFirstKey: Boolean(req.header('x-gemini-api-key')?.trim()),
               llmConfig,
+              hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_LONG_MS,
               config: {
                 systemInstruction,
                 responseMimeType: 'application/json',
@@ -21931,6 +22026,29 @@ KURALLAR:
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Arşiv duble temizliği başarısız oldu.';
       console.error('[POST /api/archive/items/deduplicate] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // v5.2.10 — Copy-only Nano Banana 16:9 pack export for non_16_9 archive media (never moves/deletes originals)
+  app.post('/api/archive/items/export-non-16-9-pack', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as { ids?: unknown; onlyImages?: unknown };
+      const ids = Array.isArray(body.ids)
+        ? body.ids
+            .map((v) => String(v || '').trim())
+            .filter((v) => v.length > 0 && !v.includes('..') && !v.includes('/') && !v.includes('\\') && !v.includes('\0'))
+        : undefined;
+      const result = await exportArchiveItemsCopyPack({
+        mediaLibraryRoot: ARCHIVE_ROOT_DIR,
+        localLibraryJsonPath: LOCAL_LIBRARY_JSON,
+        ...(ids && ids.length > 0 ? { ids } : {}),
+        ...(typeof body.onlyImages === 'boolean' ? { onlyImages: body.onlyImages } : {}),
+      });
+      res.json(result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Nano Banana 16:9 kopya paketi hazırlanamadı.';
+      console.error('[POST /api/archive/items/export-non-16-9-pack] error:', msg);
       res.status(500).json({ error: msg });
     }
   });
@@ -29607,6 +29725,501 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     }
   });
 
+  // =========================================================================
+  // v5.2.10 — Post-Project 60-Second Cinematic Trailer Planner & Renderer
+  // Strictly isolated: NEVER modifies timeline.json or belgesel_1080p.mp4!
+  // =========================================================================
+  interface TrailerRenderJobState {
+    projectSlug: string;
+    status: 'idle' | 'running' | 'done' | 'error';
+    startedAt: string | null;
+    finishedAt: string | null;
+    progressPct: number;
+    phase: number | null;
+    phaseLabel: string | null;
+    etaSec: number | null;
+    lastLogAt: number | null;
+    currentStage: string;
+    logs: string[];
+    outputFile: string | null;
+    outputPath: string | null;
+    outputSizeBytes: number | null;
+    videoUrl: string | null;
+    error: string | null;
+    exitCode: number | null;
+  }
+
+  const trailerRenderJobs = new Map<string, TrailerRenderJobState>();
+  const trailerRenderProcesses = new Map<string, ChildProcess>();
+
+  async function findExistingTrailerOutput(projectDir: string): Promise<{
+    outputFile: string;
+    outputPath: string;
+    outputSizeBytes: number;
+  } | null> {
+    const outAbs = path.join(projectDir, 'output', 'trailer_60s_1080p.mp4');
+    try {
+      const st = await fsp.stat(outAbs);
+      if (st.isFile() && st.size > 10_000) {
+        return {
+          outputFile: 'trailer_60s_1080p.mp4',
+          outputPath: 'output/trailer_60s_1080p.mp4',
+          outputSizeBytes: st.size,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  app.get('/api/projects/:slug/trailer/plan', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı (${rawSlug}).` });
+        return;
+      }
+      const existingPlan = await readProjectTrailerPlan(projectDir);
+      res.json({
+        ok: true,
+        exists: Boolean(existingPlan),
+        plan: existingPlan,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman planı okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/trailer/plan', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı (${rawSlug}).` });
+        return;
+      }
+
+      const body = (req.body || {}) as { useLlm?: unknown; targetDurationSec?: unknown };
+      const useLlm = body.useLlm !== false;
+
+      const keyPool = resolveGeminiKeyPool(req);
+      const reqCfg = resolveLlmConfigFromRequest(req);
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // non-fatal
+      }
+
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
+      const llmConfig: ResolvedLlmRequestConfig = {
+        ...reqCfg,
+        allowFlashFallback: effectiveAllowFlash,
+      };
+
+      const abortController = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) abortController.abort();
+      });
+
+      const llmInvoker: TrailerPlannerLlmInvoker | undefined =
+        useLlm && hasActiveLlmBackend(keyPool, llmConfig)
+          ? async ({ systemInstruction, prompt, label, signal }) => {
+              const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
+                keyPool,
+                requestedModel: requestedPrimaryModel,
+                contents: prompt as never,
+                label,
+                llmConfig,
+                allowFlashFallback: effectiveAllowFlash,
+                hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_SHORT_MS,
+                retryWaitRangeMs: [1000, 2000],
+                signal,
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                },
+              });
+              return { text: response.text ?? '', modelUsed };
+            }
+          : undefined;
+
+      const plan = await generateTrailerPlan({
+        projectSlug: rawSlug,
+        projectDir,
+        projectsRootDir: PROJECTS_ROOT,
+        brandContext: BRAND_STORE_CTX,
+        llmInvoker,
+        targetDurationSec:
+          typeof body.targetDurationSec === 'number' && Number.isFinite(body.targetDurationSec)
+            ? body.targetDurationSec
+            : undefined,
+        signal: abortController.signal,
+      });
+
+      res.json({
+        ok: true,
+        exists: true,
+        plan,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman planı oluşturulamadı.';
+      console.error('[POST /api/projects/:slug/trailer/plan] error:', msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put('/api/projects/:slug/trailer/plan', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı (${rawSlug}).` });
+        return;
+      }
+      const body = (req.body || {}) as { plan?: TrailerPlan };
+      if (!body.plan || !Array.isArray(body.plan.items)) {
+        res.status(400).json({ error: 'Geçersiz fragman planı gövdesi.' });
+        return;
+      }
+      const saved = await saveProjectTrailerPlan(projectDir, body.plan);
+      res.json({
+        ok: true,
+        exists: true,
+        plan: saved,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman planı kaydedilemedi.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/projects/:slug/trailer/render', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir || !fs.existsSync(projectDir)) {
+        res.status(404).json({ error: `Proje klasörü bulunamadı (${rawSlug}).` });
+        return;
+      }
+
+      const existingProc = trailerRenderProcesses.get(rawSlug);
+      const existingJob = trailerRenderJobs.get(rawSlug);
+      if (existingProc || existingJob?.status === 'running') {
+        res.status(409).json({
+          error: 'Bu proje için trailer render işlemi zaten devam ediyor.',
+          job: existingJob,
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as { plan?: TrailerPlan; videoEncoderMode?: unknown; cpu?: unknown };
+      let planPath = path.join(projectDir, 'trailer_plan.json');
+      if (body.plan && Array.isArray(body.plan.items)) {
+        await saveProjectTrailerPlan(projectDir, body.plan);
+      } else if (!fs.existsSync(planPath)) {
+        await generateTrailerPlan({
+          projectSlug: rawSlug,
+          projectDir,
+          projectsRootDir: PROJECTS_ROOT,
+          brandContext: BRAND_STORE_CTX,
+        });
+      }
+
+      try {
+        await fsp.access(RENDER_TRAILER_SCRIPT);
+      } catch {
+        res.status(500).json({ error: `Trailer render motoru bulunamadı: ${RENDER_TRAILER_SCRIPT}` });
+        return;
+      }
+
+      const pyArgs: string[] = ['--plan', planPath];
+      const forceCpu =
+        body.cpu === true || String(body.videoEncoderMode || '').trim().toLowerCase() === 'cpu';
+      if (forceCpu) pyArgs.push('--cpu');
+
+      const nowMs = Date.now();
+      const job: TrailerRenderJobState = {
+        projectSlug: rawSlug,
+        status: 'running',
+        startedAt: new Date(nowMs).toISOString(),
+        finishedAt: null,
+        progressPct: 2,
+        phase: 1,
+        phaseLabel: 'Faz 1/3 — Fragman hazırlanıyor',
+        etaSec: null,
+        lastLogAt: nowMs,
+        currentStage: '60 sn Fragman render motoru başlatılıyor...',
+        logs: ['Trailer motoru (render_trailer.py) başlatılıyor...'],
+        outputFile: null,
+        outputPath: null,
+        outputSizeBytes: null,
+        videoUrl: null,
+        error: null,
+        exitCode: null,
+      };
+      trailerRenderJobs.set(rawSlug, job);
+
+      const appendTrailerLog = (rawLine: string) => {
+        const line = rawLine.replace(/\r/g, '').trimEnd();
+        if (!line.trim()) return;
+        job.lastLogAt = Date.now();
+        job.logs.push(line);
+        if (job.logs.length > 40) job.logs = job.logs.slice(-40);
+        const structured = parseRenderProgressLine(line);
+        if (structured) {
+          job.phase = structured.phase;
+          job.phaseLabel = structured.label || `Faz ${structured.phase}/3`;
+          job.currentStage = structured.label || job.currentStage;
+          job.progressPct = Math.max(job.progressPct, Math.min(100, structured.pct));
+          job.etaSec = structured.etaSec;
+        }
+      };
+
+      const candidates: Array<{ cmd: string; fullArgs: string[] }> =
+        process.platform === 'win32'
+          ? [
+              { cmd: 'python', fullArgs: [RENDER_TRAILER_SCRIPT, ...pyArgs] },
+              { cmd: 'py', fullArgs: ['-3', RENDER_TRAILER_SCRIPT, ...pyArgs] },
+            ]
+          : [
+              { cmd: 'python3', fullArgs: [RENDER_TRAILER_SCRIPT, ...pyArgs] },
+              { cmd: 'python', fullArgs: [RENDER_TRAILER_SCRIPT, ...pyArgs] },
+            ];
+
+      const launchTrailerCandidate = (idx: number) => {
+        const { cmd, fullArgs } = candidates[idx];
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        let child: ChildProcess;
+        try {
+          child = spawn(cmd, fullArgs, {
+            cwd: projectDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+              ...process.env,
+              PYTHONIOENCODING: 'utf-8',
+              PYTHONUTF8: '1',
+              PYTHONUNBUFFERED: '1',
+            },
+            windowsHide: true,
+          });
+        } catch (spawnErr) {
+          if (idx + 1 < candidates.length) {
+            launchTrailerCandidate(idx + 1);
+            return;
+          }
+          job.status = 'error';
+          job.finishedAt = new Date().toISOString();
+          job.error = spawnErr instanceof Error ? spawnErr.message : 'Python süreci başlatılamadı.';
+          return;
+        }
+
+        trailerRenderProcesses.set(rawSlug, child);
+
+        const feed = (chunk: Buffer, isErr: boolean) => {
+          const text = chunk.toString('utf-8');
+          if (isErr) {
+            stderrBuf += text;
+            const lines = stderrBuf.split('\n');
+            stderrBuf = lines.pop() || '';
+            lines.forEach(appendTrailerLog);
+          } else {
+            stdoutBuf += text;
+            const lines = stdoutBuf.split('\n');
+            stdoutBuf = lines.pop() || '';
+            lines.forEach(appendTrailerLog);
+          }
+        };
+
+        child.stdout?.on('data', (c: Buffer) => feed(c, false));
+        child.stderr?.on('data', (c: Buffer) => feed(c, true));
+
+        child.on('error', (err: NodeJS.ErrnoException) => {
+          if (trailerRenderProcesses.get(rawSlug) === child) {
+            trailerRenderProcesses.delete(rawSlug);
+          }
+          if (err?.code === 'ENOENT' && idx + 1 < candidates.length) {
+            launchTrailerCandidate(idx + 1);
+            return;
+          }
+          job.status = 'error';
+          job.finishedAt = new Date().toISOString();
+          job.error = `Trailer Python çalıştırılamadı: ${err.message}`;
+        });
+
+        child.on('close', (code) => {
+          if (trailerRenderProcesses.get(rawSlug) === child) {
+            trailerRenderProcesses.delete(rawSlug);
+          }
+          if (stdoutBuf.trim()) appendTrailerLog(stdoutBuf);
+          if (stderrBuf.trim()) appendTrailerLog(stderrBuf);
+          job.exitCode = typeof code === 'number' ? code : 1;
+          job.finishedAt = new Date().toISOString();
+
+          if (job.exitCode === 0) {
+            void findExistingTrailerOutput(projectDir).then((found) => {
+              if (found) {
+                job.outputFile = found.outputFile;
+                job.outputPath = found.outputPath;
+                job.outputSizeBytes = found.outputSizeBytes;
+                job.videoUrl = `/api/projects/${encodeURIComponent(rawSlug)}/trailer/video?t=${Date.now()}`;
+              }
+              job.progressPct = 100;
+              job.currentStage = '60 sn Sinematik Fragman hazır!';
+              job.status = 'done';
+            });
+          } else {
+            const lastErrLine =
+              [...job.logs].reverse().find((l) => /HATA|Error|Traceback/i.test(l)) ||
+              job.logs[job.logs.length - 1] ||
+              `render_trailer.py hata kodu ile çıktı (${job.exitCode}).`;
+            job.error = lastErrLine;
+            job.currentStage = 'Trailer render hata ile durdu';
+            job.status = 'error';
+          }
+        });
+      };
+
+      launchTrailerCandidate(0);
+      res.status(202).json({ ok: true, started: true, job });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Trailer render başlatılamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/trailer/render-status', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      const existingJob = trailerRenderJobs.get(rawSlug);
+      if (existingJob) {
+        res.json({ ok: true, job: existingJob });
+        return;
+      }
+      const found = projectDir ? await findExistingTrailerOutput(projectDir) : null;
+      res.json({
+        ok: true,
+        job: {
+          projectSlug: rawSlug,
+          status: found ? 'done' : 'idle',
+          startedAt: null,
+          finishedAt: null,
+          progressPct: found ? 100 : 0,
+          phase: found ? 3 : null,
+          phaseLabel: found ? 'Tamamlandı' : null,
+          etaSec: found ? 0 : null,
+          lastLogAt: null,
+          currentStage: found ? 'Önceki fragman çıktısı hazır' : 'Bekliyor',
+          logs: [],
+          outputFile: found?.outputFile || null,
+          outputPath: found?.outputPath || null,
+          outputSizeBytes: found?.outputSizeBytes || null,
+          videoUrl: found
+            ? `/api/projects/${encodeURIComponent(rawSlug)}/trailer/video?t=${Date.now()}`
+            : null,
+          error: null,
+          exitCode: null,
+        } satisfies TrailerRenderJobState,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Trailer render durumu alınamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/projects/:slug/trailer/video', async (req: Request, res: Response) => {
+    try {
+      const rawSlug = String(req.params.slug || '').trim();
+      if (!isValidProjectSlug(rawSlug)) {
+        res.status(400).json({ error: 'Geçersiz proje slug değeri.' });
+        return;
+      }
+      const projectDir = resolveSafePathWithin(PROJECTS_ROOT, rawSlug);
+      if (!projectDir) {
+        res.status(403).json({ error: 'Güvenli olmayan proje klasör yolu.' });
+        return;
+      }
+      const mp4Path = resolveSafePathWithin(projectDir, 'output/trailer_60s_1080p.mp4');
+      if (!mp4Path || !fs.existsSync(mp4Path)) {
+        res.status(404).json({ error: 'Fragman videosu henüz üretilmemiş.' });
+        return;
+      }
+
+      const st = await fsp.stat(mp4Path);
+      const fileSize = st.size;
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Accept-Ranges', 'bytes');
+      if (req.query.download === '1' || req.query.download === 'true') {
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${rawSlug}_trailer_60s_1080p.mp4"`
+        );
+      }
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, '').split('-');
+        let start = startStr ? parseInt(startStr, 10) : 0;
+        let end = endStr ? parseInt(endStr, 10) : fileSize - 1;
+        if (!startStr && endStr) {
+          const suffixLen = parseInt(endStr, 10);
+          start = Math.max(0, fileSize - suffixLen);
+          end = fileSize - 1;
+        }
+        if (Number.isNaN(start) || Number.isNaN(end) || start >= fileSize || end < start) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        end = Math.min(end, fileSize - 1);
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        fs.createReadStream(mp4Path, { start, end }).pipe(res);
+        return;
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(fileSize));
+      fs.createReadStream(mp4Path).pipe(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman videosu okunamadı.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
   app.get('/api/render/active', async (req: Request, res: Response) => {
     try {
       let activeJob: FinalRenderJobState | null = null;
@@ -31148,6 +31761,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           llmConfig: strictLlmConfig,
           allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? SCRIPT_HYDROGEN_TIMEOUT_MS,
+          hydrogenFastFailoverMs: HYDROGEN_FAST_FAILOVER_LONG_MS,
           customTimeoutMs: colabTimeoutMs ?? SCRIPT_COLAB_TIMEOUT_MS,
           customMaxTokens: maxTokens,
           retryWaitRangeMs: [1500, 2500],

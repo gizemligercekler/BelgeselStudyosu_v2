@@ -193,6 +193,7 @@ export interface ArchiveListStats {
   problematic: number;
   lowRes: number;
   non169: number;
+  non16By9Count: number;
   duplicates: number;
   extraDuplicates: number;
   duplicateGroups: number;
@@ -203,7 +204,7 @@ export interface ArchiveListStats {
 
 export interface ArchiveListFilters {
   kind?: 'all' | 'image' | 'video' | string;
-  quality?: 'all' | 'problematic' | 'duplicate' | 'bad_name' | 'ok' | 'untagged' | string;
+  quality?: 'all' | 'problematic' | 'non_16_9' | 'duplicate' | 'bad_name' | 'ok' | 'untagged' | string;
   category?: string;
   era?: string;
   search?: string;
@@ -277,9 +278,43 @@ export interface ArchiveDeduplicateResult {
   summaryTr: string;
 }
 
+export interface ArchiveCopyPackResult {
+  ok: boolean;
+  copyOnly: true;
+  copiedCount: number;
+  skippedCount: number;
+  targetFolderName: string;
+  targetFolderRelPath: string;
+  targetFolderAbsPath: string;
+  manifestRelPath: string;
+  manifestAbsPath: string;
+  copiedItems: Array<{
+    id: string;
+    sourceRelPath: string;
+    sourceFilename: string;
+    copiedRelPath: string;
+    copiedFilename: string;
+    width: number;
+    height: number;
+    aspectRatio: number | null;
+    category: string;
+    titleTr: string;
+  }>;
+  summaryTr: string;
+}
+
+export const NANO_BANANA_PACK_DIR_NAME = '_nano_banana_16_9_paket';
+
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.webm', '.m4v', '.mkv']);
-const SKIP_DIR_NAMES = new Set(['.git', 'node_modules', '_trash', '__pycache__', '.cache']);
+const SKIP_DIR_NAMES = new Set([
+  '.git',
+  'node_modules',
+  '_trash',
+  '__pycache__',
+  '.cache',
+  NANO_BANANA_PACK_DIR_NAME,
+]);
 const UNTAGGED_CATEGORIES = new Set(['', 'genel', 'uncategorized', '_bekleyen', 'bekleyen', 'other', 'diger']);
 const OFFICIAL_CLOSED_CATEGORY_IDS = new Set(APPROVED_ARCHIVE_CATEGORIES_TR.map((c) => c.id.toLowerCase()));
 const PENDING_INTAKE_OR_UNTAGGED_FOLDERS = new Set([
@@ -723,6 +758,7 @@ export async function listArchiveItems(options: {
 
   managedItems.sort((a, b) => b.mtimeMs - a.mtimeMs || a.filename.localeCompare(b.filename));
 
+  const non169Count = managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length;
   const stats: ArchiveListStats = {
     total: managedItems.length,
     images: managedItems.filter((i) => i.mediaKind === 'image').length,
@@ -730,7 +766,8 @@ export async function listArchiveItems(options: {
     ok: managedItems.filter((i) => i.qualityFlags.includes('ok')).length,
     problematic: managedItems.filter((i) => i.hasProblem).length,
     lowRes: managedItems.filter((i) => i.qualityFlags.includes('low_res')).length,
-    non169: managedItems.filter((i) => i.qualityFlags.includes('non_16_9')).length,
+    non169: non169Count,
+    non16By9Count: non169Count,
     duplicates: managedItems.filter((i) => i.isDuplicate).length,
     extraDuplicates,
     duplicateGroups,
@@ -750,6 +787,8 @@ export async function listArchiveItems(options: {
     const quality = String(filters.quality || '').trim().toLowerCase();
     if (quality === 'problematic') {
       filteredItems = filteredItems.filter((it) => it.hasProblem);
+    } else if (quality === 'non_16_9') {
+      filteredItems = filteredItems.filter((it) => it.qualityFlags.includes('non_16_9'));
     } else if (quality === 'duplicate') {
       filteredItems = filteredItems.filter((it) => it.isDuplicate);
     } else if (quality === 'bad_name') {
@@ -1762,3 +1801,135 @@ export async function exportApprovedProjectMediaToArchive(params: {
     summaryTr,
   };
 }
+
+/**
+ * Copy-only exporter for `non_16_9` (or explicitly selected) archive media items
+ * into `media-library/_nano_banana_16_9_paket/` for Nano Banana 16:9 outpainting.
+ * NEVER moves, renames, or deletes any original archive file!
+ */
+export async function exportArchiveItemsCopyPack(options: {
+  mediaLibraryRoot: string;
+  localLibraryJsonPath: string;
+  ids?: string[];
+  onlyImages?: boolean;
+}): Promise<ArchiveCopyPackResult> {
+  const archiveReal = getRealRoot(options.mediaLibraryRoot);
+  await fsp.mkdir(archiveReal, { recursive: true });
+
+  const targetDirAbs = path.join(archiveReal, NANO_BANANA_PACK_DIR_NAME);
+  const targetDirCheck = resolveStrictlyInsideMediaLibrary(archiveReal, targetDirAbs);
+  if (!targetDirCheck.safe) {
+    throw new Error(`Güvenli paket klasörü çözümlenemedi: ${targetDirCheck.reason}`);
+  }
+  await fsp.mkdir(targetDirCheck.absPath, { recursive: true });
+
+  const cleanIds = Array.isArray(options.ids)
+    ? options.ids.map((v) => String(v || '').trim()).filter(Boolean)
+    : [];
+
+  const listed = await listArchiveItems({
+    mediaLibraryRoot: archiveReal,
+    localLibraryJsonPath: options.localLibraryJsonPath,
+    filters: cleanIds.length > 0 ? undefined : { quality: 'non_16_9' },
+  });
+
+  const requestedSet = cleanIds.length > 0 ? new Set(cleanIds) : null;
+  let candidates = requestedSet
+    ? listed.items.filter((it) => requestedSet.has(it.id))
+    : listed.items;
+
+  if (options.onlyImages) {
+    candidates = candidates.filter((it) => it.mediaKind === 'image');
+  }
+
+  const copiedItems: ArchiveCopyPackResult['copiedItems'] = [];
+  let skippedCount = 0;
+
+  for (const item of candidates) {
+    const srcCheck = resolveStrictlyInsideMediaLibrary(archiveReal, item.relPath);
+    if (!srcCheck.safe || !fs.existsSync(srcCheck.absPath)) {
+      skippedCount += 1;
+      continue;
+    }
+
+    const ext = path.extname(item.filename) || path.extname(srcCheck.absPath) || '.png';
+    const rawBase = path.basename(item.filename, ext);
+    const catPrefix = sanitizeAsciiSlug(item.category || 'genel', 24);
+    const fileSlug = sanitizeAsciiSlug(rawBase || item.titleTr || item.id, 64);
+    const baseName = `${catPrefix}_${fileSlug}`;
+
+    let destFilename = `${baseName}${ext.toLowerCase()}`;
+    let destAbs = path.join(targetDirCheck.absPath, destFilename);
+    let collisionIdx = 1;
+    while (fs.existsSync(destAbs)) {
+      const existingSha = await computeFileSha256(destAbs).catch(() => '');
+      if (existingSha && item.sha256 && existingSha === item.sha256) {
+        break;
+      }
+      collisionIdx += 1;
+      destFilename = `${baseName}_${collisionIdx}${ext.toLowerCase()}`;
+      destAbs = path.join(targetDirCheck.absPath, destFilename);
+    }
+
+    const destCheck = resolveStrictlyInsideMediaLibrary(archiveReal, destAbs);
+    if (!destCheck.safe) {
+      skippedCount += 1;
+      continue;
+    }
+
+    await fsp.copyFile(srcCheck.absPath, destCheck.absPath);
+    copiedItems.push({
+      id: item.id,
+      sourceRelPath: srcCheck.relPath,
+      sourceFilename: item.filename,
+      copiedRelPath: destCheck.relPath,
+      copiedFilename: destFilename,
+      width: item.width,
+      height: item.height,
+      aspectRatio: item.aspectRatio,
+      category: item.category,
+      titleTr: item.titleTr,
+    });
+  }
+
+  const manifestAbs = path.join(targetDirCheck.absPath, 'manifest.json');
+  const manifestCheck = resolveStrictlyInsideMediaLibrary(archiveReal, manifestAbs);
+  if (!manifestCheck.safe) {
+    throw new Error('manifest.json hedef yolu arşiv dışına taştı.');
+  }
+
+  const manifestPayload = {
+    schemaVersion: '1.0',
+    generatedAt: new Date().toISOString(),
+    copyOnly: true,
+    noteTr:
+      'Bu klasördeki dosyalar yalnızca Nano Banana 16:9 düzenlemesi için kopyalanmıştır; media-library/ içindeki orijinal dosyalara dokunulmamıştır.',
+    targetFolderName: NANO_BANANA_PACK_DIR_NAME,
+    targetFolderRelPath: targetDirCheck.relPath,
+    targetFolderAbsPath: targetDirCheck.absPath,
+    copiedCount: copiedItems.length,
+    skippedCount,
+    items: copiedItems,
+  };
+  await fsp.writeFile(manifestCheck.absPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, 'utf-8');
+
+  const summaryTr =
+    copiedItems.length > 0
+      ? `${copiedItems.length} adet 16:9 dışı medya orijinallerine dokunulmadan KOPYA olarak hazırlandı → ${targetDirCheck.absPath}`
+      : '16:9 dışı kopyalanacak uygun medya bulunamadı.';
+
+  return {
+    ok: true,
+    copyOnly: true,
+    copiedCount: copiedItems.length,
+    skippedCount,
+    targetFolderName: NANO_BANANA_PACK_DIR_NAME,
+    targetFolderRelPath: targetDirCheck.relPath,
+    targetFolderAbsPath: targetDirCheck.absPath,
+    manifestRelPath: manifestCheck.relPath,
+    manifestAbsPath: manifestCheck.absPath,
+    copiedItems,
+    summaryTr,
+  };
+}
+

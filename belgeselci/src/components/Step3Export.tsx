@@ -64,6 +64,9 @@ import {
   SubtitleSourceMode,
   SubtitleStyleConfig,
   TimelineScene,
+  TrailerPlan,
+  TrailerPlanItem,
+  TrailerRenderJobStatus,
   TranscriptSegment,
   CulturalMotifId,
   VideoEncoderMode,
@@ -123,6 +126,12 @@ import {
   fetchSelectiveSubtitles,
   saveSelectiveSubtitles,
   type SelectiveSubtitleItem,
+  fetchTrailerPlanApi,
+  generateTrailerPlanApi,
+  saveTrailerPlanApi,
+  startTrailerRenderApi,
+  fetchTrailerRenderStatusApi,
+  buildTrailerVideoUrl,
 } from '../services/editorApi';
 import { SubtitleStyleEditor } from './SubtitleStyleEditor';
 import {
@@ -293,6 +302,18 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [activeRenderSlug, setActiveRenderSlug] = useState<string>(projectSlug);
   const [openingFolderMsg, setOpeningFolderMsg] = useState<string | null>(null);
   const [audioFileObjectUrl, setAudioFileObjectUrl] = useState<string | null>(null);
+
+  // v5.2.10: Post-Project 60-Second Cinematic Trailer Generator states
+  const [trailerPlan, setTrailerPlan] = useState<TrailerPlan | null>(null);
+  const [isGeneratingTrailerPlan, setIsGeneratingTrailerPlan] = useState(false);
+  const [isSavingTrailerPlan, setIsSavingTrailerPlan] = useState(false);
+  const [trailerPlanError, setTrailerPlanError] = useState<string | null>(null);
+  const [trailerJob, setTrailerJob] = useState<TrailerRenderJobStatus | null>(null);
+  const [isStartingTrailerRender, setIsStartingTrailerRender] = useState(false);
+  const [trailerRenderError, setTrailerRenderError] = useState<string | null>(null);
+  const [trailerSectionOpen, setTrailerSectionOpen] = useState(false);
+  const trailerPollRef = useRef<number | null>(null);
+  const lastNotifiedTrailerSigRef = useRef<string>('');
 
   useEffect(() => {
     if (!audioFile) {
@@ -1259,6 +1280,10 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       active = false;
       window.removeEventListener('belgesel:sfx-defaults-changed', handleSfxDefaultsChanged);
       stopRenderPolling();
+      if (trailerPollRef.current !== null) {
+        window.clearInterval(trailerPollRef.current);
+        trailerPollRef.current = null;
+      }
       if (brandMusicAudioRef.current) {
         brandMusicAudioRef.current.pause();
         brandMusicAudioRef.current = null;
@@ -1269,6 +1294,95 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       }
     };
   }, [projectSlug]);
+
+  // v5.2.10: Load & poll project-isolated 60s Trailer plan + render status
+  const stopTrailerPolling = useCallback(() => {
+    if (trailerPollRef.current !== null) {
+      window.clearInterval(trailerPollRef.current);
+      trailerPollRef.current = null;
+    }
+  }, []);
+
+  const startTrailerPolling = useCallback(
+    (slug: string) => {
+      stopTrailerPolling();
+      const pollOnce = async () => {
+        try {
+          const res = await fetchTrailerRenderStatusApi(slug);
+          setTrailerJob(res.job);
+          if (res.job.status === 'done' || res.job.status === 'error') {
+            stopTrailerPolling();
+            const sig = `${res.job.projectSlug}:${res.job.status}:${res.job.finishedAt || ''}`;
+            if (lastNotifiedTrailerSigRef.current !== sig) {
+              lastNotifiedTrailerSigRef.current = sig;
+              if (res.job.status === 'done') {
+                notifySuccess(
+                  '60sn Fragman (Trailer) hazır!',
+                  res.job.outputFile
+                    ? `Çıktı: ${res.job.outputFile}`
+                    : 'Fragman MP4 başarıyla oluşturuldu.'
+                );
+              } else {
+                notifyError(
+                  'Fragman Render hatası',
+                  res.job.error || 'Fragman render işlemi hata ile sonlandı.'
+                );
+              }
+            }
+            if (res.job.status === 'error' && res.job.error) {
+              setTrailerRenderError(res.job.error);
+            }
+          }
+        } catch {
+          // keep polling on transient hiccup
+        }
+      };
+      trailerPollRef.current = window.setInterval(() => {
+        void pollOnce();
+      }, 1500);
+    },
+    [stopTrailerPolling]
+  );
+
+  useEffect(() => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    stopTrailerPolling();
+    setTrailerPlanError(null);
+    setTrailerRenderError(null);
+    if (!slug) {
+      setTrailerPlan(null);
+      setTrailerJob(null);
+      return;
+    }
+    let active = true;
+    void Promise.all([
+      fetchTrailerPlanApi(slug).catch(() => null),
+      fetchTrailerRenderStatusApi(slug).catch(() => null),
+    ]).then(([planRes, statusRes]) => {
+      if (!active) return;
+      if (planRes?.plan) {
+        setTrailerPlan(planRes.plan);
+        setTrailerSectionOpen(true);
+      } else {
+        setTrailerPlan(null);
+      }
+      if (statusRes?.job) {
+        setTrailerJob(statusRes.job);
+        if (statusRes.job.videoUrl || statusRes.job.status === 'running') {
+          setTrailerSectionOpen(true);
+        }
+        if (statusRes.job.status === 'running') {
+          startTrailerPolling(slug);
+        }
+      } else {
+        setTrailerJob(null);
+      }
+    });
+    return () => {
+      active = false;
+      stopTrailerPolling();
+    };
+  }, [activeRenderSlug, projectSlug, startTrailerPolling, stopTrailerPolling]);
 
   useEffect(() => {
     if (!qaAuditRefreshNonce) return;
@@ -2034,6 +2148,130 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
     }
   };
 
+  // v5.2.10: Post-Project 60s Cinematic Trailer Handlers
+  const recomputeTrailerPlanTotals = (base: TrailerPlan, nextItems: TrailerPlanItem[]): TrailerPlan => {
+    const actLabels = new Map<1 | 2 | 3 | 4, string>([
+      [1, 'Perde 1 — Kanca Sorusu'],
+      [2, 'Perde 2 — Görkem & Hızlı Ritim'],
+      [3, 'Perde 3 — Tipografik Kart & Doruk'],
+      [4, 'Perde 4 — Zirve Kesim & Marka CTA'],
+    ]);
+    const actSummary = ([1, 2, 3, 4] as const).map((act) => {
+      const actItems = nextItems.filter((it) => it.act === act);
+      const durationSec = Math.round(
+        actItems.reduce((acc, it) => acc + (Number(it.durationSec) || 0), 0) * 100
+      ) / 100;
+      const label = actItems[0]?.actLabel || actLabels.get(act) || `Perde ${act}`;
+      return { act, label, durationSec, itemCount: actItems.length };
+    });
+    const totalDurationSec =
+      Math.round(nextItems.reduce((acc, it) => acc + (Number(it.durationSec) || 0), 0) * 100) /
+      100;
+    return {
+      ...base,
+      totalDurationSec,
+      actSummary,
+      items: nextItems,
+    };
+  };
+
+  const handleGenerateTrailerPlan = async () => {
+    const slug =
+      (activeRenderSlug || projectSlug || '').trim() ||
+      (onEnsureProjectSlug ? (await onEnsureProjectSlug()).trim() : '');
+    if (!slug) {
+      setTrailerPlanError('Fragman planı oluşturmak için önce bir proje klasörü gerekli.');
+      return;
+    }
+    setTrailerSectionOpen(true);
+    setIsGeneratingTrailerPlan(true);
+    setTrailerPlanError(null);
+    logAction('TrailerPlanner', `60sn fragman planı oluşturuldu (${slug})`, { projectSlug: slug });
+    try {
+      const res = await generateTrailerPlanApi(slug, editorSettings, {
+        useLlm: true,
+        targetDurationSec: 60,
+      });
+      setTrailerPlan(res.plan);
+      notifySuccess(
+        '60sn Fragman Planı Hazır',
+        `${res.plan.items.length} öğe · ${res.plan.totalDurationSec.toFixed(1)} sn (${res.plan.modelUsed})`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman planı oluşturulamadı.';
+      setTrailerPlanError(msg);
+      notifyError('Fragman Planı Hatası', msg);
+    } finally {
+      setIsGeneratingTrailerPlan(false);
+    }
+  };
+
+  const persistEditedTrailerPlan = async (nextPlan: TrailerPlan) => {
+    const slug = (activeRenderSlug || projectSlug || '').trim();
+    if (!slug) return;
+    setIsSavingTrailerPlan(true);
+    try {
+      const res = await saveTrailerPlanApi(slug, nextPlan);
+      setTrailerPlan(res.plan);
+    } catch (err) {
+      setTrailerPlanError(err instanceof Error ? err.message : 'Fragman planı kaydedilemedi.');
+    } finally {
+      setIsSavingTrailerPlan(false);
+    }
+  };
+
+  const handleMoveTrailerItem = (idx: number, dir: -1 | 1) => {
+    if (!trailerPlan) return;
+    const target = idx + dir;
+    if (idx < 0 || target < 0 || target >= trailerPlan.items.length) return;
+    const nextItems = [...trailerPlan.items];
+    const [moved] = nextItems.splice(idx, 1);
+    nextItems.splice(target, 0, moved);
+    const updated = recomputeTrailerPlanTotals(trailerPlan, nextItems);
+    setTrailerPlan(updated);
+    void persistEditedTrailerPlan(updated);
+  };
+
+  const handleRemoveTrailerItem = (idx: number) => {
+    if (!trailerPlan || trailerPlan.items.length <= 2) return;
+    const nextItems = trailerPlan.items.filter((_, i) => i !== idx);
+    const updated = recomputeTrailerPlanTotals(trailerPlan, nextItems);
+    setTrailerPlan(updated);
+    void persistEditedTrailerPlan(updated);
+  };
+
+  const handleStartTrailerRender = async () => {
+    const slug =
+      (activeRenderSlug || projectSlug || '').trim() ||
+      (onEnsureProjectSlug ? (await onEnsureProjectSlug()).trim() : '');
+    if (!slug) {
+      setTrailerRenderError('Fragman render için önce bir proje klasörü gerekli.');
+      return;
+    }
+    setTrailerSectionOpen(true);
+    setIsStartingTrailerRender(true);
+    setTrailerRenderError(null);
+    logAction('TrailerRender', `60sn fragman 1080p render başlatıldı (${slug})`, {
+      projectSlug: slug,
+      videoEncoderMode,
+    });
+    try {
+      const res = await startTrailerRenderApi(slug, {
+        ...(trailerPlan ? { plan: trailerPlan } : {}),
+        videoEncoderMode,
+        cpu: videoEncoderMode === 'cpu',
+      });
+      setTrailerJob(res.job);
+      startTrailerPolling(slug);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Fragman render başlatılamadı.';
+      setTrailerRenderError(msg);
+      notifyError('Fragman Render Hatası', msg);
+    } finally {
+      setIsStartingTrailerRender(false);
+    }
+  };
+
   const subtitleStatusBadge =
     effectiveKineticSubtitles && effectiveBurnSubtitles
       ? `${kineticSubtitleMode === 'highlights' ? 'Kinetik Vurgu' : 'Tam Kinetik'} (${kineticCueGroups.length}) + ${isUsingSelective ? 'Seçme .SRT' : '.SRT'} (${activeSubtitleSegments.length})`
@@ -2686,6 +2924,302 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
             </div>
           )}
       </section>
+
+      {/* =====================================================================
+          CARD 1B (v5.2.10): 🎬 60 Saniyelik Sinematik Fragman (Trailer) Oluşturucu
+         ===================================================================== */}
+      {(() => {
+        const isTrailerRunning = isStartingTrailerRender || trailerJob?.status === 'running';
+        const hasTrailerVideo = Boolean(trailerJob?.videoUrl || trailerJob?.outputFile);
+        const trailerSlug = (activeRenderSlug || projectSlug || '').trim();
+        return (
+          <section className="rounded-xl border border-[#D99B26]/25 bg-[#121824] p-5 shadow-md shadow-black/20 transition-colors">
+            <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
+              <button
+                type="button"
+                onClick={() => setTrailerSectionOpen((v) => !v)}
+                aria-expanded={trailerSectionOpen}
+                className="flex flex-1 flex-wrap items-center gap-2.5 text-left"
+              >
+                <h2 className="font-display text-base font-semibold tracking-tight text-[#F8FAFC] sm:text-lg">
+                  🎬 60 Saniyelik Sinematik Fragman (Trailer)
+                </h2>
+                {trailerPlan && (
+                  <span className="rounded border border-[#D99B26]/35 bg-[#D99B26]/12 px-2 py-0.5 font-mono text-[11px] text-[#FDE68A]">
+                    4 Perde · {trailerPlan.totalDurationSec.toFixed(1)} sn · {trailerPlan.items.length} öğe
+                  </span>
+                )}
+                {hasTrailerVideo && (
+                  <span className="rounded border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] text-emerald-200">
+                    ✓ MP4 Hazır
+                  </span>
+                )}
+                {isTrailerRunning && (
+                  <span className="inline-flex items-center gap-1 rounded border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 font-mono text-[11px] text-amber-200">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    %{Number(trailerJob?.progressPct || 0).toFixed(0)}
+                  </span>
+                )}
+                {trailerSectionOpen ? (
+                  <ChevronUp className="ml-auto h-4 w-4 text-[#94A3B8] lg:ml-1" />
+                ) : (
+                  <ChevronDown className="ml-auto h-4 w-4 text-[#94A3B8] lg:ml-1" />
+                )}
+              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isGeneratingTrailerPlan || isTrailerRunning || scenes.length === 0}
+                  onClick={() => void handleGenerateTrailerPlan()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#D99B26]/40 bg-[#D99B26]/15 px-3.5 py-2 text-xs font-semibold text-[#FDE68A] transition-colors hover:border-[#D99B26]/70 hover:bg-[#D99B26]/25 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isGeneratingTrailerPlan ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Plan Hazırlanıyor...</span>
+                    </>
+                  ) : (
+                    <span>✨ 60 sn Fragman Planı Oluştur</span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isTrailerRunning || isGeneratingTrailerPlan || scenes.length === 0}
+                  onClick={() => void handleStartTrailerRender()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#D99B26] px-4 py-2 text-xs font-semibold text-[#0B0F17] shadow-sm transition-colors hover:bg-[#E7AA32] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isTrailerRunning ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Trailer Render Ediliyor...</span>
+                    </>
+                  ) : (
+                    <span>🎬 60 sn Trailer Render Et</span>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {trailerPlanError && (
+              <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{trailerPlanError}</span>
+              </div>
+            )}
+
+            {trailerRenderError && (
+              <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>{trailerRenderError}</span>
+              </div>
+            )}
+
+            {trailerSectionOpen && (
+              <div className="mt-4 space-y-4 border-t border-white/[0.07] pt-4">
+                {!trailerPlan && !isGeneratingTrailerPlan && (
+                  <p className="text-xs text-[#94A3B8]">
+                    Ana belgesele (<code className="text-[#CBD5E1]">timeline.json</code> ·{' '}
+                    <code className="text-[#CBD5E1]">belgesel_1080p.mp4</code>) dokunmadan,
+                    projedeki en vurucu sahnelerden 4 perdeli ~60 sn&apos;lik YouTube fragmanı üretir.
+                  </p>
+                )}
+
+                {trailerPlan && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {trailerPlan.actSummary.map((act) => (
+                          <span
+                            key={act.act}
+                            className="rounded border border-white/[0.08] bg-[#0B0F17] px-2 py-0.5 font-mono text-[10.5px] text-[#CBD5E1]"
+                          >
+                            {act.label}:{' '}
+                            <strong className="text-[#FDE68A]">{act.durationSec.toFixed(1)}s</strong>
+                          </span>
+                        ))}
+                      </div>
+                      <span className="font-mono text-[10.5px] text-[#94A3B8]">
+                        {trailerPlan.usedLlm ? `YZ: ${trailerPlan.modelUsed}` : '0-LLM Deterministik'}
+                        {trailerPlan.channelName ? ` · Kanal: ${trailerPlan.channelName}` : ''}
+                        {isSavingTrailerPlan ? ' · Kaydediliyor...' : ''}
+                      </span>
+                    </div>
+
+                    <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                      {trailerPlan.items.map((item, idx) => {
+                        const kindBadge =
+                          item.kind === 'title_card'
+                            ? 'Ara Kart'
+                            : item.kind === 'cta_end'
+                              ? 'Marka CTA'
+                              : item.mediaType || 'Klip';
+                        const primaryLabel =
+                          item.kind === 'title_card'
+                            ? `${item.kicker ? `${item.kicker} · ` : ''}${item.headline || ''}`
+                            : item.kind === 'cta_end'
+                              ? item.headline || trailerPlan.ctaLabelTr
+                              : `#${item.sceneOrderNumber ?? '?'} ${item.sceneTitle || 'Sahne'}`;
+                        const detailLine =
+                          item.kind === 'title_card'
+                            ? item.subline || ''
+                            : item.kind === 'cta_end'
+                              ? item.subline || ''
+                              : item.hookLineTr || '';
+                        return (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#0B0F17] px-3 py-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                                  P{item.act}
+                                </span>
+                                <span
+                                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                    item.kind === 'title_card'
+                                      ? 'bg-amber-500/15 text-amber-200'
+                                      : item.kind === 'cta_end'
+                                        ? 'bg-rose-500/15 text-rose-200'
+                                        : 'bg-sky-500/15 text-sky-200'
+                                  }`}
+                                >
+                                  {kindBadge}
+                                </span>
+                                <span className="font-mono text-[10.5px] text-[#FDE68A]">
+                                  {item.durationSec.toFixed(1)}s
+                                </span>
+                                {item.wordAligned && (
+                                  <span className="font-mono text-[10px] text-emerald-300">
+                                    ✓ Kelime Hizalı
+                                  </span>
+                                )}
+                                <span className="truncate font-medium text-[#F1F5F9]">
+                                  {primaryLabel}
+                                </span>
+                              </div>
+                              {detailLine && (
+                                <p className="truncate text-[11px] text-[#94A3B8]">{detailLine}</p>
+                              )}
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0 || isTrailerRunning}
+                                onClick={() => handleMoveTrailerItem(idx, -1)}
+                                title="Yukarı taşı"
+                                className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-white/[0.2] hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === trailerPlan.items.length - 1 || isTrailerRunning}
+                                onClick={() => handleMoveTrailerItem(idx, 1)}
+                                title="Aşağı taşı"
+                                className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-white/[0.2] hover:text-white disabled:opacity-30"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={trailerPlan.items.length <= 2 || isTrailerRunning}
+                                onClick={() => handleRemoveTrailerItem(idx)}
+                                title="Klibi fragmandan çıkar"
+                                className="rounded border border-white/[0.08] p-1 text-[#94A3B8] hover:border-rose-400/40 hover:text-rose-300 disabled:opacity-30"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {trailerJob && (trailerJob.status === 'running' || trailerJob.status === 'done' || trailerJob.status === 'error') && (
+                  <div className="space-y-2.5 rounded-lg border border-white/[0.08] bg-[#090D14] p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        {trailerJob.status === 'running' ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B26]" />
+                        ) : trailerJob.status === 'done' ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                        )}
+                        <span className="font-medium text-[#F1F5F9]">
+                          {trailerJob.phaseLabel || trailerJob.currentStage}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] font-semibold text-[#D99B26]">
+                        %{Number(trailerJob.progressPct || 0).toFixed(1)}
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.07]">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          trailerJob.status === 'done'
+                            ? 'bg-emerald-400'
+                            : trailerJob.status === 'error'
+                              ? 'bg-rose-500'
+                              : 'bg-gradient-to-r from-[#D99B26] to-[#F59E0B]'
+                        }`}
+                        style={{
+                          width: `${Math.max(
+                            trailerJob.status === 'running' ? 5 : 0,
+                            Math.min(100, trailerJob.progressPct || 0)
+                          )}%`,
+                        }}
+                      />
+                    </div>
+
+                    {trailerJob.videoUrl && trailerSlug && (
+                      <div className="space-y-2.5 pt-1">
+                        <video
+                          controls
+                          preload="metadata"
+                          src={trailerJob.videoUrl}
+                          className="aspect-video w-full max-w-2xl rounded-lg border border-white/[0.1] bg-black"
+                        />
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <a
+                            href={buildTrailerVideoUrl(trailerSlug, true)}
+                            download={`${trailerSlug}_trailer_60s_1080p.mp4`}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/45 bg-emerald-500/20 px-3 py-1.5 font-semibold text-emerald-100 hover:bg-emerald-500/30"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>⬇️ MP4 İndir ({trailerJob.outputFile || 'trailer_60s_1080p.mp4'})</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenOutputFolder()}
+                            className="inline-flex items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#131924] px-3 py-1.5 font-medium text-[#CBD5E1] hover:border-white/[0.25] hover:text-white"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            <span>📂 Çıktı Klasörünü Aç</span>
+                          </button>
+                          {typeof trailerJob.outputSizeBytes === 'number' &&
+                            trailerJob.outputSizeBytes > 0 && (
+                              <span className="font-mono text-[11px] text-[#94A3B8]">
+                                {(trailerJob.outputSizeBytes / (1024 * 1024)).toFixed(2)} MB
+                              </span>
+                            )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* =====================================================================
           CARD 2: 🏛️ Kanal Intro / Outro & 🎵 Fon Müziği (Compact when ready)

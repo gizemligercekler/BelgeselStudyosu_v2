@@ -10,6 +10,7 @@ import {
   FolderArchive,
   Image as ImageIcon,
   Loader2,
+  Package,
   Pencil,
   Plus,
   RefreshCw,
@@ -39,6 +40,7 @@ import {
   deleteArchiveItemsApi,
   downloadStockMedia,
   exportApprovedProjectMediaToArchiveApi,
+  exportNon169ArchivePackApi,
   fetchArchiveItemsApi,
   fetchPendingMediaIntake,
   renameArchiveItemApi,
@@ -53,7 +55,14 @@ import {
 } from '../utils/videoMute';
 
 export type MediaArchiveTab = 'pick' | 'manage';
-type ArchiveFilterChip = 'all' | 'image' | 'video' | 'problematic' | 'duplicate' | 'bad_name';
+type ArchiveFilterChip =
+  | 'all'
+  | 'image'
+  | 'video'
+  | 'problematic'
+  | 'non_16_9'
+  | 'duplicate'
+  | 'bad_name';
 
 const ARCHIVE_INITIAL_PAGE_SIZE = 60;
 const ARCHIVE_PAGE_STEP = 60;
@@ -739,6 +748,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
   const [isDeletingArchive, setIsDeletingArchive] = useState(false);
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
   const [isExportingProject, setIsExportingProject] = useState(false);
+  const [isCopyingNon169Pack, setIsCopyingNon169Pack] = useState(false);
 
   // v5.2.7 / v5.2.8: One-screen bulk operations (0-quota dedupe, batched live-progress intake classify, batched clean-names)
   const [pendingIntakeCount, setPendingIntakeCount] = useState<number>(0);
@@ -775,6 +785,7 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           : 'all';
       const quality =
         archiveFilterChip === 'problematic' ||
+        archiveFilterChip === 'non_16_9' ||
         archiveFilterChip === 'duplicate' ||
         archiveFilterChip === 'bad_name'
           ? archiveFilterChip
@@ -1215,6 +1226,32 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
       );
     } finally {
       setIsExportingProject(false);
+    }
+  };
+
+  const handleCopyNon169Pack = async () => {
+    if (isCopyingNon169Pack) return;
+    setIsCopyingNon169Pack(true);
+    setArchiveError(null);
+    setArchiveNotice(null);
+    try {
+      const selectedIds = Array.from(selectedArchiveIds);
+      const res = await exportNon169ArchivePackApi(
+        selectedIds.length > 0 ? { ids: selectedIds } : undefined
+      );
+      setArchiveNotice(
+        res.copiedCount > 0
+          ? `✓ ${res.copiedCount} adet 16:9 dışı görsel yalnızca KOPYA olarak çıkarıldı: ${res.targetFolderAbsPath}`
+          : res.summaryTr
+      );
+    } catch (err) {
+      setArchiveError(
+        err instanceof Error
+          ? err.message
+          : 'Nano Banana 16:9 kopya paketi oluşturulamadı.'
+      );
+    } finally {
+      setIsCopyingNon169Pack(false);
     }
   };
 
@@ -1845,6 +1882,10 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
                   { id: 'image', label: `Görsel (${archiveStats?.images ?? 0})` },
                   { id: 'video', label: `Video (${archiveStats?.videos ?? 0})` },
                   {
+                    id: 'non_16_9',
+                    label: `📐 16:9 Dışı (${archiveStats?.non169 ?? archiveStats?.non16By9Count ?? 0})`,
+                  },
+                  {
                     id: 'problematic',
                     label: `Sorunlu/Düşük Kalite (${archiveStats?.problematic ?? 0})`,
                   },
@@ -1920,6 +1961,35 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
               <RefreshCw className={`h-3 w-3 ${archiveLoading ? 'animate-spin' : ''}`} />
               <span>Yenile</span>
             </button>
+
+            {archiveFilterChip === 'non_16_9' && (
+              <button
+                type="button"
+                disabled={
+                  isCopyingNon169Pack ||
+                  archiveLoading ||
+                  (selectedArchiveIds.size > 0
+                    ? selectedArchiveIds.size === 0
+                    : archiveItems.length === 0)
+                }
+                onClick={() => void handleCopyNon169Pack()}
+                title="Orijinal dosyalara dokunmadan seçili veya listelenen 16:9 dışı görselleri yalnızca KOPYA olarak media-library/_nano_banana_16_9_paket/ klasörüne çıkar"
+                className="flex items-center gap-1.5 rounded-md border border-[#D99B26]/55 bg-[#D99B26]/18 px-2.5 py-1 text-[11px] font-semibold text-[#FDE68A] transition-colors hover:bg-[#D99B26]/30 disabled:opacity-45"
+              >
+                {isCopyingNon169Pack ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FDE68A]" />
+                ) : (
+                  <Package className="h-3.5 w-3.5 text-[#FDE68A]" />
+                )}
+                <span>
+                  {isCopyingNon169Pack
+                    ? 'Kopyalanıyor...'
+                    : `📦 Nano Banana 16:9 Klasörüne Kopyala (${
+                        selectedArchiveIds.size > 0 ? selectedArchiveIds.size : archiveItems.length
+                      })`}
+                </span>
+              </button>
+            )}
           </div>
 
           {/* Bulk Selection Bar (appears cleanly only when items selected or problematic exist) */}
