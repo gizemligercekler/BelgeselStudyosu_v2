@@ -182,7 +182,6 @@ import {
 } from '../services/editorApi';
 import {
   DEFAULT_VISUAL_MOOD_PRESET,
-  resolveEffectiveSceneMoodGrade,
   resolveVisualMoodPreset,
   SCENE_LIGHTING_MOOD_IDS,
   SCENE_LIGHTING_MOODS,
@@ -230,6 +229,14 @@ import {
   VisualAndAnimationPreviewModal,
   VisualAndAnimationPreviewMode,
 } from './VisualAndAnimationPreviewModal';
+import {
+  ThemeAndLookPreviewModal,
+  type ThemeAndLookSelection,
+} from './ThemeAndLookPreviewModal';
+import {
+  formatActiveLlmRouteBadge,
+  resolveLiveColorGradingCss,
+} from '../utils/themeLivePreview';
 import {
   applySfxPatchToMatchingScenes,
   countScenesSharingSfx,
@@ -1059,6 +1066,7 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   const [motifMenuOpen, setMotifMenuOpen] = useState(false);
   const motifMenuRef = useRef<HTMLDivElement | null>(null);
   const [isSavingCulturalMotif, setIsSavingCulturalMotif] = useState(false);
+  const [themeLookPreviewOpen, setThemeLookPreviewOpen] = useState(false);
   const activeCulturalMotifMeta = useMemo(
     () => resolveCulturalMotif(culturalMotif),
     [culturalMotif]
@@ -1559,9 +1567,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   }, [effectsDockToast]);
 
   const resolvePreviewMoodGrade = (sc: TimelineScene | null | undefined) =>
-    liveLayers.vfx
-      ? resolveEffectiveSceneMoodGrade(effectiveVisualMoodPreset, sc)
-      : resolveEffectiveSceneMoodGrade('neutral', sc ? { ...sc, lightingMood: undefined } : sc);
+    resolveLiveColorGradingCss(effectiveVisualMoodPreset, sc, {
+      includeSceneLightingMood: liveLayers.vfx,
+    });
   const prevScene = activeIdx > 0 ? scenes[activeIdx - 1] : null;
 
   const isInDissolve =
@@ -2287,7 +2295,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     }
   };
 
-  const buildCurrentTimelinePayload = (scenesOverride?: TimelineScene[]) => {
+  const buildCurrentTimelinePayload = (
+    scenesOverride?: TimelineScene[],
+    themeOverrides?: Partial<ThemeAndLookSelection>
+  ) => {
     const effectiveAudioName = audioFileName || 'anlatim.mp3';
     const nextScenes = scenesOverride ?? scenes;
     const hasKinetic =
@@ -2312,9 +2323,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       'subtle',
       true,
       true,
-      effectiveMotionThemeId,
-      effectiveVisualMoodPreset,
-      activeCulturalMotifMeta.id,
+      themeOverrides?.motionThemeId ?? effectiveMotionThemeId,
+      themeOverrides?.visualMoodPreset ?? effectiveVisualMoodPreset,
+      themeOverrides?.culturalMotif ?? activeCulturalMotifMeta.id,
       safeSubtitleSyncOffsetSec,
       'auto',
       youtubeCtaPlacements
@@ -2476,6 +2487,84 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
       );
     } finally {
       setIsSavingCulturalMotif(false);
+    }
+  };
+
+  const handleApplyThemeAndLookFromPreview = async (
+    next: ThemeAndLookSelection,
+    options?: { refreshAnimations?: boolean }
+  ) => {
+    const themeChanged = next.motionThemeId !== effectiveMotionThemeId;
+    const motifChanged = next.culturalMotif !== activeCulturalMotifMeta.id;
+    const moodChanged = next.visualMoodPreset !== effectiveVisualMoodPreset;
+    const needsMotionRefresh = themeChanged || motifChanged;
+
+    if (themeChanged) {
+      onChangeMotionThemeId?.(next.motionThemeId);
+    }
+    if (moodChanged) {
+      onChangeVisualMoodPreset?.(next.visualMoodPreset);
+    }
+    if (motifChanged) {
+      onChangeCulturalMotif?.(next.culturalMotif);
+    }
+
+    const nextThemeMeta = resolveMotionTheme(next.motionThemeId);
+    const nextMotifMeta = resolveCulturalMotif(next.culturalMotif);
+    const allMotionIds = scenes
+      .filter((sc) => resolveSceneMediaType(sc) === 'motion_graphic')
+      .map((sc) => sc.id);
+
+    if (!options?.refreshAnimations && needsMotionRefresh && allMotionIds.length > 0) {
+      const idSet = new Set(allMotionIds);
+      onBatchUpdateScenes((prev) =>
+        prev.map((sc) =>
+          idSet.has(sc.id) ? { ...sc, staleMotionBackdrop: true } : sc
+        )
+      );
+      setThemeRefreshBanner({
+        themeName:
+          next.culturalMotif !== 'classic'
+            ? `${nextThemeMeta.nameTr} · ${nextMotifMeta.shortLabelTr}`
+            : nextThemeMeta.nameTr,
+        sceneIds: allMotionIds,
+      });
+    }
+
+    try {
+      const activeSlug = projectSlug.trim() || (await onEnsureProjectSlug());
+      if (activeSlug) {
+        if (themeChanged) {
+          setIsSavingMotionTheme(true);
+          try {
+            await saveProjectMotionThemeApi(activeSlug, next.motionThemeId);
+          } finally {
+            setIsSavingMotionTheme(false);
+          }
+        }
+        if (motifChanged) {
+          setIsSavingCulturalMotif(true);
+          try {
+            await saveProjectCulturalMotifApi(activeSlug, next.culturalMotif);
+          } finally {
+            setIsSavingCulturalMotif(false);
+          }
+        }
+      }
+
+      if (options?.refreshAnimations) {
+        await handleForceRefreshAllMotionGraphics(next);
+      } else {
+        notifySuccess(
+          'Görünüm ayarları uygulandı',
+          `${nextThemeMeta.nameTr} · ${VISUAL_MOOD_PRESETS[next.visualMoodPreset].shortLabelTr} · ${nextMotifMeta.shortLabelTr}`
+        );
+      }
+    } catch (err) {
+      notifyError(
+        'Görünüm ayarları kaydedilemedi',
+        err instanceof Error ? err.message : 'Tema ve motif ayarları diske yazılamadı.'
+      );
     }
   };
 
@@ -3118,7 +3207,9 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
   };
 
   // v5.0.8: Explicit Force-All Animation Re-render (3x parallel) without window.confirm friction
-  const handleForceRefreshAllMotionGraphics = async () => {
+  const handleForceRefreshAllMotionGraphics = async (
+    themeOverrides?: Partial<ThemeAndLookSelection>
+  ) => {
     if (isRenderingAllMotion || renderingMotionSceneId || motionScenesStats.totalMotion === 0) return;
     setIsRenderingAllMotion(true);
     setIsStoppingAllMotion(false);
@@ -3126,7 +3217,10 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     setMotionBanner(null);
     try {
       const slug = projectSlug || (await onEnsureProjectSlug());
-      const freshPayload = buildCurrentTimelinePayload(latestScenesForMotionRef.current);
+      const freshPayload = buildCurrentTimelinePayload(
+        latestScenesForMotionRef.current,
+        themeOverrides
+      );
       const totalMotion = motionScenesStats.totalMotion;
       const initialConcurrency = Math.min(DEFAULT_MOTION_RENDER_CONCURRENCY, Math.max(1, totalMotion));
       setMotionRenderProgress({
@@ -4693,18 +4787,23 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 {projectSlug ? `projects/${projectSlug}` : 'Yeni Proje'}
               </span>
             </div>
-            {(activeLlmLabel || alignmentModelUsed) && (
-              <div className="hidden items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs md:flex">
-                <span className="text-[#64748B]">Model:</span>
-                <span
-                  className={`font-mono font-medium ${
-                    (activeLlmLabel || '').includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
-                  }`}
-                >
-                  {activeLlmLabel || alignmentModelUsed}
-                </span>
-              </div>
-            )}
+            {(editorSettings || activeLlmLabel || alignmentModelUsed) && (() => {
+              const computedRouteBadge = editorSettings
+                ? formatActiveLlmRouteBadge(editorSettings)
+                : activeLlmLabel || alignmentModelUsed;
+              return (
+                <div className="hidden items-center gap-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17] px-2.5 py-1 text-xs md:flex">
+                  <span className="text-[#64748B]">Model:</span>
+                  <span
+                    className={`font-mono font-medium ${
+                      computedRouteBadge.includes('Colab') ? 'text-sky-300' : 'text-[#CBD5E1]'
+                    }`}
+                  >
+                    {computedRouteBadge}
+                  </span>
+                </div>
+              );
+            })()}
             {!projectSlug && (
               <button
                 type="button"
@@ -4973,6 +5072,23 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                 )}
               </div>
             )}
+
+            {/* v5.2.17: 0.1 Saniyelik Canlı Tema + Color Grading + Kültürel Motif Önizleme Butonu */}
+            <button
+              type="button"
+              onClick={() => {
+                setToolsMenuOpen(false);
+                setThemeMenuOpen(false);
+                setMoodMenuOpen(false);
+                setMotifMenuOpen(false);
+                setThemeLookPreviewOpen(true);
+              }}
+              title="0.1 saniyede Animasyon Teması, Sinematik Renk ve Kültürel Mimari Motif canlı önizlemesi"
+              className="flex items-center gap-1.5 rounded-full border border-[#D99B26]/45 bg-[#D99B26]/10 px-3 py-1.5 text-xs font-medium text-[#FDE68A] transition-colors hover:border-[#D99B26]/75 hover:bg-[#D99B26]/20"
+            >
+              <span aria-hidden="true">👁️</span>
+              <span>Önizle</span>
+            </button>
 
             {/* Single Categorized 🧰 Araçlar ▾ Dropdown Menu */}
             <div ref={toolsMenuRef} className="relative">
@@ -8932,6 +9048,26 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           />
         );
       })()}
+
+      <ThemeAndLookPreviewModal
+        open={themeLookPreviewOpen}
+        onClose={() => setThemeLookPreviewOpen(false)}
+        projectSlug={projectSlug}
+        scenes={scenes}
+        mediaCacheBust={mediaCacheBust}
+        initialMotionThemeId={effectiveMotionThemeId}
+        initialVisualMoodPreset={effectiveVisualMoodPreset}
+        initialCulturalMotif={activeCulturalMotifMeta.id}
+        suggestedMotionThemeId={suggestedMotionThemeId}
+        isRenderingMotionBatch={isRenderingAllMotion || Boolean(renderingMotionSceneId)}
+        hasMotionScenes={motionScenesStats.totalMotion > 0}
+        onApplySettings={(next) =>
+          handleApplyThemeAndLookFromPreview(next, { refreshAnimations: false })
+        }
+        onApplyAndRefreshAnimations={(next) =>
+          handleApplyThemeAndLookFromPreview(next, { refreshAnimations: true })
+        }
+      />
     </div>
   );
 };

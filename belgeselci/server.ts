@@ -425,13 +425,15 @@ const STUDIO_DEFAULTS_FILE = path.resolve(__dirname, 'studio-defaults.json');
 const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
 export const GEMINI_MODEL_FAILOVER_CHAIN = [
   'gemini-4-hydrogen',
+  'gemini-4-helium',
   'gemini-3.8-flash',
 ] as const;
 
 /**
- * Available selectable Gemini models in SettingsModal (v5.2.9).
- * `gemini-4-helium` is prepared for instant 1-click selection once released,
- * and is NEVER injected automatically into the default failover chain to avoid 404 latency.
+ * Available selectable Gemini models in SettingsModal (v5.2.18).
+ * Official 4-tier failover order:
+ * `gemini-4-hydrogen` -> `gemini-4-helium` -> `gemini-3.8-flash` (when allowFlashFallback !== false) -> Colab (`qwen4:latest`).
+ * `gemini-3.1-flash-lite` is strictly excluded from automatic failover.
  */
 export const SELECTABLE_GEMINI_MODELS = [
   'gemini-4-hydrogen',
@@ -6524,26 +6526,10 @@ export async function generateContentWithKeyAndModelFailover(
   );
   let customFallbackAlreadyTried = false;
 
-  // v5.2.9: 90s Hydrogen Circuit Breaker
-  // - When `allowFlashFallback === false`: skip Gemini entirely and jump directly to Colab qwen4.
-  // - When `allowFlashFallback === true` and Gemini keys exist: skip primary Hydrogen and try
-  //   `gemini-3.8-flash` FIRST; only fall back to Colab qwen4 if `gemini-3.8-flash` also fails!
-  if (skipPrimaryGemini && !allowFlashFallback && useGeminiThenCustomFallback) {
-    try {
-      return await tryInvokeCustomOpenAi();
-    } catch (colabErr) {
-      if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
-        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
-      }
-      if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
-        throw colabErr;
-      }
-      const colabMsg =
-        colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
-      throwFlashApprovalRequired(colabMsg);
-    }
-  }
-
+  // v5.2.18: 90s Hydrogen Circuit Breaker (`skipPrimaryGemini`):
+  // When Hydrogen is on 90s cooldown, try `gemini-4-helium` FIRST, then `gemini-3.8-flash`
+  // (when `allowFlashFallback !== false`), and only fall back to last-resort Colab `qwen4:latest`
+  // if those Gemini backups also fail or no Gemini keys exist.
   if (!Array.isArray(keyPool) || keyPool.length === 0) {
     if (useGeminiThenCustomFallback) {
       try {
@@ -6565,12 +6551,26 @@ export async function generateContentWithKeyAndModelFailover(
 
   const fullModelChain = buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback });
   let modelChain = fullModelChain;
-  if (skipPrimaryGemini && allowFlashFallback) {
-    const flashOnlyChain = fullModelChain.filter((m) => isFlashModelName(m));
-    if (flashOnlyChain.length > 0) {
+  if (skipPrimaryGemini) {
+    const withoutHydrogen = fullModelChain.filter((m) => m !== 'gemini-4-hydrogen');
+    if (withoutHydrogen.length > 0) {
       fallbackFrom = fallbackFrom || fullModelChain[0] || requestedModel || 'gemini-4-hydrogen';
       fallbackReason = fallbackReason || '90sn Hydrogen devre kesici aktif';
-      modelChain = flashOnlyChain;
+      modelChain = withoutHydrogen;
+    } else if (useGeminiThenCustomFallback) {
+      try {
+        return await tryInvokeCustomOpenAi();
+      } catch (colabErr) {
+        if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
+          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        }
+        if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
+          throw colabErr;
+        }
+        const colabMsg =
+          colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
+        throwFlashApprovalRequired(colabMsg);
+      }
     }
   }
   const invalidKeyIndices = new Set<number>();
@@ -6654,18 +6654,19 @@ export async function generateContentWithKeyAndModelFailover(
 
     let primaryRetryableFailures = 0;
 
-    // v5.2.10 + v5.2.16:
-    // - Smart fast timeout (`55s` / `110s`) when `gemini-4-hydrogen` is active AND `gemini-3.8-flash`
-    //   failover is allowed (`allowFlashFallback !== false`).
+    // v5.2.10 + v5.2.16 + v5.2.18:
+    // - Smart fast timeout (`55s` / `110s`) when `gemini-4-hydrogen` is active AND a Gemini backup
+    //   (`gemini-4-helium` or allowed `gemini-3.8-flash`) follows next in the chain (works even when
+    //   `allowFlashFallback: false` because `gemini-4-helium` is not a Flash model!).
     // - Universal per-key attempt timeout shield (`65s` short / `150s` long) for ALL other Gemini
-    //   calls (`gemini-3.8-flash`, `gemini-4-helium`, or `gemini-4-hydrogen` with `allowFlashFallback: false`)
+    //   calls (`gemini-4-helium`, `gemini-3.8-flash`, or single-model calls)
     //   so no single API key can ever hang silently for 5+ minutes without advancing to `#k+1/N`.
     const nextGeminiModelForAttempt = hasNextGeminiModel ? modelChain[mIdx + 1] : '';
     const canUseHydrogenFastFailover =
       currentModel === 'gemini-4-hydrogen' &&
-      allowFlashFallback &&
       hasNextGeminiModel &&
-      isFlashModelName(nextGeminiModelForAttempt);
+      (nextGeminiModelForAttempt === 'gemini-4-helium' ||
+        (allowFlashFallback && isFlashModelName(nextGeminiModelForAttempt)));
     const {
       effectiveAttemptTimeoutMs,
       resolvedFastFailoverMs,
@@ -7142,8 +7143,8 @@ export async function generateContentWithKeyAndModelFailover(
     }
   }
 
-  // v5.2.9: Last-resort fortress — after ALL permitted Gemini models in `modelChain` fail
-  // (i.e. Hydrogen -> gemini-3.8-flash when enabled, or Hydrogen-only when Flash disabled),
+  // v5.2.18: Last-resort fortress — after ALL permitted Gemini models in `modelChain` fail
+  // (i.e. Hydrogen -> Helium -> gemini-3.8-flash when enabled, or Hydrogen -> Helium when Flash disabled),
   // fall back to Colab (`qwen4:latest`).
   if (useGeminiThenCustomFallback && !customFallbackAlreadyTried) {
     customFallbackAlreadyTried = true;
@@ -32106,9 +32107,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           geminiTimeoutMs: hydrogenTimeoutMs ?? 35_000,
           customTimeoutMs: colabTimeoutMs ?? 90_000,
           customMaxTokens: effectiveMaxTokens,
-          skipPrimaryGemini: Boolean(
-            preferColabDirect && (effectiveAllowFlash || hasCustomLlmConfigured(strictLlmConfig))
-          ),
+          skipPrimaryGemini: Boolean(preferColabDirect),
           ...(typeof keyStartOffset === 'number' ? { keyStartOffset } : {}),
           propagateContextLengthError: true,
           retryWaitRangeMs: [1200, 2000],

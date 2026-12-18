@@ -23,7 +23,6 @@ import {
   DialogueSubtitleEntry,
   DirectorAction,
   EditorSettings,
-  formatActiveLlmLabel,
   GeneratedScenePlanItem,
   isValidMotionThemeId,
   KineticHighlightSelectionMap,
@@ -69,6 +68,7 @@ import {
   normalizeVisualMoodPresetOrUndefined,
   resolveVisualMoodPreset,
 } from './utils/visualMood';
+import { formatActiveLlmRouteBadge } from './utils/themeLivePreview';
 import {
   dialogueEntriesToSegments,
   parseChapterTitlesFile,
@@ -4906,7 +4906,7 @@ export default function App() {
             chapterTitles={chapterTitles}
             chapterTitleStyle={chapterTitleStyle}
             alignmentModelUsed={alignmentModelUsed}
-            activeLlmLabel={formatActiveLlmLabel(settings)}
+            activeLlmLabel={formatActiveLlmRouteBadge(settings)}
             editorSettings={settings}
             isRealigning={isRealigning}
             realignRetryNotice={realignRetryNotice}

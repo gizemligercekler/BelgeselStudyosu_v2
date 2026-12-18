@@ -873,14 +873,16 @@ export interface EditorSettings {
   customLlmBaseUrl?: string; // e.g. https://xxxx.trycloudflare.com or http://127.0.0.1:11434
   customLlmModel?: string; // e.g. qwen3:30b-a3b-instruct-2507-q4_K_M, gemma3:27b, qwen3:14b
   customLlmApiKey?: string; // Optional Bearer token for OpenAI-compatible server
-  allowFlashFallback?: boolean; // v5.2.9: Default true (Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest)
+  allowFlashFallback?: boolean; // v5.2.18: Default true (Hydrogen -> Helium -> gemini-3.8-flash -> Colab qwen4:latest)
 }
 
 export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string {
   const provider = settings?.llmProvider || 'gemini';
   const customModel = (settings?.customLlmModel || '').trim();
   const customUrl = (settings?.customLlmBaseUrl || '').trim();
-  const geminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+  const rawGeminiModel = (settings?.alignmentModel || 'gemini-4-hydrogen').trim() || 'gemini-4-hydrogen';
+  const geminiModel = /flash-lite/i.test(rawGeminiModel) ? 'gemini-4-hydrogen' : rawGeminiModel;
+  const allowFlashFallback = settings?.allowFlashFallback !== false;
 
   if (provider === 'custom_openai') {
     if (customModel) return `Colab · ${customModel}`;
@@ -890,11 +892,27 @@ export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string
     if (customModel && customUrl) return `Colab · ${customModel} (+Gemini)`;
     return `${geminiModel} (Colab Yedekli)`;
   }
-  if (provider === 'gemini_with_custom_fallback') {
-    if (customModel && customUrl) return `${geminiModel} → Colab (${customModel})`;
-    return `${geminiModel} → Colab`;
+
+  const routeSteps: string[] = [];
+  const pushUnique = (model: string) => {
+    if (!model || routeSteps.includes(model)) return;
+    routeSteps.push(model);
+  };
+
+  if (!allowFlashFallback && /flash/i.test(geminiModel)) {
+    pushUnique('gemini-4-hydrogen');
+  } else {
+    pushUnique(geminiModel);
   }
-  return geminiModel;
+  pushUnique('gemini-4-hydrogen');
+  pushUnique('gemini-4-helium');
+  if (allowFlashFallback) {
+    pushUnique('gemini-3.8-flash');
+  }
+  if (provider === 'gemini_with_custom_fallback') {
+    routeSteps.push(customModel ? `Colab (${customModel})` : 'Colab');
+  }
+  return routeSteps.join(' → ');
 }
 
 export interface ZoomSpeedPreset {

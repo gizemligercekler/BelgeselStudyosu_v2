@@ -804,8 +804,12 @@ export function buildAlignmentModelChain(
 ): string[] {
   const primary = preferredModel?.trim() || 'gemini-4-hydrogen';
   const order = allowFlashFallback
-    ? [primary, 'gemini-4-hydrogen', 'gemini-3.8-flash']
-    : [/flash/i.test(primary) ? 'gemini-4-hydrogen' : primary, 'gemini-4-hydrogen'];
+    ? [primary, 'gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash']
+    : [
+        /flash/i.test(primary) ? 'gemini-4-hydrogen' : primary,
+        'gemini-4-hydrogen',
+        'gemini-4-helium',
+      ];
   return Array.from(new Set(order));
 }
 

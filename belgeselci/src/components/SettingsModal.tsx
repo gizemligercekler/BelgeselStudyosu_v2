@@ -22,6 +22,7 @@ import {
   DEFAULT_STUDIO_FLOW_SETTINGS,
   DeepgramModel,
   EditorSettings,
+  formatActiveLlmLabel,
   LlmProviderMode,
   SceneMediaRatios,
   SceneMediaType,
@@ -69,9 +70,9 @@ const DEEPGRAM_MODEL_OPTIONS: Array<{ id: DeepgramModel; label: string; note: st
 ];
 
 export const ALIGNMENT_MODEL_OPTIONS = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Önerilen · Varsayılan)' },
-  { id: 'gemini-4-helium', label: 'gemini-4-helium (Yakında · Tek Tık Hazır)' },
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Hızlı / Akıllı Yedek)' },
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (1. Öncelik · Varsayılan)' },
+  { id: 'gemini-4-helium', label: 'gemini-4-helium (2. Sıra Akıllı Yedek)' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (3. Sıra Hızlı Yedek)' },
 ] as const;
 
 const MEDIA_RATIO_FIELDS: Array<{
@@ -643,18 +644,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                   <p className="text-[11px] leading-relaxed text-[#64748B]">
-                    <span className="font-mono text-[#94A3B8]">gemini-4-helium</span> yayınlandığında tek tıkla birincil model olarak seçebilirsiniz; varsayılan otomatik zincire eklenmediği için 404 gecikmesi oluşturmaz.
+                    Resmi 4 kademeli otomatik rota:{' '}
+                    <span className="font-mono text-[#94A3B8]">
+                      gemini-4-hydrogen → gemini-4-helium → gemini-3.8-flash → Colab (qwen4:latest)
+                    </span>
+                    . İsterseniz <span className="font-mono text-[#94A3B8]">gemini-4-helium</span> modelini tek tıkla 1. öncelik olarak da seçebilirsiniz.
                   </p>
                 </div>
 
-                {/* v5.2.9 — User-controlled gemini-3.8-flash fallback toggle (default ON) */}
+                {/* v5.2.18 — User-controlled gemini-3.8-flash 3rd-tier fallback toggle (default ON) */}
                 <div className="flex items-start justify-between gap-3 rounded-md border border-white/[0.08] bg-[#0B0F17]/75 px-3 py-2.5">
                   <div className="space-y-0.5">
                     <label
                       htmlFor="allow-flash-fallback-toggle"
                       className="block cursor-pointer text-xs font-medium text-[#E2E8F0]"
                     >
-                      Hydrogen sonrası yedek olarak{' '}
+                      Hydrogen ve Helium sonrası 3. sıra yedek olarak{' '}
                       <span className="font-mono text-[#FDE68A]">gemini-3.8-flash</span> dene
                       (Hızlı/Akıllı, Colab qwen4 öncesi)
                     </label>
@@ -663,14 +668,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <>
                           Aktif rota:{' '}
                           <span className="font-mono text-[#CBD5E1]">
-                            {alignmentModel.trim() || 'gemini-4-hydrogen'} → gemini-3.8-flash → Colab (qwen4:latest)
+                            {formatActiveLlmLabel({
+                              llmProvider: 'gemini_with_custom_fallback',
+                              alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
+                              customLlmModel: customLlmModel.trim() || 'qwen4:latest',
+                              allowFlashFallback: true,
+                            })}
                           </span>
                           . <span className="font-mono text-[#94A3B8]">gemini-3.1-flash-lite</span> otomatik yedekte asla çağrılmaz.
                         </>
                       ) : (
                         <>
-                          Flash yedeği kapalı: hiçbir Flash modeli çağrılmaz; Hydrogen yoğunluğunda doğrudan{' '}
-                          <span className="font-mono text-[#CBD5E1]">Colab (qwen4:latest)</span> / 0-LLM yedeğe geçilir.
+                          Flash yedeği kapalı: hiçbir Flash modeli çağrılmaz; aktif rota{' '}
+                          <span className="font-mono text-[#CBD5E1]">
+                            {formatActiveLlmLabel({
+                              llmProvider: 'gemini_with_custom_fallback',
+                              alignmentModel: alignmentModel.trim() || 'gemini-4-hydrogen',
+                              customLlmModel: customLlmModel.trim() || 'qwen4:latest',
+                              allowFlashFallback: false,
+                            })}
+                          </span>{' '}
+                          / 0-LLM yedeğe geçer.
                         </>
                       )}
                     </p>
@@ -745,25 +763,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         id: 'gemini',
                         label: 'Gemini API',
                         sub: allowFlashFallback
-                          ? 'Hydrogen → 3.8-flash (6 anahtar)'
-                          : 'Yalnızca Hydrogen (Flash kapalı)',
+                          ? 'Hydrogen → Helium → 3.8-flash'
+                          : 'Hydrogen → Helium (Flash kapalı)',
                       },
                       { id: 'custom_openai', label: 'Colab / Özel Sunucu', sub: 'Sadece özel GPU' },
                       {
                         id: 'custom_with_gemini_fallback',
-                        label: 'Önce Colab → Hydrogen',
+                        label: 'Önce Colab → Gemini',
                         sub: allowFlashFallback
-                          ? 'Colab kapalıysa Hydrogen → 3.8-flash'
-                          : 'Colab kapalıysa yalnızca Hydrogen (Flash kapalı)',
+                          ? 'Colab kapalıysa Hydrogen → Helium → 3.8-flash'
+                          : 'Colab kapalıysa Hydrogen → Helium (Flash kapalı)',
                       },
                       {
                         id: 'gemini_with_custom_fallback',
                         label: allowFlashFallback
-                          ? 'Hydrogen → 3.8-flash → Colab'
-                          : 'Önce Hydrogen → Direkt Colab',
+                          ? 'Hydrogen → Helium → 3.8-flash → Colab'
+                          : 'Hydrogen → Helium → Colab',
                         sub: allowFlashFallback
-                          ? 'Akıllı 3 aşamalı rota (Colab qwen4 son kale)'
-                          : 'Hydrogen ↔ Colab arası geçiş (Flash kapalı)',
+                          ? 'Akıllı 4 kademeli rota (Colab qwen4 son kale)'
+                          : 'Hydrogen → Helium → Colab (Flash kapalı)',
                       },
                     ] as const
                   ).map((opt) => (

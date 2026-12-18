@@ -246,12 +246,12 @@ async function main(): Promise<void> {
       });
       const elapsedMs = Date.now() - t0;
 
-      assert.equal(resFast.modelUsed, 'gemini-3.8-flash');
+      assert.equal(resFast.modelUsed, 'gemini-4-helium');
       assert.equal(hydrogenAbortedByTimeout, true, 'Hydrogen call must receive AbortSignal on fast timeout');
       assert.deepEqual(
         traceFast,
-        ['gemini:gemini-4-hydrogen', 'gemini:gemini-3.8-flash'],
-        'After Hydrogen fast timeout, must jump straight to gemini-3.8-flash (without hanging on extra keys)'
+        ['gemini:gemini-4-hydrogen', 'gemini:gemini-4-helium'],
+        'After Hydrogen fast timeout, must jump straight to official 2nd-tier gemini-4-helium (without hanging on extra keys)'
       );
       assert.ok(elapsedMs < 2500, `Fast timeout failover took unexpectedly long: ${elapsedMs}ms`);
       assert.ok(!traceFast.some((t) => t.includes('flash-lite')), 'flash-lite is strictly forbidden');

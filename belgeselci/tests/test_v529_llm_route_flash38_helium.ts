@@ -55,16 +55,16 @@ async function main(): Promise<void> {
     {
       assert.deepEqual(
         [...GEMINI_MODEL_FAILOVER_CHAIN],
-        ['gemini-4-hydrogen', 'gemini-3.8-flash'],
-        'GEMINI_MODEL_FAILOVER_CHAIN must be strictly [gemini-4-hydrogen, gemini-3.8-flash]'
+        ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash'],
+        'GEMINI_MODEL_FAILOVER_CHAIN must be [gemini-4-hydrogen, gemini-4-helium, gemini-3.8-flash]'
       );
       assert.ok(
         !(GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-3.1-flash-lite'),
         'gemini-3.1-flash-lite must NEVER exist in GEMINI_MODEL_FAILOVER_CHAIN'
       );
       assert.ok(
-        !(GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-4-helium'),
-        'gemini-4-helium must NOT be injected automatically into default failover chain'
+        (GEMINI_MODEL_FAILOVER_CHAIN as readonly string[]).includes('gemini-4-helium'),
+        'gemini-4-helium must be 2nd in default failover chain (v5.2.18)'
       );
       assert.ok(
         (SELECTABLE_GEMINI_MODELS as readonly string[]).includes('gemini-4-helium'),
@@ -76,15 +76,15 @@ async function main(): Promise<void> {
       const chainTrue = buildGeminiModelFailoverChain('gemini-4-hydrogen', {
         allowFlashFallback: true,
       });
-      assert.deepEqual(chainDefault, ['gemini-4-hydrogen', 'gemini-3.8-flash']);
-      assert.deepEqual(chainTrue, ['gemini-4-hydrogen', 'gemini-3.8-flash']);
+      assert.deepEqual(chainDefault, ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash']);
+      assert.deepEqual(chainTrue, ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-3.8-flash']);
       assert.ok(!chainTrue.includes('gemini-3.1-flash-lite'));
 
-      // Explicit allowFlashFallback: false -> ZERO Flash models
+      // Explicit allowFlashFallback: false -> ZERO Flash models (Helium is NOT a Flash model)
       const chainFalse = buildGeminiModelFailoverChain('gemini-4-hydrogen', {
         allowFlashFallback: false,
       });
-      assert.deepEqual(chainFalse, ['gemini-4-hydrogen']);
+      assert.deepEqual(chainFalse, ['gemini-4-hydrogen', 'gemini-4-helium']);
       assert.equal(
         chainFalse.some((m) => /flash/i.test(m)),
         false,
@@ -118,10 +118,12 @@ async function main(): Promise<void> {
       // Client buildAlignmentModelChain
       assert.deepEqual(buildAlignmentModelChain('gemini-4-hydrogen'), [
         'gemini-4-hydrogen',
+        'gemini-4-helium',
         'gemini-3.8-flash',
       ]);
       assert.deepEqual(buildAlignmentModelChain('gemini-4-hydrogen', false), [
         'gemini-4-hydrogen',
+        'gemini-4-helium',
       ]);
       assert.deepEqual(buildAlignmentModelChain('gemini-4-helium', true), [
         'gemini-4-helium',
@@ -182,21 +184,21 @@ async function main(): Promise<void> {
           },
         },
       });
-      assert.equal(resA.modelUsed, 'gemini-3.8-flash');
+      assert.equal(resA.modelUsed, 'gemini-4-helium');
       assert.deepEqual(
         traceA,
-        ['gemini:gemini-4-hydrogen', 'gemini:gemini-3.8-flash'],
-        'When Hydrogen fails and allowFlashFallback defaults to true, gemini-3.8-flash must run BEFORE Colab'
+        ['gemini:gemini-4-hydrogen', 'gemini:gemini-4-helium'],
+        'When Hydrogen fails, official 2nd-tier gemini-4-helium must run BEFORE Flash/Colab'
       );
 
-      // Full 3-stage failover: Hydrogen 503 -> gemini-3.8-flash 503 -> Colab qwen4:latest
+      // Full 4-stage failover: Hydrogen 503 -> Helium 503 -> gemini-3.8-flash 503 -> Colab qwen4:latest
       resetGeminiKeyPoolStateForTests();
       const traceB: string[] = [];
       const resB = await generateContentWithKeyAndModelFailover({
         keyPool: ['FAKE_KEY_1'],
         requestedModel: 'gemini-4-hydrogen',
         contents: 'Test prompt' as never,
-        label: 'v529_test_3stage_to_colab',
+        label: 'v529_test_4stage_to_colab',
         retryWaitRangeMs: [5, 10],
         llmConfig: {
           provider: 'gemini_with_custom_fallback',
@@ -221,13 +223,18 @@ async function main(): Promise<void> {
       assert.equal(resB.modelUsed, 'custom/qwen4:latest');
       assert.deepEqual(
         traceB,
-        ['gemini:gemini-4-hydrogen', 'gemini:gemini-3.8-flash', 'colab:qwen4:latest'],
-        '3-stage order must be strictly Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest'
+        [
+          'gemini:gemini-4-hydrogen',
+          'gemini:gemini-4-helium',
+          'gemini:gemini-3.8-flash',
+          'colab:qwen4:latest',
+        ],
+        '4-stage order must be strictly Hydrogen -> Helium -> gemini-3.8-flash -> Colab qwen4:latest'
       );
       assert.ok(!traceB.some((t) => t.includes('flash-lite')));
 
       passed += 1;
-      console.log('PASS [2/6]: Runtime 3-stage failover order (Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest) verified');
+      console.log('PASS [2/6]: Runtime 4-stage failover order (Hydrogen -> Helium -> gemini-3.8-flash -> Colab qwen4:latest) verified');
     }
 
     // =========================================================================
@@ -262,21 +269,21 @@ async function main(): Promise<void> {
           },
         },
       });
-      assert.equal(resCbFlash.modelUsed, 'gemini-3.8-flash');
+      assert.equal(resCbFlash.modelUsed, 'gemini-4-helium');
       assert.deepEqual(
         traceCbFlash,
-        ['gemini:gemini-3.8-flash'],
-        'During 90s Hydrogen circuit breaker with allowFlashFallback: true, must skip Hydrogen and try gemini-3.8-flash FIRST'
+        ['gemini:gemini-4-helium'],
+        'During 90s Hydrogen circuit breaker, must skip Hydrogen and try gemini-4-helium FIRST'
       );
 
-      // 3B: Circuit breaker active + allowFlashFallback: true + 3.8-flash fails -> falls back to Colab!
+      // 3B: Circuit breaker active + allowFlashFallback: true + Helium & 3.8-flash fail -> falls back to Colab!
       resetGeminiKeyPoolStateForTests();
       const traceCbColab: string[] = [];
       const resCbColab = await generateContentWithKeyAndModelFailover({
         keyPool: ['FAKE_KEY_1'],
         requestedModel: 'gemini-4-hydrogen',
         contents: 'Circuit breaker fallback test' as never,
-        label: 'v529_cb_flash_then_colab',
+        label: 'v529_cb_helium_flash_then_colab',
         skipPrimaryGemini: true,
         retryWaitRangeMs: [5, 10],
         llmConfig: {
@@ -304,9 +311,13 @@ async function main(): Promise<void> {
         },
       });
       assert.equal(resCbColab.modelUsed, 'custom/qwen4:latest');
-      assert.deepEqual(traceCbColab, ['gemini:gemini-3.8-flash', 'colab:qwen4:latest']);
+      assert.deepEqual(traceCbColab, [
+        'gemini:gemini-4-helium',
+        'gemini:gemini-3.8-flash',
+        'colab:qwen4:latest',
+      ]);
 
-      // 3C: Circuit breaker active + allowFlashFallback: false -> 0 Flash calls, straight to Colab!
+      // 3C: Circuit breaker active + allowFlashFallback: false -> tries Helium first, if Helium fails -> Colab (0 Flash calls!)
       resetGeminiKeyPoolStateForTests();
       const traceCbNoFlash: string[] = [];
       const resCbNoFlash = await generateContentWithKeyAndModelFailover({
@@ -326,23 +337,26 @@ async function main(): Promise<void> {
         _testHooks: {
           generateGeminiContent: async ({ model }) => {
             traceCbNoFlash.push(`gemini:${model}`);
-            return { text: '{"should":"never_run"}' } as never;
+            const err = new Error('503 UNAVAILABLE') as Error & { status?: number };
+            err.status = 503;
+            throw err;
           },
           callCustomChat: async ({ model }) => {
             traceCbNoFlash.push(`colab:${model}`);
             return {
-              text: '{"ok":"colab_direct"}',
-              rawText: '{"ok":"colab_direct"}',
+              text: '{"ok":"colab_after_helium"}',
+              rawText: '{"ok":"colab_after_helium"}',
               modelUsed: `custom/${model}`,
             };
           },
         },
       });
       assert.equal(resCbNoFlash.modelUsed, 'custom/qwen4:latest');
-      assert.deepEqual(traceCbNoFlash, ['colab:qwen4:latest']);
+      assert.deepEqual(traceCbNoFlash, ['gemini:gemini-4-helium', 'colab:qwen4:latest']);
+      assert.equal(traceCbNoFlash.some((t) => /flash/i.test(t)), false);
 
       passed += 1;
-      console.log('PASS [3/6]: 90s Hydrogen circuit breaker routing (3.8-flash first when enabled, direct Colab when disabled) verified');
+      console.log('PASS [3/6]: 90s Hydrogen circuit breaker routing (Helium first, then 3.8-flash if enabled, then Colab; 0 Flash when disabled) verified');
     }
 
     // =========================================================================
@@ -383,7 +397,11 @@ async function main(): Promise<void> {
         },
         (err: unknown) => err instanceof FlashApprovalRequiredError
       );
-      assert.deepEqual(traceDisabled, ['gemini:gemini-4-hydrogen', 'colab:qwen4:latest']);
+      assert.deepEqual(traceDisabled, [
+        'gemini:gemini-4-hydrogen',
+        'gemini:gemini-4-helium',
+        'colab:qwen4:latest',
+      ]);
       assert.equal(
         traceDisabled.some((t) => /flash/i.test(t)),
         false,
@@ -469,7 +487,7 @@ async function main(): Promise<void> {
       );
       assert.ok(
         settingsModalSrc.includes('allow-flash-fallback-toggle') &&
-          settingsModalSrc.includes('Hydrogen sonrası yedek olarak') &&
+          settingsModalSrc.includes('gemini-3.8-flash') &&
           settingsModalSrc.includes('Colab qwen4 öncesi'),
         'SettingsModal must render clear gemini-3.8-flash fallback toggle control'
       );

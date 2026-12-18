@@ -263,6 +263,8 @@ async function main(): Promise<void> {
       assert.equal(resColab.modelUsed, 'Colab · qwen4:latest');
       assert.equal(resColab.response.text, '{"ok":"colab_qwen4_fortress"}');
       assert.deepEqual(traceAllFlashHang, [
+        'gemini:gemini-4-helium:FLASH_HANG_1',
+        'gemini:gemini-4-helium:FLASH_HANG_2',
         'gemini:gemini-3.8-flash:FLASH_HANG_1',
         'gemini:gemini-3.8-flash:FLASH_HANG_2',
         'colab:qwen4:latest',
@@ -272,14 +274,14 @@ async function main(): Promise<void> {
         'flash-lite is strictly forbidden'
       );
 
-      // 3B: Full 3-stage timeout cascade: Hydrogen hangs (fast timeout) -> Flash Key #1 hangs ->
-      // Flash Key #2 hangs -> Colab (qwen4:latest) rescues!
+      // 3B: Full 4-stage timeout cascade: Hydrogen hangs (fast timeout) -> Helium K1/K2 hang ->
+      // Flash Key #1/#2 hang -> Colab (qwen4:latest) rescues!
       resetGeminiKeyPoolStateForTests();
       const traceCascade: string[] = [];
       const resCascade = await generateContentWithKeyAndModelFailover({
         keyPool: ['CASCADE_K1', 'CASCADE_K2'],
         requestedModel: 'gemini-4-hydrogen',
-        contents: 'Test full 3-stage timeout cascade' as never,
+        contents: 'Test full 4-stage timeout cascade' as never,
         label: 'v5216_full_cascade_timeout',
         hydrogenFastFailoverMs: 60,
         geminiTimeoutMs: 70,
@@ -311,13 +313,15 @@ async function main(): Promise<void> {
       assert.equal(resCascade.modelUsed, 'Colab · qwen4:latest');
       assert.deepEqual(traceCascade, [
         'gemini:gemini-4-hydrogen:CASCADE_K1',
+        'gemini:gemini-4-helium:CASCADE_K1',
+        'gemini:gemini-4-helium:CASCADE_K2',
         'gemini:gemini-3.8-flash:CASCADE_K1',
         'gemini:gemini-3.8-flash:CASCADE_K2',
         'colab:qwen4:latest',
       ]);
       assert.ok(!traceCascade.some((t) => t.includes('flash-lite')), 'flash-lite is strictly forbidden');
 
-      // allowFlashFallback: false -> Hydrogen keys hang -> straight to Colab, 0 Flash calls!
+      // 3C: allowFlashFallback: false -> Hydrogen & Helium keys hang -> Colab, 0 Flash calls!
       resetGeminiKeyPoolStateForTests();
       const traceNoFlash: string[] = [];
       const resNoFlash = await generateContentWithKeyAndModelFailover({
@@ -355,6 +359,8 @@ async function main(): Promise<void> {
       assert.deepEqual(traceNoFlash, [
         'gemini:gemini-4-hydrogen:HYD_HANG_1',
         'gemini:gemini-4-hydrogen:HYD_HANG_2',
+        'gemini:gemini-4-helium:HYD_HANG_1',
+        'gemini:gemini-4-helium:HYD_HANG_2',
         'colab:qwen4:latest',
       ]);
       assert.equal(
@@ -365,7 +371,7 @@ async function main(): Promise<void> {
 
       passed += 1;
       console.log(
-        'PASS [3/6]: All hanging gemini-3.8-flash keys fall back to Colab qwen4:latest & allowFlashFallback=false shield holds'
+        'PASS [3/6]: All hanging Helium & gemini-3.8-flash keys fall back to Colab qwen4:latest & allowFlashFallback=false shield holds'
       );
     }
 
