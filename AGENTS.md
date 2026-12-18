@@ -1,4 +1,4 @@
-# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v4.5.2)
+# AGENTS.md — Belgesel Stüdyosu v2 Anayasası (v5.2.9)
 
 Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (AI Studio Apps Neon) için bağlayıcı tek kaynaktır.
 
@@ -26,7 +26,7 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 ## 2. Kırmızı Çizgiler (İstisnasız)
 - **Gerçek Veri Dokunulmazlığı:** `projects/gobeklitepe_belgeseli/` ve `media-library/` içindeki gerçek proje/medya dosyalarına ASLA dokunma, değiştirme veya silme.
 - **İzole & Sıfır-API Test:** Tüm otomatik testler YALNIZCA `os.tmpdir()` (`%TEMP%` / `/tmp`) altında çalışır, 0 canlı LLM/API çağrısı yapar ve `finally` bloğunda temizlenir.
-- **LLM Rotası & Flash Yasağı:** `allowFlashFallback: false` kesin varsayılandır. Kullanıcı açıkça onaylamadan ASLA `gemini-3.1-flash-lite` veya `gemini-3.8-flash` kullanılmaz. Ana rota: `gemini-4-hydrogen` → `Colab qwen4:latest`.
+- **LLM Akıllı Failover Rotası & `flash-lite` Yasağı (`v5.2.9`):** Resmi otomatik rota: **`gemini-4-hydrogen` → `gemini-3.8-flash` → `Colab (qwen4:latest)`**. `allowFlashFallback` varsayılan olarak **`true`**'dur (Hydrogen yoğun/hata/90s devre kesici soğumasındayken önce hızlı/akıllı `gemini-3.8-flash` denenir, ardından son kale `Colab qwen4:latest` devreye girer). Kullanıcı `SettingsModal` içinden bu seçeneği kapatırsa (`allowFlashFallback: false`) veya bir istek/test açıkça `allowFlashFallback: false` gönderirse **ASLA hiçbir Flash modeli (`gemini-3.8-flash` dâhil) çağrılmaz** ve doğrudan `Colab (qwen4:latest)` / 0-LLM yedeğe geçilir. **`gemini-3.1-flash-lite` otomatik fallback zincirinde KESİNLİKLE YASAKLIDIR** (yalnızca manuel açık seçimle çağrılabilir). **`gemini-4-helium`** Ayarlar kataloğunda tek tık manuel seçim için hazırdır (varsayılan otomatik zincire körü körüne en başa eklenmez).
 - **Görsel Motor Standardı:** Tüm yeni görsel & thumbnail üretiminde 1. öncelik **`Nano Banana 3`** (`gemini-nano-banana-3`), güvenli yedek `Nano Banana 2.1` → `gemini.google.com/app` zinciridir.
 - **Deterministik Motion Engine:** `motion-engine/` şablonları %100 deterministik `window.setTime(t)` ile çalışır (`0 Math.random()`, `0 setInterval`).
 - **Broadcast Render Disiplini:** `render_v2.py` ses-video `0.0000s` Zero-Drift, `-14.0 LUFS` Broadcast ses, `0-loop` ve `< 0.88x` ağır çekim yasağını korur.
@@ -42,9 +42,10 @@ Bu dosya hem yerel Windows ajanları (Antigravity) hem bulut kodlama ajanları (
 4. Git erişimi varsa: `git status` → `git add -A` → `git commit -m "<özet>"` → `git push origin main` + yeni commit hash raporu.
 5. Bulut AI Studio ortamında `git push` yetkisi yoksa bunu açıkça bildir; değişen/eklenen dosyaların tam listesini ve doğrulama sonuçlarını sun (kullanıcı UI GitHub Sync ile staging repoya senkronlar).
 
-## 4. Sürüm & Yol Haritası Özeti (`v4.5.2`)
-- **Tamamlanan (`v4.4-D` + `v4.5` + `v4.5.1` + `v4.5.2`):**
+## 4. Sürüm & Yol Haritası Özeti (`v5.2.9`)
+- **Tamamlanan (`v4.4-D` .. `v5.2.9`):**
   - `v4.4-D` & `v4.5`: Deepgram `transcript.json` otomatik Türkçe bölüm hizalama (4 sn Chapter Swell), `YZ Resim` anında atomik kayıt (`✓ Kaydedildi`), Sıfır-Gürültü QA kalibrasyonu (`04_qa_auditor.md` + `postFilterVisionIssues` + 0-kota `local_html` HTML metin denetçisi), `DELETE /api/projects/:slug/qa-audit` + `🗑️ Raporu Temizle`, kolay tıklanır `YZ Son Kontrol` aksiyon butonu, `sfx-library/events/` + `vulture_hawk/` uyumu.
   - `v4.5.1`: FFmpeg `-nostdin` + `stdin=DEVNULL` / `stdio: ['ignore', 'pipe', 'pipe']` `%80.8` sıfır-kilitlenme kalkanı & canlı Faz 2/3 blok ilerlemesi (`timeout_sec=300`), atomik `_belgesel_render_tmp/resume_manifest.json` checkpoint (`--resume`), `POST /api/projects/:slug/render-pause` & `render-cancel` & `GET /api/render/active`, `⏸️ Duraklat / ▶️ Kaldığı Yerden Devam Et / ⏹️ İptal Et` + sayfalar arası serbest gezinme ve global üst çubuk canlı render göstergesi, Canvas 2D (`ctx.arc`/`bezierCurveTo`/`lineTo`/`drawPeopleSilhouettes`) & `<svg>` çocuksu 2D çizim yasağı, QA `"düzeltme gerekmez"` süzgeci, tutarlı lokal `BGM: OK` algılama ve `v4.5.1` çevrimdışı görsel kılavuz.
   - `v4.5.2`: Windows çoklu-iş-parçacıklı (`ThreadPoolExecutor`) FFmpeg `subprocess.PIPE` / `conhost.exe` EOF kilitlenmesinin kökten çözümü — `get_subprocess_priority_kwargs()` artık `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW` döndürür; `run_cmd`, `render_subpixel_camera_clip` (`Popen`) ve `loudnorm`/`volumedetect` çağrıları `stdout=DEVNULL` + gerçek `tempfile.TemporaryFile` stderr tanıtıcısı ve varsayılan watchdog zaman aşımı (`600s`, `ffprobe` için `60s`) kullanır; video/animasyon ön hazırlığı (`prep_to_run`) boyunca monoton Faz 1 ilerleme çubuğu (`%0.5 → %12.0` → sahne renderı `%12.0 → %75.0`) canlı yayınlanır.
-- **Sıradaki Adımlar:** (1) Göbeklitepe Altın Final Render + `📦 Yayın Paketi`, (2) Sıfırdan yeni belgesel: **"Baal kimdir, Baal'e nasıl iman edilirdi?"** (`v4.5.2` tam otonom akışıyla).
+  - `v5.2.9`: Akıllı 3 aşamalı LLM failover rotası (`gemini-4-hydrogen` → `gemini-3.8-flash` → `Colab qwen4:latest`), `gemini-3.1-flash-lite` otomatik fallback'tan tamamen çıkarıldı, kullanıcı kontrollü `resolveAllowFlashFallback(...)` (varsayılan `true`, `SettingsModal` anahtarıyla kapatılabilir ve kapatıldığında 0 Flash çağrısı), 90s Hydrogen devre kesicisinde Flash-öncelikli geçiş ve `SettingsModal.tsx` içinde `gemini-4-helium` tek tık manuel seçim hazırlığı.
+- **Sıradaki Adımlar:** (1) Göbeklitepe Altın Final Render + `📦 Yayın Paketi`, (2) Sıfırdan yeni belgesel: **"Baal kimdir, Baal'e nasıl iman edilirdi?"** (`v5.2.9` tam otonom akışıyla).

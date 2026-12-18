@@ -166,13 +166,13 @@ async function runTests(): Promise<void> {
       assert.ok(drawerSrc.includes('(kalan'), 'StockMediaPickerDrawer must show remaining count');
       assert.ok(drawerSrc.includes('batchProcessed === 0'), 'StockMediaPickerDrawer must guard against infinite loop');
 
-      // Flash fallback red-line check
+      // v5.2.9 user-controlled Flash fallback & flash-lite ban check
       const autoClassifySlice = editorApiSrc.slice(
         editorApiSrc.indexOf('export async function autoClassifyMediaIntake('),
         editorApiSrc.indexOf('export interface ResetProjectPlanMediaResponse')
       );
-      assert.ok(autoClassifySlice.includes('allowFlashFallback: false'));
-      assert.ok(!autoClassifySlice.includes('gemini-3.1-flash-lite') && !autoClassifySlice.includes('gemini-3.8-flash'));
+      assert.ok(autoClassifySlice.includes('resolveAllowFlashFallback('));
+      assert.ok(!autoClassifySlice.includes('gemini-3.1-flash-lite'));
 
       passed += 1;
       console.log('PASS [1/5]: Batched classifyAndOrganizeIntake({ maxItems }) + live %/N/M/Durdur wiring verified');

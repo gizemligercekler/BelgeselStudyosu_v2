@@ -853,7 +853,6 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
           ids: [itemId],
           onlySuggest: true,
           renameDiskFile: true,
-          allowFlashFallback: false,
         },
         editorSettings
       );
@@ -1096,7 +1095,6 @@ export const StockMediaPickerDrawer: React.FC<StockMediaPickerDrawerProps> = ({
             onlySuggest: false,
             renameDiskFile: true,
             useLlm: true,
-            allowFlashFallback: false,
           },
           editorSettings,
           controller.signal

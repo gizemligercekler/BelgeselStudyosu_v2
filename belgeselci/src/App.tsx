@@ -691,6 +691,10 @@ export default function App() {
     customLlmBaseUrl: mergedSettingsSource?.customLlmBaseUrl || '',
     customLlmModel: mergedSettingsSource?.customLlmModel || '',
     customLlmApiKey: mergedSettingsSource?.customLlmApiKey || '',
+    allowFlashFallback:
+      typeof mergedSettingsSource?.allowFlashFallback === 'boolean'
+        ? mergedSettingsSource.allowFlashFallback
+        : DEFAULT_EDITOR_SETTINGS.allowFlashFallback !== false,
   });
   const [planPrefs, setPlanPrefs] = useState<PlanPreferences>({
     maxSceneSec:
@@ -1320,7 +1324,8 @@ export default function App() {
           mergedDefaults.llmProvider ||
           mergedDefaults.alignmentModel ||
           mergedDefaults.customLlmBaseUrl !== undefined ||
-          mergedDefaults.customLlmModel !== undefined
+          mergedDefaults.customLlmModel !== undefined ||
+          typeof mergedDefaults.allowFlashFallback === 'boolean'
         ) {
           setSettings((prev) => ({
             ...prev,
@@ -1333,6 +1338,9 @@ export default function App() {
             ...(typeof mergedDefaults.customLlmModel === 'string' &&
             mergedDefaults.customLlmModel.trim()
               ? { customLlmModel: mergedDefaults.customLlmModel }
+              : {}),
+            ...(typeof mergedDefaults.allowFlashFallback === 'boolean'
+              ? { allowFlashFallback: mergedDefaults.allowFlashFallback }
               : {}),
           }));
         }
@@ -1483,6 +1491,7 @@ export default function App() {
       alignmentModel: settings.alignmentModel || DEFAULT_EDITOR_SETTINGS.alignmentModel,
       customLlmBaseUrl: settings.customLlmBaseUrl || '',
       customLlmModel: settings.customLlmModel || '',
+      allowFlashFallback: settings.allowFlashFallback !== false,
     };
     const sig = JSON.stringify(serverPatch);
     if (!studioDefaultsHydratedRef.current) {

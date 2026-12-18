@@ -162,8 +162,23 @@ export function formatActiveLlmEngineLabel(settings?: EditorSettings): string {
 }
 
 /**
- * Builds standard JSON request headers carrying both Gemini API key override and
- * Colab / OpenAI-compatible custom LLM routing settings.
+ * v5.2.9 — Resolves whether `gemini-3.8-flash` fallback after Hydrogen is permitted.
+ * Defaults to `true`; explicit `false` or SettingsModal `settings.allowFlashFallback === false`
+ * strictly disables all Flash models.
+ */
+export function resolveAllowFlashFallback(
+  explicit?: boolean,
+  settings?: Pick<EditorSettings, 'allowFlashFallback'>,
+  defaultValue = true
+): boolean {
+  if (typeof explicit === 'boolean') return explicit;
+  if (typeof settings?.allowFlashFallback === 'boolean') return settings.allowFlashFallback;
+  return defaultValue;
+}
+
+/**
+ * Builds standard JSON request headers carrying Gemini API key override, selected Gemini model,
+ * allowFlashFallback user preference, and Colab / OpenAI-compatible custom LLM routing settings.
  */
 export function buildLlmJsonHeaders(
   settings: EditorSettings,
@@ -174,6 +189,9 @@ export function buildLlmJsonHeaders(
   };
   if (settings.customApiKey?.trim()) {
     headers['x-gemini-api-key'] = settings.customApiKey.trim();
+  }
+  if (settings.alignmentModel?.trim()) {
+    headers['x-gemini-model'] = settings.alignmentModel.trim();
   }
   const provider = settings.llmProvider || 'gemini';
   headers['x-llm-provider'] = provider;
@@ -186,9 +204,12 @@ export function buildLlmJsonHeaders(
   if (settings.customLlmApiKey?.trim()) {
     headers['x-custom-llm-api-key'] = settings.customLlmApiKey.trim();
   }
-  if (options?.allowFlashFallback === true) {
-    headers['x-allow-flash-fallback'] = 'true';
-  }
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
+  headers['x-allow-flash-fallback'] = effectiveAllowFlash ? 'true' : 'false';
   return headers;
 }
 
@@ -501,7 +522,7 @@ async function runSingleFetch<T>(
 
 /**
  * Sends a Gemini alignment request with automatic Free Tier model failover
- * (gemini-4-hydrogen -> gemini-3.1-flash-lite -> gemini-3.8-flash) and countdown retries.
+ * (gemini-4-hydrogen -> gemini-3.8-flash -> Colab qwen4:latest) and countdown retries.
  */
 async function sendWithModelFailover<T>(
   url: string,
@@ -769,10 +790,13 @@ export async function transcribeAudioInChunks(
   return allSegments.sort((a, b) => a.startSec - b.startSec);
 }
 
-function buildAlignmentModelChain(preferredModel?: string, allowFlashFallback = false): string[] {
+export function buildAlignmentModelChain(
+  preferredModel?: string,
+  allowFlashFallback = true
+): string[] {
   const primary = preferredModel?.trim() || 'gemini-4-hydrogen';
   const order = allowFlashFallback
-    ? [primary, 'gemini-4-hydrogen', 'gemini-3.1-flash-lite', 'gemini-3.8-flash']
+    ? [primary, 'gemini-4-hydrogen', 'gemini-3.8-flash']
     : [/flash/i.test(primary) ? 'gemini-4-hydrogen' : primary, 'gemini-4-hydrogen'];
   return Array.from(new Set(order));
 }
@@ -789,7 +813,8 @@ export async function alignImagesWithTranscript(
   settings: EditorSettings,
   callbacks?: ApiCallOptions & { timingPlan?: TimingPlanEntry[] }
 ): Promise<{ scenes: TimelineScene[]; modelUsed: string }> {
-  const modelChain = buildAlignmentModelChain(settings.alignmentModel);
+  const effectiveAllowFlash = resolveAllowFlashFallback(undefined, settings, true);
+  const modelChain = buildAlignmentModelChain(settings.alignmentModel, effectiveAllowFlash);
 
   const { data, usedModelIndex } = await sendWithModelFailover<{
     alignments: Array<{
@@ -2678,11 +2703,16 @@ export async function autoFillProjectStock(
   settings?: EditorSettings,
   options?: { signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<AutoFillProjectStockResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
     : {
         'Content-Type': 'application/json',
-        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
       };
   if (studioFlow?.pexelsApiKey?.trim()) {
     headers['x-pexels-key'] = studioFlow.pexelsApiKey.trim();
@@ -2699,7 +2729,7 @@ export async function autoFillProjectStock(
         projectSlug,
         preferLocalLibrary: studioFlow?.preferLocalLibrary !== false,
         aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
-        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
+        allowFlashFallback: effectiveAllowFlash,
         ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -2777,11 +2807,16 @@ export async function fillShortVideoMultiClips(
   settings?: EditorSettings,
   options?: { skipBudgetChecked?: boolean; signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<FillMultiClipsResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
     : {
         'Content-Type': 'application/json',
-        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
       };
   const result = await runSingleFetch<FillMultiClipsResponse>(
     '/api/stock/fill-multi-clips',
@@ -2792,7 +2827,7 @@ export async function fillShortVideoMultiClips(
         projectSlug,
         aiMediaCuratorEnabled: studioFlow?.aiMediaCuratorEnabled !== false,
         ...(options?.skipBudgetChecked === true ? { skipBudgetChecked: true } : {}),
-        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
+        allowFlashFallback: effectiveAllowFlash,
         ...(settings?.alignmentModel ? { model: settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -2904,16 +2939,29 @@ export async function autoClassifyMediaIntake(
     maxItems?: number;
     includeManualReview?: boolean;
     excludeRelPaths?: string[];
+    allowFlashFallback?: boolean;
   }
 ): Promise<AutoClassifyMediaIntakeResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
-    : { 'Content-Type': 'application/json' };
-  // Enforce central router Hydrogen -> Colab qwen4:latest, NEVER unauthorized Flash
-  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
-  delete headers['x-allow-flash-fallback'];
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
+    : {
+        'Content-Type': 'application/json',
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
+      };
+  // Smart v5.2.9 router: Hydrogen -> gemini-3.8-flash (when enabled) -> Colab qwen4:latest
+  if (
+    settings?.llmProvider !== 'custom_openai' &&
+    settings?.llmProvider !== 'custom_with_gemini_fallback'
+  ) {
+    headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  }
 
-  const bodyPayload: Record<string, unknown> = { allowFlashFallback: false };
+  const bodyPayload: Record<string, unknown> = { allowFlashFallback: effectiveAllowFlash };
   if (typeof options?.maxItems === 'number' && Number.isFinite(options.maxItems) && options.maxItems > 0) {
     bodyPayload.maxItems = Math.max(1, Math.min(50, Math.floor(options.maxItems)));
   }
@@ -2959,22 +3007,39 @@ export async function resetProjectPlanMedia(
     backupAiImagesToLibrary?: boolean;
     autoClassify?: boolean;
     settings?: EditorSettings;
+    allowFlashFallback?: boolean;
   }
 ): Promise<ResetProjectPlanMediaResponse> {
   const backupAiImagesToLibrary = options?.backupAiImagesToLibrary !== false;
   const autoClassify = options?.autoClassify !== false;
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    options?.settings,
+    true
+  );
   const headers: Record<string, string> = options?.settings
-    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: false })
-    : { 'Content-Type': 'application/json' };
-  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
-  delete headers['x-allow-flash-fallback'];
+    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: effectiveAllowFlash })
+    : {
+        'Content-Type': 'application/json',
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
+      };
+  if (
+    options?.settings?.llmProvider !== 'custom_openai' &&
+    options?.settings?.llmProvider !== 'custom_with_gemini_fallback'
+  ) {
+    headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  }
 
   const result = await runSingleFetch<ResetProjectPlanMediaResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/reset-plan-media`,
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({ backupAiImagesToLibrary, autoClassify }),
+      body: JSON.stringify({
+        backupAiImagesToLibrary,
+        autoClassify,
+        allowFlashFallback: effectiveAllowFlash,
+      }),
     },
     'Plan ve medya sıfırlama'
   );
@@ -3052,11 +3117,16 @@ export async function renderProjectMotionGraphics(
   settings?: EditorSettings,
   options?: { signal?: AbortSignal; allowFlashFallback?: boolean }
 ): Promise<RenderMotionResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
   const headers = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
     : {
         'Content-Type': 'application/json',
-        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
       };
   const result = await runSingleFetch<RenderMotionResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/render-motion`,
@@ -3125,11 +3195,16 @@ export async function startMotionBatchRender(
   settings?: EditorSettings,
   options?: { allowFlashFallback?: boolean }
 ): Promise<MotionBatchResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    settings,
+    true
+  );
   const headers = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: options?.allowFlashFallback })
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
     : {
         'Content-Type': 'application/json',
-        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
       };
   const result = await runSingleFetch<MotionBatchResponse>(
     `/api/projects/${encodeURIComponent(projectSlug)}/render-motion-batch`,
@@ -4060,11 +4135,16 @@ export async function fillMissingAiScenesFromArchive(
     allowFlashFallback?: boolean;
   }
 ): Promise<FillMissingAiFromArchiveResponse> {
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    options?.allowFlashFallback,
+    options?.settings,
+    true
+  );
   const headers: Record<string, string> = options?.settings
-    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: options?.allowFlashFallback })
+    ? buildLlmJsonHeaders(options.settings, { allowFlashFallback: effectiveAllowFlash })
     : {
         'Content-Type': 'application/json',
-        ...(options?.allowFlashFallback === true ? { 'x-allow-flash-fallback': 'true' } : {}),
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
       };
   const result = await runSingleFetch<FillMissingAiFromArchiveResponse>(
     '/api/local-library/fill-missing-ai-scenes',
@@ -4074,7 +4154,7 @@ export async function fillMissingAiScenesFromArchive(
       body: JSON.stringify({
         projectSlug,
         aiMediaCuratorEnabled: options?.aiMediaCuratorEnabled !== false,
-        ...(options?.allowFlashFallback === true ? { allowFlashFallback: true } : {}),
+        allowFlashFallback: effectiveAllowFlash,
         ...(options?.settings?.alignmentModel ? { model: options.settings.alignmentModel } : {}),
         scenes: scenes.map((sc) => ({
           id: sc.id,
@@ -4867,7 +4947,7 @@ export async function generateScriptWithStudioApi(
   estimatedMinutes: number;
   health: ScriptHealthReport;
 }> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<{
     ok: boolean;
     script: string;
@@ -4904,7 +4984,7 @@ export async function interpretDirectorCommandApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<import('../types/editor').DirectorInterpretResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<import('../types/editor').DirectorInterpretResponse>(
     '/api/assistant/interpret',
     {
@@ -4933,7 +5013,7 @@ export async function fixQaSceneHtmlApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<import('../types/editor').QaFixHtmlResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<import('../types/editor').QaFixHtmlResponse>(
     '/api/qa/fix-html',
     {
@@ -5056,7 +5136,7 @@ export async function autoFixSafeQaApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<import('../types/editor').QaAutoFixSafeResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<import('../types/editor').QaAutoFixSafeResponse>(
     '/api/qa/auto-fix-safe',
     {
@@ -5186,7 +5266,7 @@ export async function generateYoutubePackageApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<import('../types/editor').YoutubePackagerGenerateResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<import('../types/editor').YoutubePackagerGenerateResponse>(
     '/api/publish/generate',
     {
@@ -5354,7 +5434,7 @@ export async function generateVideoJobsApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<VideoDirectorGenerateJobsResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<VideoDirectorGenerateJobsResponse>(
     '/api/video-director/generate-jobs',
     {
@@ -5429,7 +5509,7 @@ export async function generateMusicPromptApi(
   settings: EditorSettings,
   signal?: AbortSignal
 ): Promise<MusicDirectorGenerateResponse> {
-  const headers = buildLlmJsonHeaders(settings, { allowFlashFallback: false });
+  const headers = buildLlmJsonHeaders(settings);
   const result = await runSingleFetch<MusicDirectorGenerateResponse>(
     '/api/music/generate',
     {
@@ -5532,7 +5612,7 @@ export async function cleanArchiveNamesApi(
     onlySuggest?: boolean;
     renameDiskFile?: boolean;
     useLlm?: boolean;
-    allowFlashFallback?: false;
+    allowFlashFallback?: boolean;
   },
   settingsOrSignal?: EditorSettings | AbortSignal,
   maybeSignal?: AbortSignal
@@ -5544,18 +5624,30 @@ export async function cleanArchiveNamesApi(
   const settings = isSignalArg ? undefined : (settingsOrSignal as EditorSettings | undefined);
   const signal = isSignalArg ? (settingsOrSignal as AbortSignal) : maybeSignal;
 
+  const effectiveAllowFlash = resolveAllowFlashFallback(
+    payload.allowFlashFallback,
+    settings,
+    true
+  );
   const headers: Record<string, string> = settings
-    ? buildLlmJsonHeaders(settings, { allowFlashFallback: false })
-    : { 'Content-Type': 'application/json' };
-  headers['x-llm-provider'] = 'gemini_with_custom_fallback';
-  delete headers['x-allow-flash-fallback'];
+    ? buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })
+    : {
+        'Content-Type': 'application/json',
+        'x-allow-flash-fallback': effectiveAllowFlash ? 'true' : 'false',
+      };
+  if (
+    settings?.llmProvider !== 'custom_openai' &&
+    settings?.llmProvider !== 'custom_with_gemini_fallback'
+  ) {
+    headers['x-llm-provider'] = 'gemini_with_custom_fallback';
+  }
 
   const result = await runSingleFetch<ArchiveCleanNamesResponse>(
     '/api/archive/items/clean-names',
     {
       method: 'POST',
       headers,
-      body: JSON.stringify({ ...payload, allowFlashFallback: false }),
+      body: JSON.stringify({ ...payload, allowFlashFallback: effectiveAllowFlash }),
     },
     'Arşiv Temiz Türkçe İsimlendirme',
     signal

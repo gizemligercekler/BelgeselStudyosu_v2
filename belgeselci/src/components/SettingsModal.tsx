@@ -68,11 +68,11 @@ const DEEPGRAM_MODEL_OPTIONS: Array<{ id: DeepgramModel; label: string; note: st
   },
 ];
 
-const ALIGNMENT_MODEL_OPTIONS = [
-  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Önerilen · Free Tier)' },
-  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Yalnızca Manuel Seçim)' },
-  { id: 'gemini-3.1-flash-lite', label: 'gemini-3.1-flash-lite (Yalnızca Manuel Seçim)' },
-];
+export const ALIGNMENT_MODEL_OPTIONS = [
+  { id: 'gemini-4-hydrogen', label: 'gemini-4-hydrogen (Önerilen · Varsayılan)' },
+  { id: 'gemini-4-helium', label: 'gemini-4-helium (Yakında · Tek Tık Hazır)' },
+  { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash (Hızlı / Akıllı Yedek)' },
+] as const;
 
 const MEDIA_RATIO_FIELDS: Array<{
   key: SceneMediaType;
@@ -245,6 +245,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [customLlmBaseUrl, setCustomLlmBaseUrl] = useState(settings.customLlmBaseUrl || '');
   const [customLlmModel, setCustomLlmModel] = useState(settings.customLlmModel || '');
   const [customLlmApiKey, setCustomLlmApiKey] = useState(settings.customLlmApiKey || '');
+  const [allowFlashFallback, setAllowFlashFallback] = useState<boolean>(
+    settings.allowFlashFallback !== false
+  );
   const [showCustomLlmKey, setShowCustomLlmKey] = useState(false);
   const [isTestingCustomLlm, setIsTestingCustomLlm] = useState(false);
   const [customLlmTestResult, setCustomLlmTestResult] = useState<CustomLlmTestResponse | null>(
@@ -328,6 +331,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setCustomLlmBaseUrl(settings.customLlmBaseUrl || '');
       setCustomLlmModel(settings.customLlmModel || '');
       setCustomLlmApiKey(settings.customLlmApiKey || '');
+      setAllowFlashFallback(settings.allowFlashFallback !== false);
       setCustomLlmTestResult(null);
       setSoundNotifyEnabled(isSoundNotificationsEnabled());
       setDesktopNotifyEnabled(isDesktopNotificationsEnabled());
@@ -431,6 +435,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       customLlmBaseUrl: customLlmBaseUrl.trim(),
       customLlmModel: customLlmModel.trim(),
       customLlmApiKey: customLlmApiKey.trim(),
+      allowFlashFallback,
     };
     const nextStudioFlow: StudioFlowSettings = {
       automationMode,
@@ -617,7 +622,73 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         {opt.label}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomLlmModel('qwen4:latest');
+                        if (llmProvider === 'gemini') {
+                          setLlmProvider('gemini_with_custom_fallback');
+                        }
+                      }}
+                      className={`rounded border px-2 py-1 font-mono text-[11px] transition-colors ${
+                        (llmProvider === 'custom_openai' ||
+                          llmProvider === 'custom_with_gemini_fallback' ||
+                          llmProvider === 'gemini_with_custom_fallback') &&
+                        (customLlmModel.trim() || 'qwen4:latest') === 'qwen4:latest'
+                          ? 'border-sky-400/50 bg-sky-500/15 text-sky-100'
+                          : 'border-white/[0.08] bg-[#0B0F17] text-[#94A3B8] hover:border-white/[0.16] hover:text-[#F1F5F9]'
+                      }`}
+                    >
+                      Colab qwen4:latest (Son Kale)
+                    </button>
                   </div>
+                  <p className="text-[11px] leading-relaxed text-[#64748B]">
+                    <span className="font-mono text-[#94A3B8]">gemini-4-helium</span> yayınlandığında tek tıkla birincil model olarak seçebilirsiniz; varsayılan otomatik zincire eklenmediği için 404 gecikmesi oluşturmaz.
+                  </p>
+                </div>
+
+                {/* v5.2.9 — User-controlled gemini-3.8-flash fallback toggle (default ON) */}
+                <div className="flex items-start justify-between gap-3 rounded-md border border-white/[0.08] bg-[#0B0F17]/75 px-3 py-2.5">
+                  <div className="space-y-0.5">
+                    <label
+                      htmlFor="allow-flash-fallback-toggle"
+                      className="block cursor-pointer text-xs font-medium text-[#E2E8F0]"
+                    >
+                      Hydrogen sonrası yedek olarak{' '}
+                      <span className="font-mono text-[#FDE68A]">gemini-3.8-flash</span> dene
+                      (Hızlı/Akıllı, Colab qwen4 öncesi)
+                    </label>
+                    <p className="text-[11px] leading-relaxed text-[#64748B]">
+                      {allowFlashFallback ? (
+                        <>
+                          Aktif rota:{' '}
+                          <span className="font-mono text-[#CBD5E1]">
+                            {alignmentModel.trim() || 'gemini-4-hydrogen'} → gemini-3.8-flash → Colab (qwen4:latest)
+                          </span>
+                          . <span className="font-mono text-[#94A3B8]">gemini-3.1-flash-lite</span> otomatik yedekte asla çağrılmaz.
+                        </>
+                      ) : (
+                        <>
+                          Flash yedeği kapalı: hiçbir Flash modeli çağrılmaz; Hydrogen yoğunluğunda doğrudan{' '}
+                          <span className="font-mono text-[#CBD5E1]">Colab (qwen4:latest)</span> / 0-LLM yedeğe geçilir.
+                        </>
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    id="allow-flash-fallback-toggle"
+                    type="button"
+                    role="switch"
+                    aria-checked={allowFlashFallback}
+                    onClick={() => setAllowFlashFallback((v) => !v)}
+                    className={`mt-0.5 shrink-0 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      allowFlashFallback
+                        ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
+                        : 'border-white/[0.1] bg-[#131924] text-[#94A3B8]'
+                    }`}
+                  >
+                    {allowFlashFallback ? 'Açık' : 'Kapalı'}
+                  </button>
                 </div>
 
                 <div className="space-y-2 pt-1">
@@ -670,17 +741,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {(
                     [
-                      { id: 'gemini', label: 'Gemini API', sub: '6 anahtarlı rotasyon' },
+                      {
+                        id: 'gemini',
+                        label: 'Gemini API',
+                        sub: allowFlashFallback
+                          ? 'Hydrogen → 3.8-flash (6 anahtar)'
+                          : 'Yalnızca Hydrogen (Flash kapalı)',
+                      },
                       { id: 'custom_openai', label: 'Colab / Özel Sunucu', sub: 'Sadece özel GPU' },
                       {
                         id: 'custom_with_gemini_fallback',
                         label: 'Önce Colab → Hydrogen',
-                        sub: 'Colab kapalıysa Hydrogen yedek (sormadan Flash yok)',
+                        sub: allowFlashFallback
+                          ? 'Colab kapalıysa Hydrogen → 3.8-flash'
+                          : 'Colab kapalıysa yalnızca Hydrogen (Flash kapalı)',
                       },
                       {
                         id: 'gemini_with_custom_fallback',
-                        label: 'Önce Hydrogen → 503/Hata Olursa Direkt Colab',
-                        sub: 'Hydrogen ↔ Colab arası geçiş (onaysız Flash kesinlikle kapalı)',
+                        label: allowFlashFallback
+                          ? 'Hydrogen → 3.8-flash → Colab'
+                          : 'Önce Hydrogen → Direkt Colab',
+                        sub: allowFlashFallback
+                          ? 'Akıllı 3 aşamalı rota (Colab qwen4 son kale)'
+                          : 'Hydrogen ↔ Colab arası geçiş (Flash kapalı)',
                       },
                     ] as const
                   ).map((opt) => (

@@ -77,6 +77,7 @@ export interface StudioDefaults {
   alignmentModel?: string;
   customLlmBaseUrl?: string;
   customLlmModel?: string;
+  allowFlashFallback?: boolean;
   updatedAt?: string;
 }
 
@@ -104,6 +105,7 @@ export const DEFAULT_STUDIO_DEFAULTS: Readonly<StudioDefaults> = Object.freeze({
   zoomRate: 0.65,
   playerVolume: 1.0,
   playerMuted: false,
+  allowFlashFallback: true,
 });
 
 function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
@@ -284,6 +286,9 @@ export function sanitizeStudioDefaultsPatch(
   if (customLlmBaseUrl !== undefined) out.customLlmBaseUrl = customLlmBaseUrl;
   const customLlmModel = sanitizeOptionalString(obj.customLlmModel, 160);
   if (customLlmModel !== undefined) out.customLlmModel = customLlmModel;
+  if (typeof obj.allowFlashFallback === 'boolean') {
+    out.allowFlashFallback = obj.allowFlashFallback;
+  }
 
   return out;
 }

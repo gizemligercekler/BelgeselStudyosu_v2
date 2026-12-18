@@ -8085,6 +8085,13 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
           const usedColab = Boolean(
             visionRes.modelUsed && /(colab|qwen|custom)/i.test(visionRes.modelUsed)
           );
+          const usedFallbackFromHydrogen = Boolean(
+            usedColab ||
+              (visionRes.modelUsed &&
+                visionRes.fallbackFrom &&
+                /hydrogen/i.test(visionRes.fallbackFrom) &&
+                !/hydrogen/i.test(visionRes.modelUsed))
+          );
           const hydrogenHit503Or429 =
             visionRes.hydrogenFailedStatus === 503 ||
             visionRes.hydrogenFailedStatus === 429 ||
@@ -8095,13 +8102,13 @@ export async function runQualityAudit(options: RunQualityAuditOptions): Promise<
                   visionRes.fallbackReason || ''
                 )
             );
-          if (usedColab && hydrogenHit503Or429) {
+          if (usedFallbackFromHydrogen && hydrogenHit503Or429) {
             consecutiveHydrogenBusyFallback += 1;
             if (consecutiveHydrogenBusyFallback >= 2) {
               hydrogenCooldownUntil = nowFn() + Math.max(0, hydrogenCircuitCooldownMs);
               consecutiveHydrogenBusyFallback = 0;
             }
-          } else if (!usedColab) {
+          } else if (!usedFallbackFromHydrogen) {
             consecutiveHydrogenBusyFallback = 0;
           }
         }

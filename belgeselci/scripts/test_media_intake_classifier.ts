@@ -29,8 +29,8 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's1_media_library');
-      const antikDir = path.join(libRoot, 'antik_anadolu');
-      const dinlerDir = path.join(libRoot, 'dinler_tarihi');
+      const antikDir = path.join(libRoot, 'Antik_Mimari');
+      const dinlerDir = path.join(libRoot, 'Dinler_Tarihi');
       const yzArsivDir = path.join(libRoot, 'yeni_kategoriler', '_yz_arsiv');
       const manuelIgnoreDir = path.join(libRoot, 'yeni_kategoriler', '_manuel_inceleme');
       await fsp.mkdir(antikDir, { recursive: true });
@@ -85,7 +85,7 @@ async function runTests() {
       assert.equal(preScan.pendingCount, 1, 'Should find exactly 1 pending file (ignoring _manuel_inceleme & dotfiles)');
       assert.equal(preScan.aiArchiveCount, 1);
       assert.equal(preScan.manualCount, 0);
-      assert.deepEqual(preScan.existingCategories, ['antik_anadolu', 'dinler_tarihi']);
+      assert.deepEqual(preScan.existingCategories, ['Antik_Mimari', 'Dinler_Tarihi']);
       assert.equal(preScan.files[0].meta?.chapterTitle, 'Bölüm 2: Taşa Kazınan Semboller');
 
       let capturedPrompt = '';
@@ -103,7 +103,7 @@ async function runTests() {
 [
   {
     "index": 0,
-    "category": "antik_anadolu",
+    "category": "Antik_Mimari",
     "slugName": "Neolitik Göbeklitepe T-Sütun",
     "titleTr": "Göbeklitepe T Sütun Tilki Kabartması",
     "era": "Neolitik Çağ",
@@ -139,7 +139,7 @@ async function runTests() {
       // Verify local_library.json was synced immediately so AI Media Curator sees the new item
       const activeLib = readActiveLocalLibrary(localLibJson, { checkFileExists: true });
       assert.equal(activeLib.items.length, 1, 'AI Media Curator must immediately see newly classified file');
-      assert.equal(activeLib.items[0].category, 'antik_anadolu');
+      assert.equal(activeLib.items[0].category, 'Antik_Mimari');
       assert.equal(activeLib.items[0].filename, expectedFilename);
       assert.equal(activeLib.items[0].originGuess, 'ai');
       console.log('[PASS] Scenario 1: Metadata AI image moved, smartly renamed, meta cleaned & catalog synced');
@@ -151,8 +151,8 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's2_media_library');
-      const antikDir = path.join(libRoot, 'antik_anadolu');
-      const dinlerDir = path.join(libRoot, 'dinler_tarihi');
+      const antikDir = path.join(libRoot, 'Antik_Mimari');
+      const dinlerDir = path.join(libRoot, 'Dinler_Tarihi');
       const intakeDir = path.join(libRoot, 'yeni_kategoriler');
       await fsp.mkdir(antikDir, { recursive: true });
       await fsp.mkdir(dinlerDir, { recursive: true });
@@ -171,7 +171,7 @@ async function runTests() {
           text: JSON.stringify([
             {
               index: 0,
-              category: 'antik_anadolu',
+              category: 'Antik_Mimari',
               slugName: 'belirsiz_gorsel',
               tags: ['belirsiz'],
               confidence: 0.35,
@@ -180,7 +180,7 @@ async function runTests() {
             },
             {
               index: 1,
-              category: 'dinler_tarihi',
+              category: 'Dinler_Tarihi',
               slugName: 'belirsiz_kare',
               tags: ['belirsiz'],
               confidence: 0.4,
@@ -219,7 +219,7 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's3_media_library');
-      const dinlerDir = path.join(libRoot, 'dinler_tarihi');
+      const dinlerDir = path.join(libRoot, 'Dinler_Tarihi');
       const intakeDir = path.join(libRoot, 'yeni_kategoriler');
       await fsp.mkdir(dinlerDir, { recursive: true });
       await fsp.mkdir(intakeDir, { recursive: true });
@@ -255,7 +255,7 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's4_media_library');
-      const antikDir = path.join(libRoot, 'antik_anadolu');
+      const antikDir = path.join(libRoot, 'Antik_Mimari');
       const yzDir = path.join(libRoot, 'yeni_kategoriler', '_yz_arsiv');
       await fsp.mkdir(antikDir, { recursive: true });
       await fsp.mkdir(yzDir, { recursive: true });
@@ -344,7 +344,7 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's5_media_library');
-      const antikDir = path.join(libRoot, 'antik_anadolu');
+      const antikDir = path.join(libRoot, 'Antik_Mimari');
       await fsp.mkdir(antikDir, { recursive: true });
 
       const projectDir = path.join(tempRoot, 's5_project');
@@ -420,7 +420,7 @@ async function runTests() {
             text: JSON.stringify([
               {
                 index: 0,
-                category: 'antik_anadolu',
+                category: 'Antik_Mimari',
                 slugName: isSumer ? 'sumer_civi_yazisi_kil_tablet' : 'alacahoyuk_bronz_gunes_kursu',
                 tags: ['antik', 'anadolu', 'arkeoloji', 'tarih'],
                 confidence: 0.92,
@@ -443,7 +443,7 @@ async function runTests() {
     // =========================================================================
     {
       const libRoot = path.join(tempRoot, 's6_media_library');
-      const antikDir = path.join(libRoot, 'antik_anadolu');
+      const antikDir = path.join(libRoot, 'Antik_Mimari');
       const yzDir = path.join(libRoot, 'yeni_kategoriler', '_yz_arsiv');
       await fsp.mkdir(antikDir, { recursive: true });
       await fsp.mkdir(yzDir, { recursive: true });
@@ -486,7 +486,7 @@ async function runTests() {
                 img.filename === 'IMG_4821.png'
                   ? {
                       index: img.index,
-                      category: 'antik_anadolu',
+                      category: 'Antik_Mimari',
                       slugName: 'neolitik_gobeklitepe_akbaba_tas',
                       titleTr: 'Göbeklitepe Akbaba Taş Kabartması',
                       era: 'Neolitik Çağ',
@@ -537,7 +537,7 @@ async function runTests() {
         antikDir,
         `neolitik_gobeklitepe_akbaba_tas_${imgSha.slice(0, 6)}.png`
       );
-      assert.equal(fs.existsSync(expectedVisionTarget), true, 'Vision-classified image must exist in antik_anadolu/');
+      assert.equal(fs.existsSync(expectedVisionTarget), true, 'Vision-classified image must exist in Antik_Mimari/');
       assert.equal(fs.existsSync(opaqueImgPath), false);
 
       const manualDir = path.join(libRoot, 'yeni_kategoriler', '_manuel_inceleme');
@@ -547,7 +547,7 @@ async function runTests() {
       // Verify local_library.json includes the Vision-classified image
       const activeLib = readActiveLocalLibrary(localLibJson, { checkFileExists: true });
       assert.equal(activeLib.items.length, 1);
-      assert.equal(activeLib.items[0].category, 'antik_anadolu');
+      assert.equal(activeLib.items[0].category, 'Antik_Mimari');
 
       // Verify infinite loop is permanently gone
       const afterScan = await scanPendingIntake(libRoot);

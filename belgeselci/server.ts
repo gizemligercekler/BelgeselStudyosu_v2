@@ -184,7 +184,6 @@ import {
   fixSceneCustomHtmlWithAi,
   getQualityAuditProgress,
   patchQualityAuditIssueDismissed,
-  QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
   QA_HTML_FIX_MAX_TOKENS,
   QA_HTML_FIX_TIMEOUT_MS,
   readQualityAuditState,
@@ -247,7 +246,6 @@ import {
   type ScriptTone,
 } from './server/scriptArchitect.ts';
 import {
-  DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
   DIRECTOR_ASSISTANT_MAX_TOKENS,
   DIRECTOR_ASSISTANT_TIMEOUT_MS,
   DIRECTOR_COMMAND_MAX_CHARS,
@@ -262,7 +260,6 @@ import {
   buildYoutubePackagerPrompt,
   computeYoutubeChapters,
   generateYoutubePackageWithAi,
-  YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
   YOUTUBE_PACKAGER_COLAB_TIMEOUT_MS,
   YOUTUBE_PACKAGER_HYDROGEN_TIMEOUT_MS,
   YOUTUBE_PACKAGER_NEON_HIGH_SUGGESTION,
@@ -279,7 +276,6 @@ import {
   generateVideoJobsWithAi,
   saveVideoJobsFile,
   selectGoldenVideoScenes,
-  VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
   VIDEO_DIRECTOR_COLAB_TIMEOUT_MS,
   VIDEO_DIRECTOR_DEFAULT_DURATION_SEC,
   VIDEO_DIRECTOR_DEFAULT_MAX_CLIPS,
@@ -295,7 +291,6 @@ import {
 import {
   buildMusicDirectorPrompt,
   generateMusicPromptWithAi,
-  MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
   MUSIC_DIRECTOR_COLAB_TIMEOUT_MS,
   MUSIC_DIRECTOR_HYDROGEN_TIMEOUT_MS,
   MUSIC_DIRECTOR_NEON_HIGH_SUGGESTION,
@@ -412,7 +407,17 @@ const STUDIO_DEFAULTS_FILE = path.resolve(__dirname, 'studio-defaults.json');
 const API_KEYS_FILE = path.resolve(WORKSPACE_ROOT, 'media-library', 'api_keys.txt');
 export const GEMINI_MODEL_FAILOVER_CHAIN = [
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+] as const;
+
+/**
+ * Available selectable Gemini models in SettingsModal (v5.2.9).
+ * `gemini-4-helium` is prepared for instant 1-click selection once released,
+ * and is NEVER injected automatically into the default failover chain to avoid 404 latency.
+ */
+export const SELECTABLE_GEMINI_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-4-helium',
   'gemini-3.8-flash',
 ] as const;
 
@@ -4089,11 +4094,39 @@ export function isFlashModelName(model?: string): boolean {
   return /flash/i.test(String(model || '').trim());
 }
 
+/**
+ * v5.2.9 — User-controlled `allowFlashFallback` resolver.
+ * - Default is `true` so Hydrogen automatically falls back to smart/fast `gemini-3.8-flash`
+ *   before falling back to Colab (`qwen4:latest`).
+ * - Whenever the caller/test explicitly passes `false` OR the user disables it in SettingsModal
+ *   (`llmConfig.allowFlashFallback === false`), returns `false` and NO Flash model is ever invoked.
+ */
+export function resolveAllowFlashFallback(
+  explicit?: unknown,
+  fallbackSource?: unknown,
+  defaultValue = true
+): boolean {
+  const parseBool = (val: unknown): boolean | undefined => {
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'string') {
+      const norm = val.trim().toLowerCase();
+      if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+      if (norm === 'false' || norm === '0' || norm === 'no') return false;
+    }
+    return undefined;
+  };
+  const explicitBool = parseBool(explicit);
+  if (explicitBool !== undefined) return explicitBool;
+  const sourceBool = parseBool(fallbackSource);
+  if (sourceBool !== undefined) return sourceBool;
+  return defaultValue;
+}
+
 export function buildGeminiModelFailoverChain(
   requestedModel?: string,
   options?: { allowFlashFallback?: boolean }
 ): string[] {
-  const allowFlashFallback = options?.allowFlashFallback === true;
+  const allowFlashFallback = resolveAllowFlashFallback(options?.allowFlashFallback, undefined, true);
   const primary = typeof requestedModel === 'string' ? requestedModel.trim() : '';
   const chain: string[] = [];
   const pushModel = (m: string) => {
@@ -4751,16 +4784,16 @@ export function resolveLlmConfigFromRequest(req?: Request): ResolvedLlmRequestCo
       ''
   ).trim();
 
-  const rawAllowFlash =
-    req?.header('x-allow-flash-fallback') ??
-    (req?.body && typeof req.body === 'object'
+  const rawHeaderAllowFlash = req?.header('x-allow-flash-fallback');
+  const rawBodyAllowFlash =
+    req?.body && typeof req.body === 'object'
       ? (req.body as Record<string, unknown>).allowFlashFallback
-      : undefined);
-  const allowFlashFallback =
-    rawAllowFlash === true ||
-    String(rawAllowFlash || '')
-      .trim()
-      .toLowerCase() === 'true';
+      : undefined;
+  const allowFlashFallback = resolveAllowFlashFallback(
+    rawBodyAllowFlash,
+    rawHeaderAllowFlash,
+    true
+  );
 
   return {
     provider,
@@ -4769,6 +4802,40 @@ export function resolveLlmConfigFromRequest(req?: Request): ResolvedLlmRequestCo
     customApiKey,
     allowFlashFallback,
   };
+}
+
+export function resolveEffectiveRequestAllowFlash(
+  req?: Request,
+  defaultsAllowFlash?: boolean
+): boolean {
+  const rawBodyAllowFlash =
+    req?.body && typeof req.body === 'object'
+      ? (req.body as Record<string, unknown>).allowFlashFallback
+      : undefined;
+  const rawHeaderAllowFlash = req?.header('x-allow-flash-fallback');
+  return resolveAllowFlashFallback(
+    rawBodyAllowFlash,
+    rawHeaderAllowFlash !== undefined ? rawHeaderAllowFlash : defaultsAllowFlash,
+    true
+  );
+}
+
+export function resolvePrimaryGeminiModelFromRequest(
+  req?: Request,
+  defaultsModel?: string
+): string {
+  const rawBodyModel =
+    req?.body && typeof req.body === 'object'
+      ? String((req.body as Record<string, unknown>).model || '').trim()
+      : '';
+  const rawHeaderModel = String(req?.header('x-gemini-model') || '').trim();
+  const rawDefaultModel = String(defaultsModel || '').trim();
+  for (const candidate of [rawBodyModel, rawHeaderModel, rawDefaultModel]) {
+    if (candidate && GEMINI_MODEL_NAME_RE.test(candidate)) {
+      return candidate;
+    }
+  }
+  return 'gemini-4-hydrogen';
 }
 
 export function hasCustomLlmConfigured(cfg?: ResolvedLlmRequestConfig): boolean {
@@ -6143,7 +6210,9 @@ export function buildRoundRobinKeyOrder(
  * - On `503 UNAVAILABLE` (or transient 502/504), rotates to the next available key with
  *   brief pacing.
  * - If all keys remain overloaded/rate-limited on the current model, automatically falls back
- *   through the model chain: `gemini-4-hydrogen` -> `gemini-3.1-flash-lite` -> `gemini-3.8-flash`.
+ *   through the smart v5.2.9 chain: `gemini-4-hydrogen` -> `gemini-3.8-flash` (when
+ *   `allowFlashFallback !== false`) -> `Colab (qwen4:latest)`. `gemini-3.1-flash-lite` is
+ *   NEVER included in automatic failover.
  */
 export async function generateContentWithKeyAndModelFailover(
   params: GeminiFailoverCallParams
@@ -6175,8 +6244,14 @@ export async function generateContentWithKeyAndModelFailover(
     _testHooks,
   } = params;
 
-  // Strict guardrail: NEVER silently fall back to Flash models unless explicitly approved!
-  const allowFlashFallback = params.allowFlashFallback === true || llmConfig?.allowFlashFallback === true;
+  // v5.2.9: Default `true` (Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest).
+  // Explicit `false` in params OR SettingsModal (`llmConfig.allowFlashFallback === false`)
+  // strictly blocks ALL Flash models and falls straight back to Colab / 0-LLM.
+  const allowFlashFallback = resolveAllowFlashFallback(
+    params.allowFlashFallback,
+    llmConfig?.allowFlashFallback,
+    true
+  );
 
   if (signal?.aborted) {
     throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
@@ -6357,8 +6432,11 @@ export async function generateContentWithKeyAndModelFailover(
   );
   let customFallbackAlreadyTried = false;
 
-  // v4.2-F: 90s Hydrogen Circuit Breaker — bypass Hydrogen directly to Colab qwen4 when cooling down
-  if (useGeminiThenCustomFallback && skipPrimaryGemini) {
+  // v5.2.9: 90s Hydrogen Circuit Breaker
+  // - When `allowFlashFallback === false`: skip Gemini entirely and jump directly to Colab qwen4.
+  // - When `allowFlashFallback === true` and Gemini keys exist: skip primary Hydrogen and try
+  //   `gemini-3.8-flash` FIRST; only fall back to Colab qwen4 if `gemini-3.8-flash` also fails!
+  if (skipPrimaryGemini && !allowFlashFallback && useGeminiThenCustomFallback) {
     try {
       return await tryInvokeCustomOpenAi();
     } catch (colabErr) {
@@ -6370,10 +6448,7 @@ export async function generateContentWithKeyAndModelFailover(
       }
       const colabMsg =
         colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
-      if (!allowFlashFallback) {
-        throwFlashApprovalRequired(colabMsg);
-      }
-      throw colabErr;
+      throwFlashApprovalRequired(colabMsg);
     }
   }
 
@@ -6396,7 +6471,16 @@ export async function generateContentWithKeyAndModelFailover(
     );
   }
 
-  const modelChain = buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback });
+  const fullModelChain = buildGeminiModelFailoverChain(requestedModel, { allowFlashFallback });
+  let modelChain = fullModelChain;
+  if (skipPrimaryGemini && allowFlashFallback) {
+    const flashOnlyChain = fullModelChain.filter((m) => isFlashModelName(m));
+    if (flashOnlyChain.length > 0) {
+      fallbackFrom = fallbackFrom || fullModelChain[0] || requestedModel || 'gemini-4-hydrogen';
+      fallbackReason = fallbackReason || '90sn Hydrogen devre kesici aktif';
+      modelChain = flashOnlyChain;
+    }
+  }
   const invalidKeyIndices = new Set<number>();
   const minWaitMs = Math.max(200, retryWaitRangeMs[0]);
   const maxWaitMs = Math.max(minWaitMs, retryWaitRangeMs[1]);
@@ -6409,6 +6493,7 @@ export async function generateContentWithKeyAndModelFailover(
       throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
     }
     const currentModel = modelChain[mIdx];
+    const hasNextGeminiModel = mIdx + 1 < modelChain.length;
     const orderedKeys = buildRoundRobinKeyOrder(
       keyPool,
       prioritizeFirstKey,
@@ -6416,38 +6501,63 @@ export async function generateContentWithKeyAndModelFailover(
       keyStartOffset
     );
     // Prefer only ready keys when at least one ready key exists; otherwise:
-    // - If Colab fallback is active on primary Hydrogen, skip hammering cooling keys and jump straight to Colab!
-    // - Otherwise try up to 2 cooling keys.
+    // - On primary non-flash model (mIdx === 0) with a fallback (gemini-3.8-flash or Colab),
+    //   skip hammering cooling keys and advance straight to the next fallback!
+    // - On secondary Gemini fallback (e.g. gemini-3.8-flash), try up to 2 keys even if Hydrogen
+    //   cooled them, since 429 limits can be model-specific.
     const readyKeys = orderedKeys.filter((k) => !k.onCooldown && !invalidKeyIndices.has(k.origIdx));
     const allKeysOnCooldown = readyKeys.length === 0 && orderedKeys.some((k) => k.onCooldown);
     const baseKeysToTry =
       readyKeys.length > 0
         ? readyKeys
-        : allKeysOnCooldown && useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried
+        : allKeysOnCooldown &&
+            mIdx === 0 &&
+            !isFlashModelName(currentModel) &&
+            (hasNextGeminiModel || (useGeminiThenCustomFallback && !customFallbackAlreadyTried))
           ? []
-          : orderedKeys.filter((k) => !invalidKeyIndices.has(k.origIdx)).slice(0, Math.min(2, orderedKeys.length));
-    // In `gemini_with_custom_fallback` mode on primary Hydrogen (mIdx === 0), try up to 3 ready keys
-    // (0ms wait on 429 cooldown switch) before jumping directly to Colab GPU — never silently dropping to Flash.
+          : orderedKeys
+              .filter((k) => !invalidKeyIndices.has(k.origIdx))
+              .slice(0, Math.min(2, orderedKeys.length));
+    // On primary Hydrogen when a fallback exists (gemini-3.8-flash or Colab), cap ready-key retries to 3
+    // so failover stays snappy instead of stalling on a busy primary model.
     const keysToTry =
-      useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried
+      mIdx === 0 &&
+      !isFlashModelName(currentModel) &&
+      (hasNextGeminiModel || (useGeminiThenCustomFallback && !customFallbackAlreadyTried))
         ? baseKeysToTry.slice(0, Math.min(3, baseKeysToTry.length))
         : baseKeysToTry;
     if (allKeysOnCooldown && keysToTry.length === 0) {
       hadRetryableOrBusyFailure = true;
       fallbackFrom = fallbackFrom || currentModel;
       fallbackReason = 'tüm Gemini anahtarları 60sn 429 soğumasında';
-      studioLogger.llm(
-        label,
-        `${currentModel} tüm anahtarlar 60sn 429 soğumasında → Colab (${llmConfig!.customModel}) yedeğine geçiliyor`,
-        {
-          context: {
-            provider: 'custom_openai',
-            model: llmConfig!.customModel,
-            fallbackFrom,
-            fallbackReason,
-          },
-        }
-      );
+      if (hasNextGeminiModel) {
+        const nextGeminiModel = modelChain[mIdx + 1];
+        studioLogger.llm(
+          label,
+          `${currentModel} tüm anahtarlar 60sn 429 soğumasında → yedek Gemini (${nextGeminiModel}) deneniyor`,
+          {
+            context: {
+              provider: 'gemini',
+              model: nextGeminiModel,
+              fallbackFrom,
+              fallbackReason,
+            },
+          }
+        );
+      } else if (useGeminiThenCustomFallback) {
+        studioLogger.llm(
+          label,
+          `${currentModel} tüm anahtarlar 60sn 429 soğumasında → Colab (${llmConfig!.customModel}) yedeğine geçiliyor`,
+          {
+            context: {
+              provider: 'custom_openai',
+              model: llmConfig!.customModel,
+              fallbackFrom,
+              fallbackReason,
+            },
+          }
+        );
+      }
     }
 
     let primaryRetryableFailures = 0;
@@ -6564,6 +6674,9 @@ export async function generateContentWithKeyAndModelFailover(
           modelUsed: currentModel,
           keyIndexUsed: keyIdx,
           attempts,
+          ...(usedFallback ? { fallbackFrom: fallbackFrom || fullModelChain[0] } : {}),
+          ...(fallbackReason ? { fallbackReason } : {}),
+          ...(typeof hydrogenFailedStatus === 'number' ? { hydrogenFailedStatus } : {}),
         };
       } catch (err) {
         if (isAutopilotCancelledError(err) || signal?.aborted) {
@@ -6611,7 +6724,11 @@ export async function generateContentWithKeyAndModelFailover(
             rawErrMsg
           );
 
-        if (!isRateLimit429 && !isTransientBusy && !(useGeminiThenCustomFallback && isNetworkError)) {
+        if (
+          !isRateLimit429 &&
+          !isTransientBusy &&
+          !((useGeminiThenCustomFallback || hasNextGeminiModel) && isNetworkError)
+        ) {
           throw err;
         }
 
@@ -6622,7 +6739,11 @@ export async function generateContentWithKeyAndModelFailover(
           geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
         }
 
-        if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
+        if (
+          mIdx === 0 &&
+          !isFlashModelName(currentModel) &&
+          (hasNextGeminiModel || (useGeminiThenCustomFallback && !customFallbackAlreadyTried))
+        ) {
           primaryRetryableFailures += 1;
           if (parsed.upstreamStatus === 503 || parsed.upstreamStatus === 429) {
             hydrogenFailedStatus = parsed.upstreamStatus;
@@ -6631,23 +6752,43 @@ export async function generateContentWithKeyAndModelFailover(
           const maxPrimaryTries = Math.min(3, Math.max(2, keysToTry.length));
           if (primaryRetryableFailures >= maxPrimaryTries || !hasAnotherKeyTry) {
             const reasonParts = [
-              parsed.upstreamStatus ? String(parsed.upstreamStatus) : isNetworkError ? 'timeout/ağ hatası' : 'ağ hatası',
+              parsed.upstreamStatus
+                ? String(parsed.upstreamStatus)
+                : isNetworkError
+                  ? 'timeout/ağ hatası'
+                  : 'ağ hatası',
               parsed.code || '',
             ].filter(Boolean);
-            fallbackFrom = currentModel;
+            fallbackFrom = fallbackFrom || currentModel;
             fallbackReason = reasonParts.join(' ');
-            studioLogger.llm(
-              label,
-              `${currentModel} erişilemedi → Colab (${llmConfig!.customModel}) geçiş yapılıyor`,
-              {
-                context: {
-                  provider: 'custom_openai',
-                  model: llmConfig!.customModel,
-                  fallbackFrom,
-                  fallbackReason,
-                },
-              }
-            );
+            if (hasNextGeminiModel) {
+              const nextGeminiModel = modelChain[mIdx + 1];
+              studioLogger.llm(
+                label,
+                `${currentModel} erişilemedi → yedek Gemini (${nextGeminiModel}) geçiş yapılıyor`,
+                {
+                  context: {
+                    provider: 'gemini',
+                    model: nextGeminiModel,
+                    fallbackFrom,
+                    fallbackReason,
+                  },
+                }
+              );
+            } else if (useGeminiThenCustomFallback) {
+              studioLogger.llm(
+                label,
+                `${currentModel} erişilemedi → Colab (${llmConfig!.customModel}) geçiş yapılıyor`,
+                {
+                  context: {
+                    provider: 'custom_openai',
+                    model: llmConfig!.customModel,
+                    fallbackFrom,
+                    fallbackReason,
+                  },
+                }
+              );
+            }
             break;
           }
           studioLogger.warn(
@@ -6731,48 +6872,52 @@ export async function generateContentWithKeyAndModelFailover(
       }
     }
 
-    // After primary Hydrogen fails in `gemini_with_custom_fallback` mode, jump DIRECTLY to Colab!
-    // NEVER silently fall through to Flash models unless allowFlashFallback === true!
-    if (useGeminiThenCustomFallback && mIdx === 0 && !customFallbackAlreadyTried) {
-      customFallbackAlreadyTried = true;
-      try {
-        const colabRes = await tryInvokeCustomOpenAi();
-        return {
-          ...colabRes,
-          attempts: attempts + 1,
-        };
-      } catch (colabErr) {
-        if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
-          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
-        }
-        if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
-          throw colabErr;
-        }
-        const colabMsg = colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
-        customFailedDetail = colabMsg;
-        if (!allowFlashFallback) {
-          throwFlashApprovalRequired(colabMsg);
-        }
-        const nextFallbackModel = modelChain[1] || 'gemini-3.1-flash-lite';
-        fallbackFrom = `custom/${llmConfig!.customModel}`;
-        fallbackReason = colabMsg.slice(0, 100);
-        studioLogger.llm(
-          label,
-          `Colab (${llmConfig!.customModel}) erişilemedi → kullanıcı onaylı yedek Gemini (${nextFallbackModel}) deneniyor`,
-          {
-            context: {
-              provider: 'gemini',
-              model: nextFallbackModel,
-              fallbackFrom,
-              fallbackReason,
-            },
-          }
-        );
-      }
-    }
-
     if (invalidKeyIndices.size >= keyPool.length) {
       break;
+    }
+  }
+
+  // v5.2.9: Last-resort fortress — after ALL permitted Gemini models in `modelChain` fail
+  // (i.e. Hydrogen -> gemini-3.8-flash when enabled, or Hydrogen-only when Flash disabled),
+  // fall back to Colab (`qwen4:latest`).
+  if (useGeminiThenCustomFallback && !customFallbackAlreadyTried) {
+    customFallbackAlreadyTried = true;
+    fallbackFrom = fallbackFrom || modelChain[modelChain.length - 1] || 'gemini-4-hydrogen';
+    fallbackReason =
+      fallbackReason ||
+      (lastErr instanceof Error ? lastErr.message.slice(0, 100) : 'Gemini modelleri erişilemedi');
+    studioLogger.llm(
+      label,
+      `Gemini zinciri (${modelChain.join(' → ')}) erişilemedi → son kale Colab (${llmConfig!.customModel}) deneniyor`,
+      {
+        context: {
+          provider: 'custom_openai',
+          model: llmConfig!.customModel,
+          fallbackFrom,
+          fallbackReason,
+        },
+      }
+    );
+    try {
+      const colabRes = await tryInvokeCustomOpenAi();
+      return {
+        ...colabRes,
+        attempts: attempts + 1,
+      };
+    } catch (colabErr) {
+      if (isAutopilotCancelledError(colabErr) || signal?.aborted) {
+        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      }
+      if (propagateContextLengthError && isContextLengthExceededError(colabErr)) {
+        throw colabErr;
+      }
+      const colabMsg =
+        colabErr instanceof Error ? colabErr.message : String(colabErr || 'Colab erişilemedi');
+      customFailedDetail = colabMsg;
+      if (!allowFlashFallback) {
+        throwFlashApprovalRequired(colabMsg);
+      }
+      lastErr = colabErr;
     }
   }
 
@@ -7633,9 +7778,13 @@ export function createDefaultCuratorLlmInvoker(params: {
     llmConfig,
     prioritizeFirstKey = false,
     allowVisionGeminiFallback = true,
-    allowFlashFallback = llmConfig.allowFlashFallback === true,
     signal,
   } = params;
+  const allowFlashFallback = resolveAllowFlashFallback(
+    params.allowFlashFallback,
+    llmConfig?.allowFlashFallback,
+    true
+  );
 
   return async ({ contents, systemInstruction, responseSchema, label }) => {
     if (signal?.aborted) {
@@ -16389,6 +16538,11 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
         ? params.prioritizeFirstKey
         : Boolean(params.req.header('x-gemini-api-key')?.trim());
 
+    const effectiveAllowFlash = resolveAllowFlashFallback(
+      undefined,
+      params.llmConfig?.allowFlashFallback,
+      true
+    );
     const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
       keyPool: params.keyPool,
       requestedModel: params.requestedModel,
@@ -16398,8 +16552,8 @@ Bu sahneyi 1920x1080 Vox / LEMMiNO / Johnny Harris / Fern / Netflix editoryal si
       ...(typeof params.keyStartOffset === 'number'
         ? { keyStartOffset: params.keyStartOffset }
         : {}),
-      llmConfig: { ...params.llmConfig, allowFlashFallback: false },
-      allowFlashFallback: false,
+      llmConfig: { ...params.llmConfig, allowFlashFallback: effectiveAllowFlash },
+      allowFlashFallback: effectiveAllowFlash,
       config: {
         systemInstruction,
       },
@@ -20934,28 +21088,40 @@ KURALLAR:
     const reqCfg = resolveLlmConfigFromRequest(req);
     let customBaseUrl = reqCfg.customBaseUrl;
     let customModel = reqCfg.customModel;
-    if (!customBaseUrl || !customModel) {
-      try {
-        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-        if (!customBaseUrl && defaults.customLlmBaseUrl) {
-          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-        }
-        if (!customModel && defaults.customLlmModel) {
-          customModel = String(defaults.customLlmModel).trim();
-        }
-      } catch {
-        // ignore defaults read failure
+    let defaultsAllowFlash: boolean | undefined;
+    let defaultsAlignmentModel: string | undefined;
+    try {
+      const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+      if (!customBaseUrl && defaults.customLlmBaseUrl) {
+        customBaseUrl = String(defaults.customLlmBaseUrl).trim();
       }
+      if (!customModel && defaults.customLlmModel) {
+        customModel = String(defaults.customLlmModel).trim();
+      }
+      if (typeof defaults.allowFlashFallback === 'boolean') {
+        defaultsAllowFlash = defaults.allowFlashFallback;
+      }
+      if (defaults.alignmentModel) {
+        defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+      }
+    } catch {
+      // ignore defaults read failure
     }
 
-    // Strict guardrail: ALWAYS use central router `gemini_with_custom_fallback`
-    // (Hydrogen first -> 2s Colab qwen4:latest) with `allowFlashFallback: false`!
+    // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (when allowFlashFallback !== false) -> Colab qwen4:latest
+    const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+    const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
+    const effectiveProvider: ResolvedLlmRequestConfig['provider'] =
+      (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+      Boolean(customBaseUrl)
+        ? reqCfg.provider
+        : 'gemini_with_custom_fallback';
     const strictLlmConfig: ResolvedLlmRequestConfig = {
-      provider: 'gemini_with_custom_fallback',
+      provider: effectiveProvider,
       customBaseUrl,
       customModel: customModel || 'qwen4:latest',
       customApiKey: reqCfg.customApiKey,
-      allowFlashFallback: false,
+      allowFlashFallback: effectiveAllowFlash,
     };
 
     if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -20966,11 +21132,11 @@ KURALLAR:
       const effectiveSignal = callSignal || signal;
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
-        requestedModel: 'gemini-4-hydrogen',
+        requestedModel: requestedPrimaryModel,
         contents: prompt as never,
         label,
         llmConfig: strictLlmConfig,
-        allowFlashFallback: false,
+        allowFlashFallback: effectiveAllowFlash,
         propagateContextLengthError: true,
         retryWaitRangeMs: [1200, 2000],
         signal: effectiveSignal,
@@ -21002,11 +21168,11 @@ KURALLAR:
       }
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
-        requestedModel: 'gemini-4-hydrogen',
+        requestedModel: requestedPrimaryModel,
         contents: [{ role: 'user', parts }] as never,
         label,
         llmConfig: strictLlmConfig,
-        allowFlashFallback: false,
+        allowFlashFallback: effectiveAllowFlash,
         propagateContextLengthError: true,
         retryWaitRangeMs: [1200, 2000],
         signal: effectiveSignal,
@@ -21619,8 +21785,8 @@ KURALLAR:
     }
   });
 
-  // v5.0.5 — Clean Turkish archive naming & broken Qwen name cleanup shield
-  // Priority: gemini-4-hydrogen (allowFlashFallback: false) -> deterministic 0-LLM fallback
+  // v5.0.5 + v5.2.9 — Clean Turkish archive naming & broken Qwen name cleanup shield
+  // Priority: gemini-4-hydrogen -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4 -> deterministic 0-LLM fallback
   app.post('/api/archive/items/clean-names', async (req: Request, res: Response) => {
     try {
       const body = (req.body || {}) as {
@@ -30387,21 +30553,29 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
     const reqCfg = resolveLlmConfigFromRequest(req);
     let customBaseUrl = reqCfg.customBaseUrl;
     let customModel = reqCfg.customModel;
-    if (!customBaseUrl || !customModel) {
-      try {
-        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-        if (!customBaseUrl && defaults.customLlmBaseUrl) {
-          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-        }
-        if (!customModel && defaults.customLlmModel) {
-          customModel = String(defaults.customLlmModel).trim();
-        }
-      } catch {
-        // ignore defaults read failure
+    let defaultsAllowFlash: boolean | undefined;
+    let defaultsAlignmentModel: string | undefined;
+    try {
+      const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+      if (!customBaseUrl && defaults.customLlmBaseUrl) {
+        customBaseUrl = String(defaults.customLlmBaseUrl).trim();
       }
+      if (!customModel && defaults.customLlmModel) {
+        customModel = String(defaults.customLlmModel).trim();
+      }
+      if (typeof defaults.allowFlashFallback === 'boolean') {
+        defaultsAllowFlash = defaults.allowFlashFallback;
+      }
+      if (defaults.alignmentModel) {
+        defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+      }
+    } catch {
+      // ignore defaults read failure
     }
 
-    // Strict guardrail: ALWAYS enforce allowFlashFallback: false while honoring active Colab / Hydrogen preference!
+    // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (when enabled) -> Colab qwen4:latest
+    const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+    const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
     const effectiveProvider: ResolvedLlmRequestConfig['provider'] =
       (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
       Boolean(customBaseUrl)
@@ -30412,7 +30586,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       customBaseUrl,
       customModel: customModel || 'qwen4:latest',
       customApiKey: reqCfg.customApiKey,
-      allowFlashFallback: false,
+      allowFlashFallback: effectiveAllowFlash,
     };
 
     const visionConcurrency = resolveCustomHtmlConcurrency({
@@ -30437,11 +30611,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const effectiveMaxTokens = maxTokens ?? 1600;
       const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
         keyPool,
-        requestedModel: 'gemini-4-hydrogen',
+        requestedModel: requestedPrimaryModel,
         contents: prompt as never,
         label,
         llmConfig: strictLlmConfig,
-        allowFlashFallback: false,
+        allowFlashFallback: effectiveAllowFlash,
         geminiTimeoutMs: hydrogenTimeoutMs ?? 45_000,
         customTimeoutMs: colabTimeoutMs ?? 90_000,
         customMaxTokens: effectiveMaxTokens,
@@ -30496,15 +30670,17 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const { response, modelUsed, fallbackFrom, fallbackReason, hydrogenFailedStatus } =
         await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: [{ role: 'user', parts }] as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: false,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? 35_000,
           customTimeoutMs: colabTimeoutMs ?? 90_000,
           customMaxTokens: effectiveMaxTokens,
-          skipPrimaryGemini: Boolean(preferColabDirect && hasCustomLlmConfigured(strictLlmConfig)),
+          skipPrimaryGemini: Boolean(
+            preferColabDirect && (effectiveAllowFlash || hasCustomLlmConfigured(strictLlmConfig))
+          ),
           ...(typeof keyStartOffset === 'number' ? { keyStartOffset } : {}),
           propagateContextLengthError: true,
           retryWaitRangeMs: [1200, 2000],
@@ -30912,27 +31088,40 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore defaults read failure
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
       }
 
-      // Strict v4.3-A guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (user-controlled) -> Colab qwen4:latest
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
+      const effectiveScriptProvider: ResolvedLlmRequestConfig['provider'] =
+        (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+        Boolean(customBaseUrl)
+          ? reqCfg.provider
+          : 'gemini_with_custom_fallback';
       const strictLlmConfig: ResolvedLlmRequestConfig = {
-        provider: 'gemini_with_custom_fallback',
+        provider: effectiveScriptProvider,
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: false,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -30953,11 +31142,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }) => {
         const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: prompt as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: false,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? SCRIPT_HYDROGEN_TIMEOUT_MS,
           customTimeoutMs: colabTimeoutMs ?? SCRIPT_COLAB_TIMEOUT_MS,
           customMaxTokens: maxTokens,
@@ -31307,21 +31496,29 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore defaults read failure
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
       }
 
-      // Strict v4.3-E + v4.9.0 guardrail: ALWAYS allowFlashFallback: false while honoring warm Colab/Hydrogen route!
+      // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (user-controlled) -> Colab qwen4:latest
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
       const effectiveYtProvider: ResolvedLlmRequestConfig['provider'] =
         (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
         Boolean(customBaseUrl)
@@ -31332,7 +31529,7 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -31353,11 +31550,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }) => {
         const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: prompt as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: YOUTUBE_PACKAGER_ALLOW_FLASH_FALLBACK,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? YOUTUBE_PACKAGER_HYDROGEN_TIMEOUT_MS,
           customTimeoutMs: colabTimeoutMs ?? YOUTUBE_PACKAGER_COLAB_TIMEOUT_MS,
           customMaxTokens: maxTokens,
@@ -31582,27 +31779,40 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore defaults read failure
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
       }
 
-      // Strict v4.3-F guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (user-controlled) -> Colab qwen4:latest
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
+      const effectiveVideoProvider: ResolvedLlmRequestConfig['provider'] =
+        (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+        Boolean(customBaseUrl)
+          ? reqCfg.provider
+          : 'gemini_with_custom_fallback';
       const strictLlmConfig: ResolvedLlmRequestConfig = {
-        provider: 'gemini_with_custom_fallback',
+        provider: effectiveVideoProvider,
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -31623,11 +31833,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }) => {
         const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: prompt as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: VIDEO_DIRECTOR_ALLOW_FLASH_FALLBACK,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? VIDEO_DIRECTOR_HYDROGEN_TIMEOUT_MS,
           customTimeoutMs: colabTimeoutMs ?? VIDEO_DIRECTOR_COLAB_TIMEOUT_MS,
           customMaxTokens: maxTokens,
@@ -31908,27 +32118,40 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore defaults read failure
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
       }
 
-      // Strict v4.4-B guardrail: ALWAYS gemini-4-hydrogen -> Colab qwen4:latest with allowFlashFallback: false!
+      // v5.2.9 Smart Failover: Hydrogen -> gemini-3.8-flash (user-controlled) -> Colab qwen4:latest
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
+      const effectiveMusicProvider: ResolvedLlmRequestConfig['provider'] =
+        (reqCfg.provider === 'custom_openai' || reqCfg.provider === 'custom_with_gemini_fallback') &&
+        Boolean(customBaseUrl)
+          ? reqCfg.provider
+          : 'gemini_with_custom_fallback';
       const strictLlmConfig: ResolvedLlmRequestConfig = {
-        provider: 'gemini_with_custom_fallback',
+        provider: effectiveMusicProvider,
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -31949,11 +32172,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }) => {
         const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: prompt as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? MUSIC_DIRECTOR_HYDROGEN_TIMEOUT_MS,
           customTimeoutMs: colabTimeoutMs ?? MUSIC_DIRECTOR_COLAB_TIMEOUT_MS,
           customMaxTokens: maxTokens,
@@ -32022,26 +32245,34 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore defaults read failure
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore defaults read failure
       }
 
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
       const strictLlmConfig: ResolvedLlmRequestConfig = {
         provider: 'gemini_with_custom_fallback',
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       let llmInvoker: DirectorAssistantLlmInvoker | undefined;
@@ -32057,11 +32288,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           const effectiveTimeout = Math.min(DIRECTOR_ASSISTANT_TIMEOUT_MS, timeoutMs || DIRECTOR_ASSISTANT_TIMEOUT_MS);
           const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
             keyPool,
-            requestedModel: 'gemini-4-hydrogen',
+            requestedModel: requestedPrimaryModel,
             contents: userPrompt as never,
             label: 'director_assistant_interpret',
             llmConfig: strictLlmConfig,
-            allowFlashFallback: DIRECTOR_ASSISTANT_ALLOW_FLASH_FALLBACK,
+            allowFlashFallback: effectiveAllowFlash,
             geminiTimeoutMs: effectiveTimeout,
             customTimeoutMs: effectiveTimeout,
             customMaxTokens: effectiveMax,
@@ -32122,26 +32353,34 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       const reqCfg = resolveLlmConfigFromRequest(req);
       let customBaseUrl = reqCfg.customBaseUrl;
       let customModel = reqCfg.customModel;
-      if (!customBaseUrl || !customModel) {
-        try {
-          const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
-          if (!customBaseUrl && defaults.customLlmBaseUrl) {
-            customBaseUrl = String(defaults.customLlmBaseUrl).trim();
-          }
-          if (!customModel && defaults.customLlmModel) {
-            customModel = String(defaults.customLlmModel).trim();
-          }
-        } catch {
-          // ignore
+      let defaultsAllowFlash: boolean | undefined;
+      let defaultsAlignmentModel: string | undefined;
+      try {
+        const { defaults } = await readStudioDefaults(STUDIO_DEFAULTS_FILE);
+        if (!customBaseUrl && defaults.customLlmBaseUrl) {
+          customBaseUrl = String(defaults.customLlmBaseUrl).trim();
         }
+        if (!customModel && defaults.customLlmModel) {
+          customModel = String(defaults.customLlmModel).trim();
+        }
+        if (typeof defaults.allowFlashFallback === 'boolean') {
+          defaultsAllowFlash = defaults.allowFlashFallback;
+        }
+        if (defaults.alignmentModel) {
+          defaultsAlignmentModel = String(defaults.alignmentModel).trim();
+        }
+      } catch {
+        // ignore
       }
 
+      const effectiveAllowFlash = resolveEffectiveRequestAllowFlash(req, defaultsAllowFlash);
+      const requestedPrimaryModel = resolvePrimaryGeminiModelFromRequest(req, defaultsAlignmentModel);
       const strictLlmConfig: ResolvedLlmRequestConfig = {
         provider: 'gemini_with_custom_fallback',
         customBaseUrl,
         customModel: customModel || 'qwen4:latest',
         customApiKey: reqCfg.customApiKey,
-        allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+        allowFlashFallback: effectiveAllowFlash,
       };
 
       if (!hasActiveLlmBackend(keyPool, strictLlmConfig)) {
@@ -32165,11 +32404,11 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const effectiveMax = maxTokens ?? QA_HTML_FIX_MAX_TOKENS;
         const { response, modelUsed } = await generateContentWithKeyAndModelFailover({
           keyPool,
-          requestedModel: 'gemini-4-hydrogen',
+          requestedModel: requestedPrimaryModel,
           contents: prompt as never,
           label,
           llmConfig: strictLlmConfig,
-          allowFlashFallback: QA_HTML_FIX_ALLOW_FLASH_FALLBACK,
+          allowFlashFallback: effectiveAllowFlash,
           geminiTimeoutMs: hydrogenTimeoutMs ?? QA_HTML_FIX_TIMEOUT_MS,
           customTimeoutMs: colabTimeoutMs ?? QA_HTML_FIX_TIMEOUT_MS,
           customMaxTokens: effectiveMax,

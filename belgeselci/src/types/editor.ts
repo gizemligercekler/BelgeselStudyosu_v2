@@ -455,6 +455,7 @@ export interface StudioDefaults {
   alignmentModel?: string;
   customLlmBaseUrl?: string;
   customLlmModel?: string;
+  allowFlashFallback?: boolean;
   videoEncoderMode?: VideoEncoderMode;
   updatedAt?: string;
 }
@@ -483,6 +484,7 @@ export const DEFAULT_STUDIO_DEFAULTS: StudioDefaults = {
   zoomRate: 0.65,
   playerVolume: 1.0,
   playerMuted: false,
+  allowFlashFallback: true,
 };
 
 export type StudioAutomationMode = 'auto' | 'manual';
@@ -871,6 +873,7 @@ export interface EditorSettings {
   customLlmBaseUrl?: string; // e.g. https://xxxx.trycloudflare.com or http://127.0.0.1:11434
   customLlmModel?: string; // e.g. qwen3:30b-a3b-instruct-2507-q4_K_M, gemma3:27b, qwen3:14b
   customLlmApiKey?: string; // Optional Bearer token for OpenAI-compatible server
+  allowFlashFallback?: boolean; // v5.2.9: Default true (Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest)
 }
 
 export function formatActiveLlmLabel(settings?: Partial<EditorSettings>): string {
@@ -924,6 +927,7 @@ export const DEFAULT_EDITOR_SETTINGS: EditorSettings = {
   customLlmBaseUrl: '',
   customLlmModel: '',
   customLlmApiKey: '',
+  allowFlashFallback: true,
 };
 
 export interface PlanPreferences {

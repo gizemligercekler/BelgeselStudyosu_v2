@@ -1126,7 +1126,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 effectiveSettings,
                 {
                   signal: stepAbortCtrl.signal,
-                  allowFlashFallback: allowFlashForThisTask,
+                  ...(allowFlashForThisTask ? { allowFlashFallback: true } : {}),
                 }
               );
             } finally {
@@ -1179,7 +1179,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                 {
                   skipBudgetChecked: true,
                   signal: stepAbortCtrl.signal,
-                  allowFlashFallback: allowFlashForThisTask,
+                  ...(allowFlashForThisTask ? { allowFlashFallback: true } : {}),
                 }
               );
             } finally {
@@ -1544,7 +1544,7 @@ export const AutopilotModal: React.FC<AutopilotModalProps> = ({
                       effectiveSettings,
                       {
                         signal: workerSignal,
-                        allowFlashFallback: allowFlashForThisTask,
+                        ...(allowFlashForThisTask ? { allowFlashFallback: true } : {}),
                       }
                     );
                     if (runIdRef.current !== myRunId) {

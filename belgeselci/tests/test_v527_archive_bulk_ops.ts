@@ -638,16 +638,16 @@ async function runTests(): Promise<void> {
 
       assert.ok(editorApiTs.includes('export async function deduplicateArchiveItemsApi('));
       assert.ok(
-        cleanNamesFnSlice.includes('buildLlmJsonHeaders(settings, { allowFlashFallback: false })') &&
-          cleanNamesFnSlice.includes("delete headers['x-allow-flash-fallback']") &&
-          cleanNamesFnSlice.includes('allowFlashFallback: false'),
-        'cleanArchiveNamesApi must enforce allowFlashFallback: false'
+        cleanNamesFnSlice.includes('resolveAllowFlashFallback(') &&
+          cleanNamesFnSlice.includes('buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })') &&
+          cleanNamesFnSlice.includes('allowFlashFallback: effectiveAllowFlash'),
+        'cleanArchiveNamesApi must route allowFlashFallback through resolveAllowFlashFallback'
       );
       assert.ok(
-        autoClassifyFnSlice.includes('buildLlmJsonHeaders(settings, { allowFlashFallback: false })') &&
-          autoClassifyFnSlice.includes("delete headers['x-allow-flash-fallback']") &&
-          autoClassifyFnSlice.includes('allowFlashFallback: false'),
-        'autoClassifyMediaIntake must enforce allowFlashFallback: false'
+        autoClassifyFnSlice.includes('resolveAllowFlashFallback(') &&
+          autoClassifyFnSlice.includes('buildLlmJsonHeaders(settings, { allowFlashFallback: effectiveAllowFlash })') &&
+          autoClassifyFnSlice.includes('allowFlashFallback: effectiveAllowFlash'),
+        'autoClassifyMediaIntake must route allowFlashFallback through resolveAllowFlashFallback'
       );
       for (const [label, slice] of [
         ['cleanArchiveNamesApi', cleanNamesFnSlice],
@@ -656,8 +656,8 @@ async function runTests(): Promise<void> {
         ['mediaArchiveManager.ts', mediaArchiveSrc],
       ] as const) {
         assert.ok(
-          !slice.includes('gemini-3.1-flash-lite') && !slice.includes('gemini-3.8-flash'),
-          `${label} must NEVER add flash fallback models`
+          !slice.includes('gemini-3.1-flash-lite'),
+          `${label} must NEVER reference forbidden gemini-3.1-flash-lite`
         );
       }
 
