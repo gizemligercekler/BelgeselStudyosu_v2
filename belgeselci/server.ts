@@ -152,11 +152,13 @@ import {
   BRAND_CHANNEL_NAME_KEYS,
   deleteProjectMusicTrack,
   ensureSharedBrandDirs,
+  extractRawChannelNameFromRecord,
   findProjectOrSharedBrandLogo,
   findSharedBrandLogo,
   getProjectBrandStatus,
   isLegacyGobeklitepeSlug,
   isSafeBrandProjectSlug,
+  isValidRealChannelName,
   patchProjectBrandConfig,
   pickFirstRealBrandChannelName,
   readGlobalBrandConfig,
@@ -164,6 +166,7 @@ import {
   resolveProjectMusicTrackPath,
   resolveRenderMusicTracksForProject,
   saveProjectMusicTrack,
+  syncGlobalBrandChannelIfNeeded,
   writeGlobalBrandConfig,
   writeProjectBrandConfig,
   type BrandStoreContext,
@@ -29941,12 +29944,39 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
           return;
         }
 
-        if (
+        // v5.2.20: Always prefer authoritative project brand_config.json channelName (>= 2 chars, non-generic)
+        // so stale 1-letter global remnants (e.g. "S") can never leak into timeline.json during render-final.
+        const [projBrandForRender, globalBrandForRender] = await Promise.all([
+          readProjectBrandConfig(BRAND_STORE_CTX, rawSlug).catch(() => null),
+          readGlobalBrandConfig(BRAND_STORE_CTX).catch(() => null),
+        ]);
+        const incomingBp =
           timelineToSave.brandPackaging &&
           typeof timelineToSave.brandPackaging === 'object' &&
           !Array.isArray(timelineToSave.brandPackaging)
-        ) {
-          const bp = { ...(timelineToSave.brandPackaging as Record<string, unknown>) };
+            ? (timelineToSave.brandPackaging as Record<string, unknown>)
+            : null;
+        const authoritativeRenderChannel = pickFirstRealBrandChannelName(
+          projBrandForRender?.exists ? projBrandForRender.config.channelName : undefined,
+          typeof incomingBp?.channelName === 'string' ? incomingBp.channelName : undefined,
+          typeof timelineToSave.channelName === 'string' ? timelineToSave.channelName : undefined,
+          globalBrandForRender?.config?.channelName
+        );
+        if (typeof timelineToSave.channelName === 'string' && !isValidRealChannelName(timelineToSave.channelName)) {
+          if (authoritativeRenderChannel) {
+            timelineToSave.channelName = authoritativeRenderChannel;
+          } else {
+            delete timelineToSave.channelName;
+          }
+        }
+
+        if (incomingBp) {
+          const bp = { ...incomingBp };
+          if (authoritativeRenderChannel) {
+            bp.channelName = authoritativeRenderChannel;
+          } else if (typeof bp.channelName === 'string' && !isValidRealChannelName(bp.channelName)) {
+            delete bp.channelName;
+          }
           if (body.introPlacement === 'start' || body.introPlacement === 'after_hook') {
             resolvedIntroPlacement = body.introPlacement;
           } else if (bp.introPlacement === 'start' || bp.introPlacement === 'after_hook') {
@@ -35160,33 +35190,25 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
         const next = await patchProjectBrandConfig(BRAND_STORE_CTX, projectSlug, body);
         const realSavedChannel = pickFirstRealBrandChannelName(next.channelName);
 
-        // Mirror shared logo behavior: if global brand config / studio-defaults does not yet have
-        // a real (non-placeholder) channelName, seed it once so newly opened or legacy projects
-        // also inherit the channel identity instead of falling back to "Belgesel Kanalı"
-        // (while every project still keeps full per-project override isolation).
+        // v5.2.20: Single-character partial channelName (length === 1) NEVER seeds global config.
+        // When a valid full channelName (>= 2 chars, non-generic) is saved, auto-heal global
+        // brand-assets/brand_config.json and studio-defaults.json if they are empty, generic,
+        // a broken 1-char remnant (e.g. "S"), or a 1-2 char partial prefix of the new name.
         if (hasChannelPatch && realSavedChannel) {
-          const [globalRes, studioDefaultsRes] = await Promise.all([
-            readGlobalBrandConfig(BRAND_STORE_CTX),
-            readStudioDefaults(STUDIO_DEFAULTS_FILE).catch(() => null),
-          ]);
-          const existingGlobalChannel = pickFirstRealBrandChannelName(globalRes.config.channelName);
-          if (!existingGlobalChannel) {
-            await writeGlobalBrandConfig(BRAND_STORE_CTX, {
-              ...globalRes.config,
-              channelName: realSavedChannel,
-            }).catch(() => undefined);
-          }
-          const existingStudioChannel = pickFirstRealBrandChannelName(
-            typeof studioDefaultsRes?.rawOverrides?.channelName === 'string'
-              ? studioDefaultsRes.rawOverrides.channelName
-              : undefined,
-            studioDefaultsRes?.defaults?.channelName
-          );
-          if (!existingStudioChannel) {
-            await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
-              channelName: realSavedChannel,
-            }).catch(() => undefined);
-          }
+          await syncGlobalBrandChannelIfNeeded(BRAND_STORE_CTX, realSavedChannel, {
+            readStudioChannel: async () => {
+              const studioDefaultsRes = await readStudioDefaults(STUDIO_DEFAULTS_FILE).catch(() => null);
+              if (typeof studioDefaultsRes?.rawOverrides?.channelName === 'string') {
+                return studioDefaultsRes.rawOverrides.channelName;
+              }
+              return studioDefaultsRes?.defaults?.channelName;
+            },
+            writeStudioChannel: async (healedName: string) => {
+              await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
+                channelName: healedName,
+              });
+            },
+          }).catch(() => undefined);
         }
 
         res.json({
@@ -35199,6 +35221,8 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       }
 
       // Global fallback (channel-level intro/outro defaults only — NEVER persists musicTracks globally!)
+      const rawGlobalChannelPatch = hasChannelPatch ? extractRawChannelNameFromRecord(body) : '';
+      const isBrokenSingleCharPatch = hasChannelPatch && rawGlobalChannelPatch.length === 1;
       const prevRes = await readGlobalBrandConfig(BRAND_STORE_CTX);
       const next = applyBrandConfigPatch(prevRes.config, {
         ...body,
@@ -35207,7 +35231,9 @@ ZORUNLU ÇIKTI: Yalnızca geçerli JSON dizisi dön:
       });
       await writeGlobalBrandConfig(BRAND_STORE_CTX, next);
       await updateStudioDefaults(STUDIO_DEFAULTS_FILE, {
-        ...(hasChannelPatch ? { channelName: next.channelName || '' } : {}),
+        ...(hasChannelPatch && !isBrokenSingleCharPatch
+          ? { channelName: pickFirstRealBrandChannelName(next.channelName) || '' }
+          : {}),
         ...(typeof body.introEnabled === 'boolean' ? { brandIntroEnabled: next.introEnabled } : {}),
         ...(typeof body.introSec === 'number' ? { brandIntroSec: next.introSec } : {}),
         ...(body.introPlacement === 'start' || body.introPlacement === 'after_hook'

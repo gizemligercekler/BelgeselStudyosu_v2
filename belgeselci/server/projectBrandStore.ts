@@ -249,12 +249,51 @@ export function isGenericBrandChannelPlaceholder(value?: string | null): boolean
   return GENERIC_BRAND_CHANNEL_PLACEHOLDERS.has(normalizeBrandPlaceholderKey(raw));
 }
 
+/**
+ * v5.2.20: Single-source-of-truth real channel name validator.
+ * Must be non-empty, not a generic placeholder ("Belgesel Kanalı", "Kanal Adı", "YouTube Kanalı", ...),
+ * and at least 2 trimmed characters long (prevents 1-char broken fragments like "S").
+ */
+export function isValidRealChannelName(value?: string | null): boolean {
+  const clean = String(value || '').trim();
+  if (clean.length < 2) return false;
+  return !isGenericBrandChannelPlaceholder(clean);
+}
+
+/**
+ * v5.2.20: Determines whether an existing global `channelName` (in `brand-assets/brand_config.json`
+ * or `studio-defaults.json`) should be automatically healed/updated with a newly saved valid full name:
+ * - true if global is empty, generic placeholder, 1-char broken remnant (e.g. "S"),
+ *   or a 1-2 char partial prefix of the new full channel name.
+ * - false if `newRealName` itself is invalid (< 2 chars or generic) or global already holds a distinct valid full name.
+ */
+export function shouldAutoHealGlobalChannelName(
+  existingGlobalRaw: string | null | undefined,
+  newRealName: string | null | undefined
+): boolean {
+  const nextClean = String(newRealName || '').trim();
+  if (!isValidRealChannelName(nextClean)) return false;
+
+  const prevClean = String(existingGlobalRaw || '').trim();
+  if (!prevClean) return true;
+  if (isGenericBrandChannelPlaceholder(prevClean)) return true;
+  if (prevClean.length < 2) return true;
+  if (
+    prevClean.length <= 2 &&
+    nextClean.length > prevClean.length &&
+    nextClean.toLocaleLowerCase('tr-TR').startsWith(prevClean.toLocaleLowerCase('tr-TR'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function pickFirstRealBrandChannelName(
   ...candidates: Array<string | null | undefined>
 ): string | undefined {
   for (const cand of candidates) {
     const clean = String(cand || '').trim().slice(0, 80);
-    if (clean && !isGenericBrandChannelPlaceholder(clean)) {
+    if (isValidRealChannelName(clean)) {
       return clean;
     }
   }
@@ -271,16 +310,16 @@ export function extractRawChannelNameFromRecord(
     opts?.includeTitleName === false
       ? (['channelName', 'channel_name', 'brandName', 'brand_name', 'channelTitle', 'introTitle'] as const)
       : BRAND_CHANNEL_NAME_KEYS;
-  let firstPlaceholder = '';
+  let firstFallback = '';
   for (const key of keys) {
     const val = rec[key];
     if (typeof val === 'string') {
       const clean = val.trim().slice(0, 80);
       if (!clean) continue;
-      if (!isGenericBrandChannelPlaceholder(clean)) {
+      if (isValidRealChannelName(clean)) {
         return clean;
       }
-      if (!firstPlaceholder) firstPlaceholder = clean;
+      if (!firstFallback) firstFallback = clean;
     }
   }
   // Also inspect nested brandPackaging / brand / settings sub-objects when present
@@ -288,12 +327,12 @@ export function extractRawChannelNameFromRecord(
     const nested = rec[nestedKey];
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
       const nestedVal = extractRawChannelNameFromRecord(nested, { includeTitleName: false });
-      if (nestedVal && !isGenericBrandChannelPlaceholder(nestedVal)) {
+      if (isValidRealChannelName(nestedVal)) {
         return nestedVal;
       }
     }
   }
-  return firstPlaceholder;
+  return firstFallback;
 }
 
 export function extractRealChannelNameFromRecord(
@@ -473,7 +512,12 @@ export function applyBrandConfigPatch(
   );
   if (hasExplicitChannelPatch) {
     const cleanChannel = extractRawChannelNameFromRecord(patchRecord);
-    if (cleanChannel) {
+    if (cleanChannel.length === 1) {
+      // v5.2.20: Single-character partial input (e.g. "S") must NEVER overwrite a valid channelName or seed config
+      if (!isValidRealChannelName(prev.channelName)) {
+        delete next.channelName;
+      }
+    } else if (cleanChannel) {
       next.channelName = cleanChannel;
     } else {
       delete next.channelName;
@@ -594,6 +638,48 @@ export async function patchProjectBrandConfig(
   const next = applyBrandConfigPatch(prevRes.config, patch);
   await writeProjectBrandConfig(ctx, projectSlug, next);
   return next;
+}
+
+/**
+ * v5.2.20: Seeds or heals global `brand-assets/brand_config.json` (and optionally studio-defaults)
+ * when a valid full channelName (`isValidRealChannelName`) is saved, and global is empty, generic,
+ * a broken 1-char fragment (e.g. "S"), or a 1-2 char partial prefix of the new full name.
+ * Single-character inputs NEVER seed or mutate global config.
+ */
+export async function syncGlobalBrandChannelIfNeeded(
+  ctx: BrandStoreContext,
+  candidateChannelName: string | null | undefined,
+  opts?: {
+    readStudioChannel?: () => Promise<string | undefined>;
+    writeStudioChannel?: (nextChannelName: string) => Promise<void>;
+  }
+): Promise<{ healedGlobal: boolean; healedStudioDefaults: boolean; channelName?: string }> {
+  const realSavedChannel = pickFirstRealBrandChannelName(candidateChannelName);
+  if (!realSavedChannel) {
+    return { healedGlobal: false, healedStudioDefaults: false };
+  }
+
+  let healedGlobal = false;
+  let healedStudioDefaults = false;
+
+  const globalRes = await readGlobalBrandConfig(ctx);
+  if (shouldAutoHealGlobalChannelName(globalRes.config.channelName, realSavedChannel)) {
+    await writeGlobalBrandConfig(ctx, {
+      ...globalRes.config,
+      channelName: realSavedChannel,
+    });
+    healedGlobal = true;
+  }
+
+  if (opts?.readStudioChannel && opts?.writeStudioChannel) {
+    const existingStudioRaw = await opts.readStudioChannel().catch(() => undefined);
+    if (shouldAutoHealGlobalChannelName(existingStudioRaw, realSavedChannel)) {
+      await opts.writeStudioChannel(realSavedChannel).catch(() => undefined);
+      healedStudioDefaults = true;
+    }
+  }
+
+  return { healedGlobal, healedStudioDefaults, channelName: realSavedChannel };
 }
 
 export async function findSharedBrandLogo(
@@ -936,7 +1022,7 @@ export async function getProjectBrandStatus(
     const cleanGlobalDefaults: PersistedBrandConfig = { ...globalRes.config };
     if (resolvedGlobalChannel) {
       cleanGlobalDefaults.channelName = resolvedGlobalChannel;
-    } else if (isGenericBrandChannelPlaceholder(cleanGlobalDefaults.channelName)) {
+    } else if (!isValidRealChannelName(cleanGlobalDefaults.channelName)) {
       delete cleanGlobalDefaults.channelName;
     }
 
@@ -1014,7 +1100,7 @@ export async function getProjectBrandStatus(
   const cleanProjDefaults: PersistedBrandConfig = { ...cfg };
   if (resolvedChannelName) {
     cleanProjDefaults.channelName = resolvedChannelName;
-  } else if (isGenericBrandChannelPlaceholder(cleanProjDefaults.channelName)) {
+  } else if (!isValidRealChannelName(cleanProjDefaults.channelName)) {
     delete cleanProjDefaults.channelName;
   }
 

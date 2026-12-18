@@ -1,6 +1,7 @@
 import {
   AutoSfxPlanPreviewItem,
   ChapterTitleEntry,
+  RealSfxEvent,
   SfxEvent,
   StudioFlowSettings,
   TimelineScene,
@@ -173,21 +174,126 @@ export function resolveEffectiveSceneSfxPath(
   return null;
 }
 
+function getSfxBasename(rawPath?: string | null): string {
+  const parts = String(rawPath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean);
+  return parts[parts.length - 1] || String(rawPath || '').trim();
+}
+
+export function isSameSfxPathOrBasename(
+  candidatePath?: string | null,
+  targetSfxPath?: string | null
+): boolean {
+  const normCand = normalizeSfxCompareKey(candidatePath);
+  const normTarget = normalizeSfxCompareKey(targetSfxPath);
+  if (!normCand || !normTarget) return false;
+  if (normCand === normTarget) return true;
+  const candBase = normCand.split('/').pop() || normCand;
+  const targetBase = normTarget.split('/').pop() || normTarget;
+  return Boolean(candBase && candBase === targetBase);
+}
+
+function resolveRealSfxPath(ev?: RealSfxEvent | null): string | null {
+  if (!ev) return null;
+  if (ev.relPath && ev.relPath.trim()) return ev.relPath.trim();
+  const norm = String(ev.filePath || '').replace(/\\/g, '/');
+  const idx = norm.toLowerCase().lastIndexOf('/sfx-library/');
+  if (idx >= 0) return norm.slice(idx + '/sfx-library/'.length).replace(/^\/+/, '');
+  const base = ev.fileName || getSfxBasename(norm);
+  return ev.categoryId && base ? `${ev.categoryId}/${base}` : base || null;
+}
+
+function findMatchingPrimaryAutoPath(
+  sc: TimelineScene,
+  autoMatch: AutoSfxPlanPreviewItem | null | undefined,
+  matchedRealSfx: RealSfxEvent | null | undefined,
+  targetSfxPath: string
+): string | null {
+  if (sc.muteAutoSfx === true) return null;
+  if (sc.customSfx?.path && sc.customSfx.path.trim()) return null;
+
+  if (!sc.sfxLocked) {
+    const realPath = resolveRealSfxPath(matchedRealSfx);
+    if (realPath && isSameSfxPathOrBasename(realPath, targetSfxPath)) {
+      return realPath;
+    }
+  }
+
+  const autoEff = resolveEffectiveSceneSfxPath(sc, autoMatch);
+  if (autoEff && isSameSfxPathOrBasename(autoEff, targetSfxPath)) {
+    return autoEff;
+  }
+
+  if (!sc.sfxLocked && Array.isArray(sc.plannedSfx)) {
+    for (const rawPlanned of sc.plannedSfx) {
+      const plannedPath = String(rawPlanned || '').trim();
+      if (plannedPath && isSameSfxPathOrBasename(plannedPath, targetSfxPath)) {
+        return plannedPath;
+      }
+    }
+  }
+
+  return null;
+}
+
+function sceneMatchesSfxPath(
+  sc: TimelineScene,
+  autoMatch: AutoSfxPlanPreviewItem | null | undefined,
+  matchedRealSfx: RealSfxEvent | null | undefined,
+  targetSfxPath: string
+): boolean {
+  if (sc.customSfx?.path && isSameSfxPathOrBasename(sc.customSfx.path, targetSfxPath)) {
+    return true;
+  }
+  if (findMatchingPrimaryAutoPath(sc, autoMatch, matchedRealSfx, targetSfxPath)) {
+    return true;
+  }
+  if (Array.isArray(sc.extraSfx)) {
+    for (const item of sc.extraSfx) {
+      if (item?.path && isSameSfxPathOrBasename(item.path, targetSfxPath)) {
+        return true;
+      }
+    }
+  }
+  const rawSfxList = (sc as unknown as { sfxList?: unknown }).sfxList;
+  if (Array.isArray(rawSfxList)) {
+    for (const entry of rawSfxList) {
+      if (typeof entry === 'string' && isSameSfxPathOrBasename(entry, targetSfxPath)) {
+        return true;
+      }
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        const p = typeof rec.path === 'string' ? rec.path : typeof rec.file === 'string' ? rec.file : '';
+        if (p && isSameSfxPathOrBasename(p, targetSfxPath)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Counts how many scenes in the active project currently share the same SFX file path.
+ * v5.2.20: Counts ALL scenes (index 0..N-1: previous + active + next) in the active project
+ * that share `targetSfxPath` across customSfx, extraSfx, plannedSfx, matchedRealSfx, autoMatch, and sfxList.
  */
 export function countScenesSharingSfx(
   scenes: readonly TimelineScene[],
   autoMatchByKey: Record<string, AutoSfxPlanPreviewItem | null | undefined>,
-  targetSfxPath: string | null | undefined
+  targetSfxPath: string | null | undefined,
+  matchedRealSfxBySceneIndex?: ReadonlyMap<number, RealSfxEvent> | null
 ): number {
   const normTarget = normalizeSfxCompareKey(targetSfxPath);
   if (!normTarget) return 0;
   let count = 0;
-  for (const sc of scenes) {
+  for (let idx = 0; idx < scenes.length; idx++) {
+    const sc = scenes[idx];
     const autoMatch = autoMatchByKey[sc.id] || autoMatchByKey[`order:${sc.orderNumber}`] || null;
-    const eff = resolveEffectiveSceneSfxPath(sc, autoMatch);
-    if (eff && normalizeSfxCompareKey(eff) === normTarget) {
+    const matchedRealSfx = matchedRealSfxBySceneIndex?.get(idx) ?? null;
+    if (sceneMatchesSfxPath(sc, autoMatch, matchedRealSfx, normTarget)) {
       count += 1;
     }
   }
@@ -195,13 +301,16 @@ export function countScenesSharingSfx(
 }
 
 /**
- * v5.0.1 Atomic Batch SFX Update:
- * Applies a dB level or mute state to ALL scenes in the active project that share `targetSfxPath`,
- * protecting every affected scene with `sfxLocked: true` so auto-SFX never overwrites it.
+ * v5.2.20 Atomic Full-Project Batch SFX Update:
+ * Applies a dB level or mute state to ALL matching scenes from index 0 to scenes.length - 1
+ * (previous + active + next) across `customSfx`, `extraSfx`, `plannedSfx`, `matchedRealSfx`,
+ * `autoMatch`, and legacy `sfxList`, materializing `customSfx` when locking auto/planned scenes
+ * so every matching scene persists and plays at the exact updated dB level.
  */
 export function applySfxPatchToMatchingScenes(params: {
   scenes: readonly TimelineScene[];
   autoMatchByKey: Record<string, AutoSfxPlanPreviewItem | null | undefined>;
+  matchedRealSfxBySceneIndex?: ReadonlyMap<number, RealSfxEvent> | null;
   targetSfxPath: string;
   volumeDb?: number | null;
   muteAutoSfx?: boolean;
@@ -215,53 +324,125 @@ export function applySfxPatchToMatchingScenes(params: {
   const nextScenes = params.scenes.map((sc, idx) => {
     const autoMatch =
       params.autoMatchByKey[sc.id] || params.autoMatchByKey[`order:${sc.orderNumber}`] || null;
-    const eff = resolveEffectiveSceneSfxPath(sc, autoMatch);
-    if (!eff || normalizeSfxCompareKey(eff) !== normTarget) {
+    const matchedRealSfx = params.matchedRealSfxBySceneIndex?.get(idx) ?? null;
+
+    const matchesCustom = Boolean(
+      sc.customSfx?.path && isSameSfxPathOrBasename(sc.customSfx.path, params.targetSfxPath)
+    );
+    const matchedPrimaryAutoPath = findMatchingPrimaryAutoPath(
+      sc,
+      autoMatch,
+      matchedRealSfx,
+      params.targetSfxPath
+    );
+    const hasExtraMatch =
+      Array.isArray(sc.extraSfx) &&
+      sc.extraSfx.some((item) => item?.path && isSameSfxPathOrBasename(item.path, params.targetSfxPath));
+
+    const rawSfxList = (sc as unknown as { sfxList?: unknown }).sfxList;
+    const hasLegacySfxListMatch =
+      Array.isArray(rawSfxList) &&
+      rawSfxList.some((entry) => {
+        if (typeof entry === 'string') return isSameSfxPathOrBasename(entry, params.targetSfxPath);
+        if (entry && typeof entry === 'object') {
+          const rec = entry as Record<string, unknown>;
+          const p = typeof rec.path === 'string' ? rec.path : typeof rec.file === 'string' ? rec.file : '';
+          return Boolean(p && isSameSfxPathOrBasename(p, params.targetSfxPath));
+        }
+        return false;
+      });
+
+    if (!matchesCustom && !matchedPrimaryAutoPath && !hasExtraMatch && !hasLegacySfxListMatch) {
       return sc;
     }
     matchedIndices.push(idx);
 
     if (params.muteAutoSfx === true) {
+      const nextExtra = Array.isArray(sc.extraSfx)
+        ? sc.extraSfx.filter((item) => !isSameSfxPathOrBasename(item?.path, params.targetSfxPath))
+        : sc.extraSfx;
+      const mutePrimary = matchesCustom || Boolean(matchedPrimaryAutoPath);
       return {
         ...sc,
-        muteAutoSfx: true,
-        customSfx: null,
-        sfxLocked: true,
+        ...(mutePrimary ? { muteAutoSfx: true, customSfx: null, sfxLocked: true } : {}),
+        ...(hasExtraMatch
+          ? { extraSfx: nextExtra && nextExtra.length > 0 ? nextExtra : undefined }
+          : {}),
       };
     }
 
     if (typeof params.volumeDb === 'number' && Number.isFinite(params.volumeDb)) {
-      const clampedDb = clampSceneSfxLevelDb(params.volumeDb);
-      if (sc.customSfx && sc.customSfx.path) {
-        return {
-          ...sc,
-          muteAutoSfx: undefined,
-          sfxVolumeDb: clampedDb,
-          sfxLocked: true,
-          customSfx: {
-            ...sc.customSfx,
-            volumeDb: clampedDb,
-          },
+      const clampedDb = clampVolumeDb(params.volumeDb);
+      const updated: TimelineScene = { ...sc };
+
+      if (matchesCustom && sc.customSfx) {
+        updated.muteAutoSfx = undefined;
+        updated.sfxVolumeDb = clampedDb;
+        updated.sfxLocked = true;
+        updated.customSfx = {
+          ...sc.customSfx,
+          volumeDb: clampedDb,
+        };
+      } else if (matchedPrimaryAutoPath) {
+        updated.muteAutoSfx = undefined;
+        updated.sfxVolumeDb = clampedDb;
+        updated.sfxLocked = true;
+        updated.customSfx = {
+          path: matchedPrimaryAutoPath,
+          label: getSfxBasename(matchedPrimaryAutoPath),
+          volumeDb: clampedDb,
         };
       }
-      return {
-        ...sc,
-        muteAutoSfx: undefined,
-        sfxVolumeDb: clampedDb,
-        sfxLocked: true,
-      };
+
+      if (hasExtraMatch && Array.isArray(sc.extraSfx)) {
+        updated.extraSfx = sc.extraSfx.map((item) =>
+          item?.path && isSameSfxPathOrBasename(item.path, params.targetSfxPath)
+            ? { ...item, volumeDb: clampedDb }
+            : item
+        );
+      }
+
+      if (hasLegacySfxListMatch && Array.isArray(rawSfxList)) {
+        const nextSfxList = rawSfxList.map((entry) => {
+          if (typeof entry === 'string' && isSameSfxPathOrBasename(entry, params.targetSfxPath)) {
+            return { path: entry, volumeDb: clampedDb };
+          }
+          if (entry && typeof entry === 'object') {
+            const rec = entry as Record<string, unknown>;
+            const p = typeof rec.path === 'string' ? rec.path : typeof rec.file === 'string' ? rec.file : '';
+            if (p && isSameSfxPathOrBasename(p, params.targetSfxPath)) {
+              return { ...rec, volumeDb: clampedDb };
+            }
+          }
+          return entry;
+        });
+        (updated as unknown as Record<string, unknown>).sfxList = nextSfxList;
+      }
+
+      return updated;
     }
 
     // Reset volume on matching scenes while preserving lock when explicitly requested
     return {
       ...sc,
-      sfxVolumeDb: null,
-      ...(sc.customSfx
+      ...(matchesCustom || matchedPrimaryAutoPath ? { sfxVolumeDb: null } : {}),
+      ...(matchesCustom && sc.customSfx
         ? {
             customSfx: (() => {
               const { volumeDb: _omit, ...rest } = sc.customSfx;
               return rest;
             })(),
+          }
+        : {}),
+      ...(hasExtraMatch && Array.isArray(sc.extraSfx)
+        ? {
+            extraSfx: sc.extraSfx.map((item) => {
+              if (!item?.path || !isSameSfxPathOrBasename(item.path, params.targetSfxPath)) {
+                return item;
+              }
+              const { volumeDb: _omit, ...rest } = item;
+              return rest;
+            }),
           }
         : {}),
     };

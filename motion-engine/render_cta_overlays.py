@@ -48,7 +48,7 @@ import render_motion  # noqa: E402
 
 CTA_TEMPLATE_VERSION = "v4.1-B"
 CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_overlay.html"
-CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.6-posfix"
+CUSTOM_CTA_TEMPLATE_VERSION = "v5.2.20"
 CTA_CUSTOM_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CTA_CACHE_VERSION = CUSTOM_CTA_TEMPLATE_VERSION
 CUSTOM_CTA_TEMPLATE_PATH = ENGINE_DIR / "templates" / "youtube_cta_custom.html"
@@ -165,12 +165,23 @@ def is_generic_cta_channel_placeholder(value: str | None) -> bool:
     return _normalize_placeholder_key(raw) in GENERIC_CTA_CHANNEL_PLACEHOLDERS
 
 
+def is_valid_real_cta_channel_name(value: str | None) -> bool:
+    """
+    v5.2.20: Single-character broken drafts (e.g. 'S') and generic placeholders
+    are NEVER treated as a real channel name.
+    """
+    clean = str(value or "").strip()
+    if len(clean) < 2:
+        return False
+    return not is_generic_cta_channel_placeholder(clean)
+
+
 def resolve_custom_cta_channel_name(
     channel_name: str | None,
     fallback: str = DEFAULT_CHANNEL_NAME,
 ) -> str:
     clean = str(channel_name or "").strip()
-    if clean and not is_generic_cta_channel_placeholder(clean):
+    if is_valid_real_cta_channel_name(clean):
         return clean
     return fallback
 
@@ -201,7 +212,7 @@ def _extract_channel_name_from_dict(
         val = data.get(key)
         if isinstance(val, str):
             clean = val.strip()[:80]
-            if clean and not is_generic_cta_channel_placeholder(clean):
+            if is_valid_real_cta_channel_name(clean):
                 return clean
     for nested_key in ("brandPackaging", "brand", "settings"):
         nested = data.get(nested_key)
@@ -233,13 +244,14 @@ def resolve_brand_cta_settings(
     farewell_text_override: str | None = None,
 ) -> dict[str, Any]:
     """
-    v5.2.6-hotfix: Dynamically resolves project-isolated channelName, channel logo path,
-    and farewellText with 1:1 parity against TypeScript `projectBrandStore.ts`:
-      1. Explicit non-placeholder `channel_name_override`
-      2. Project brand files (`brand_config.json`, `brand.json`, `brand_settings.json`)
-      3. Global brand files (`brand-assets/brand_config.json`, `brand.json`, `brand_settings.json`)
-      4. `belgeselci/studio-defaults.json`
-      5. Project `timeline.json` (`brandPackaging` / root channel keys)
+    v5.2.20: Dynamically resolves project-isolated channelName, channel logo path,
+    and farewellText with strict project-first priority and >=2-char real-name guard:
+      1. Active project brand files (`projects/<slug>/brand_config.json`, `brand.json`, `brand_settings.json`)
+         (len >= 2, non-generic — ALWAYS wins over stale/single-char global or override values!)
+      2. Explicit valid `channel_name_override` (len >= 2, non-generic; never overrides valid project brand_config)
+      3. Global brand files (`brand-assets/brand_config.json`, `brand.json`, `brand_settings.json`) (len >= 2, non-generic)
+      4. `belgeselci/studio-defaults.json` (len >= 2, non-generic)
+      5. Project `timeline.json` (`brandPackaging` / root channel keys, len >= 2, non-generic)
       6. Last-resort fallback `DEFAULT_CHANNEL_NAME` ("Belgesel Kanalı")
     """
     eff_project_dir = Path(project_dir).resolve() if project_dir else None
@@ -263,9 +275,10 @@ def resolve_brand_cta_settings(
     brand_cfg = _read_json_safe(eff_brand_dir / "brand_config.json")
     studio_defaults = _read_json_safe(eff_defaults_path)
 
+    project_brand_channel = _read_dir_brand_channel_name(eff_project_dir)
     channel_candidates = (
+        project_brand_channel,
         channel_name_override,
-        _read_dir_brand_channel_name(eff_project_dir),
         _read_dir_brand_channel_name(eff_brand_dir),
         _extract_channel_name_from_dict(studio_defaults, include_title_name=False),
         _extract_channel_name_from_dict(proj_timeline_cfg, include_title_name=False),
@@ -273,7 +286,7 @@ def resolve_brand_cta_settings(
     channel_name = DEFAULT_CHANNEL_NAME
     for cand in channel_candidates:
         clean = str(cand or "").strip()
-        if clean and not is_generic_cta_channel_placeholder(clean):
+        if is_valid_real_cta_channel_name(clean):
             channel_name = clean
             break
 
@@ -594,6 +607,7 @@ def ensure_cta_overlays(
     *,
     variants: list[str] | tuple[str, ...] = CTA_VARIANT_ORDER,
     cache_dir: Path | None = None,
+    project_dir: Path | str | None = None,
     brand_dir: Path | None = None,
     studio_defaults_path: Path | None = None,
     channel_name: str | None = None,
@@ -618,6 +632,7 @@ def ensure_cta_overlays(
         return {}
 
     settings = resolve_brand_cta_settings(
+        project_dir=project_dir,
         brand_dir=brand_dir,
         studio_defaults_path=studio_defaults_path,
         channel_name_override=channel_name,
@@ -837,14 +852,19 @@ def build_custom_cta_payload(
     if norm_variant not in CUSTOM_CTA_VARIANTS:
         norm_variant = "subscribe_bell"
     eff_dur = max(3.0, min(15.0, float(plan.get("durationSec", 6.0))))
-    resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    raw_plan_channel = str(plan.get("channelName") or "").strip()
+    resolved_channel = (
+        raw_plan_channel
+        if is_valid_real_cta_channel_name(raw_plan_channel)
+        else resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    )
     pos = normalize_custom_cta_position(plan)
 
     raw_custom_title = str(plan.get("customTitle") or "").strip()
-    if is_generic_cta_channel_placeholder(raw_custom_title):
-        effective_custom_title = ""
-    else:
+    if is_valid_real_cta_channel_name(raw_custom_title):
         effective_custom_title = raw_custom_title
+    else:
+        effective_custom_title = ""
 
     logo_data_uri = ""
     if logo_path is not None:
@@ -893,17 +913,22 @@ def compute_custom_cta_cache_key(
     template_path: Path = CUSTOM_CTA_TEMPLATE_PATH,
 ) -> str:
     """
-    v5.2.6-posfix: Computes a deterministic 16-char SHA-256 cache key for a custom CTA placement,
-    incorporating template version bump (`v5.2.6-posfix`), full normalized position (`anchor`,
+    v5.2.20: Computes a deterministic 16-char SHA-256 cache key for a custom CTA placement,
+    incorporating template version bump (`v5.2.20`), full normalized position (`anchor`,
     `customXPercent`, `customYPercent`, `overlayX`, `overlayY`, `scale`), variant, channelName,
     customTitle/customSubtitle, and logo file fingerprint (`sha256`, `size`, `mtimeNs`) so stale
-    centered or old-brand overlays can never leak into final MP4 renders.
+    single-char ('S'), centered, or old-brand overlays can never leak into final MP4 renders.
     """
     tpl_hash = _sha256_file(template_path)
     logo_fp = _file_fingerprint(Path(logo_path) if logo_path is not None else None)
-    resolved_channel = resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    raw_plan_channel = str(plan.get("channelName") or "").strip()
+    resolved_channel = (
+        raw_plan_channel
+        if is_valid_real_cta_channel_name(raw_plan_channel)
+        else resolve_custom_cta_channel_name(channel_name, DEFAULT_CHANNEL_NAME)
+    )
     raw_custom_title = str(plan.get("customTitle") or "").strip()
-    norm_custom_title = "" if is_generic_cta_channel_placeholder(raw_custom_title) else raw_custom_title
+    norm_custom_title = raw_custom_title if is_valid_real_cta_channel_name(raw_custom_title) else ""
     pos = normalize_custom_cta_position(plan)
 
     raw_spec = json.dumps(

@@ -70,6 +70,7 @@ interface SceneSfxPopoverProps {
   isLoadingLibrary?: boolean;
   onEnsureLibraryLoaded?: () => void;
   matchingSceneCount?: number;
+  getMatchingSceneCount?: (sfxPath: string) => number;
   savedUserDefaultDb?: number | null;
   userSfxDefaults?: Record<string, number> | null;
   onBatchApplySameSfx?: (params: {
@@ -100,6 +101,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
   isLoadingLibrary = false,
   onEnsureLibraryLoaded,
   matchingSceneCount = 0,
+  getMatchingSceneCount,
   savedUserDefaultDb = null,
   userSfxDefaults = null,
   onBatchApplySameSfx,
@@ -545,7 +547,7 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                               setExpandedOptionsKey((prev) => (prev === itemKey ? null : itemKey))
                             }
                             aria-expanded={isOptionsExpanded}
-                            title="Varsayılan dB veya bu projedeki eşleşen sahnelere toplu uygula"
+                            title="Varsayılan dB veya bu projenin tamamındaki eşleşen sahnelere toplu uygula"
                             className={`shrink-0 cursor-pointer rounded border px-1.5 py-0.5 text-[9.5px] font-medium transition-all active:scale-[0.97] ${
                               isOptionsExpanded || itemSavedDefaultDb !== undefined
                                 ? 'border-amber-400/40 bg-amber-500/15 text-amber-200'
@@ -557,7 +559,13 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                         )}
                       </div>
 
-                      {isOptionsExpanded && hasOptionsControls && (
+                      {isOptionsExpanded && hasOptionsControls && (() => {
+                        const itemMatchingCount = getMatchingSceneCount
+                          ? getMatchingSceneCount(item.path)
+                          : itemIdx === 0
+                            ? matchingSceneCount
+                            : 0;
+                        return (
                         <div className="mt-2 space-y-1.5 rounded-md border border-white/[0.08] bg-[#0B0F17]/90 px-2 py-1.5 text-[10.5px]">
                           {onBatchApplySameSfx && (
                             <label className="flex cursor-pointer select-none items-center gap-2 text-[#CBD5E1] transition-colors hover:text-white">
@@ -581,15 +589,15 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                                 className="h-3.5 w-3.5 cursor-pointer rounded border-white/25 bg-[#111722] accent-[#D99B26]"
                               />
                               <span className="leading-snug">
-                                Bu projedeki eşleşen
-                                {itemIdx === 0 && matchingSceneCount >= 2 ? (
+                                Bu projenin tamamındaki eşleşen
+                                {itemMatchingCount >= 1 ? (
                                   <span className="mx-1 font-mono font-semibold text-[#FDE68A]">
-                                    ({matchingSceneCount})
+                                    ({itemMatchingCount})
                                   </span>
                                 ) : (
                                   ' '
                                 )}
-                                sahnelere uygula
+                                sahneye uygula
                               </span>
                             </label>
                           )}
@@ -621,7 +629,8 @@ export const SceneSfxPopover: React.FC<SceneSfxPopoverProps> = ({
                             </label>
                           )}
                         </div>
-                      )}
+                        );
+                      })()}
                     </div>
                   );
                 })}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Bookmark,
@@ -30,6 +30,7 @@ import {
   getYoutubeCtaVariantMeta,
   isChannelBrandedCtaVariant,
   isGenericCtaChannelPlaceholder,
+  isValidRealCtaChannelName,
   parseCtaTimecodeToSeconds,
   resolveYoutubeCtaChannelName,
   resolveYoutubeCtaDisplayTitle,
@@ -472,12 +473,14 @@ interface YoutubeCtaManagerModalProps {
   totalDurationSec?: number;
   channelName?: string;
   logoUrl?: string | null;
-  onSaveProjectChannelName?: (nextChannelName: string) => void;
+  onSaveProjectChannelName?: (nextChannelName: string) => void | Promise<void>;
   onChangePlacements: (next: YoutubeCtaPlacement[]) => void;
   onChangeYoutubeCtaEnabled?: (enabled: boolean) => void;
   onPreviewAtTime?: (sec: number) => void;
   onClose: () => void;
 }
+
+const CHANNEL_NAME_DEBOUNCE_MS = 600;
 
 export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
   isOpen,
@@ -496,27 +499,100 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
   const [timeDrafts, setTimeDrafts] = useState<Record<string, string>>({});
   const activeChannelBrand = resolveYoutubeCtaChannelName(channelName, '');
   const [channelDraft, setChannelDraft] = useState<string>(activeChannelBrand);
+  const [channelSaveStatus, setChannelSaveStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const channelDebounceTimerRef = useRef<number | null>(null);
+  const channelDirtyRef = useRef<boolean>(false);
+  const latestChannelDraftRef = useRef<string>(activeChannelBrand);
+  const lastCommittedChannelRef = useRef<string>(activeChannelBrand);
+  const isMountedRef = useRef<boolean>(true);
 
   useEffect(() => {
-    if (!isOpen) return;
-    setChannelDraft((prev) => {
-      if (activeChannelBrand) return activeChannelBrand;
-      // Preserve mid-keystroke prefix while user is typing (e.g. "Kanal" -> "Kanal Tarih")
-      return isGenericCtaChannelPlaceholder(prev) ? prev : '';
-    });
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (channelDebounceTimerRef.current !== null) {
+        window.clearTimeout(channelDebounceTimerRef.current);
+        channelDebounceTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) {
+      if (channelDebounceTimerRef.current !== null) {
+        window.clearTimeout(channelDebounceTimerRef.current);
+        channelDebounceTimerRef.current = null;
+      }
+      channelDirtyRef.current = false;
+      setChannelSaveStatus('idle');
+      return;
+    }
+    if (!channelDirtyRef.current) {
+      setChannelDraft(activeChannelBrand);
+      latestChannelDraftRef.current = activeChannelBrand;
+      lastCommittedChannelRef.current = activeChannelBrand;
+    }
   }, [isOpen, activeChannelBrand]);
+
+  const flushChannelNameSave = useCallback(
+    async (rawVal?: string): Promise<void> => {
+      if (channelDebounceTimerRef.current !== null) {
+        window.clearTimeout(channelDebounceTimerRef.current);
+        channelDebounceTimerRef.current = null;
+      }
+      if (!onSaveProjectChannelName) return;
+      const targetRaw = rawVal !== undefined ? rawVal : latestChannelDraftRef.current;
+      const trimmed = targetRaw.trim().slice(0, 80);
+
+      // v5.2.20: Never auto-save a 1-character partial fragment (e.g. "S")
+      if (trimmed.length > 0 && trimmed.length < 2) {
+        if (isMountedRef.current) {
+          setChannelSaveStatus('idle');
+        }
+        return;
+      }
+      if (!channelDirtyRef.current && trimmed === lastCommittedChannelRef.current) {
+        return;
+      }
+
+      channelDirtyRef.current = false;
+      lastCommittedChannelRef.current = trimmed;
+      if (isMountedRef.current) {
+        setChannelSaveStatus('saving');
+      }
+      try {
+        await Promise.resolve(onSaveProjectChannelName(trimmed));
+        if (
+          isMountedRef.current &&
+          latestChannelDraftRef.current.trim().slice(0, 80) === trimmed
+        ) {
+          setChannelSaveStatus(trimmed.length >= 2 ? 'saved' : 'idle');
+        }
+      } catch {
+        if (isMountedRef.current) {
+          setChannelSaveStatus('idle');
+        }
+      }
+    },
+    [onSaveProjectChannelName]
+  );
+
+  const handleCloseWithFlush = useCallback(async () => {
+    await flushChannelNameSave(latestChannelDraftRef.current);
+    onClose();
+  }, [flushChannelNameSave, onClose]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        void handleCloseWithFlush();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, handleCloseWithFlush]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -585,12 +661,16 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
     updateItem(id, { startSec: Number(clamped.toFixed(2)) });
   };
 
+  const livePreviewChannelName = isValidRealCtaChannelName(channelDraft)
+    ? channelDraft.trim()
+    : activeChannelBrand || channelName;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="youtube-cta-manager-title"
-      onClick={onClose}
+      onClick={() => void handleCloseWithFlush()}
       className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
     >
       <div
@@ -625,7 +705,7 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={() => void handleCloseWithFlush()}
               aria-label="Kapat"
               className="inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border border-white/[0.12] bg-white/[0.05] text-[#94A3B8] transition-colors hover:border-white/25 hover:bg-white/[0.1] hover:text-white"
             >
@@ -659,22 +739,55 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
             )}
           </div>
           {onSaveProjectChannelName && (
-            <label className="flex items-center gap-2">
-              <span className="whitespace-nowrap text-[11px] font-medium text-[#94A3B8]">
-                Proje Kanal Adı:
+            <div className="flex items-center gap-2">
+              <label className="flex items-center gap-2">
+                <span className="whitespace-nowrap text-[11px] font-medium text-[#94A3B8]">
+                  Proje Kanal Adı:
+                </span>
+                <input
+                  type="text"
+                  data-testid="cta-project-channel-name-input"
+                  value={channelDraft}
+                  onChange={(e) => {
+                    const val = e.target.value.slice(0, 80);
+                    setChannelDraft(val);
+                    latestChannelDraftRef.current = val;
+                    channelDirtyRef.current = true;
+                    if (channelDebounceTimerRef.current !== null) {
+                      window.clearTimeout(channelDebounceTimerRef.current);
+                      channelDebounceTimerRef.current = null;
+                    }
+                    const trimmed = val.trim();
+                    if (trimmed.length > 0 && trimmed.length < 2) {
+                      setChannelSaveStatus('idle');
+                      return;
+                    }
+                    setChannelSaveStatus('saving');
+                    channelDebounceTimerRef.current = window.setTimeout(() => {
+                      channelDebounceTimerRef.current = null;
+                      void flushChannelNameSave(latestChannelDraftRef.current);
+                    }, CHANNEL_NAME_DEBOUNCE_MS);
+                  }}
+                  onBlur={() => {
+                    void flushChannelNameSave(latestChannelDraftRef.current);
+                  }}
+                  placeholder="Kanal adınızı yazın"
+                  className="w-44 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D99B26]/65 focus:outline-none sm:w-52"
+                />
+              </label>
+              <span
+                data-testid="cta-channel-save-status"
+                className="min-w-[78px] whitespace-nowrap text-[10.5px] font-medium"
+              >
+                {channelDraft.trim().length === 1 ? (
+                  <span className="text-amber-300/85">En az 2 harf</span>
+                ) : channelSaveStatus === 'saving' ? (
+                  <span className="text-amber-300">Kaydediliyor...</span>
+                ) : channelSaveStatus === 'saved' ? (
+                  <span className="text-emerald-300">✓ Kaydedildi</span>
+                ) : null}
               </span>
-              <input
-                type="text"
-                value={channelDraft}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setChannelDraft(val);
-                  onSaveProjectChannelName(val);
-                }}
-                placeholder="Kanal adınızı yazın"
-                className="w-44 rounded-md border border-white/[0.12] bg-[#0B0F17] px-2.5 py-1 text-xs text-[#F8FAFC] placeholder-[#64748B] focus:border-[#D99B26]/65 focus:outline-none sm:w-52"
-              />
-            </label>
+            </div>
           )}
         </div>
 
@@ -732,7 +845,7 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
                           type="button"
                           onClick={() => {
                             onPreviewAtTime(item.startSec + 0.25);
-                            onClose();
+                            void handleCloseWithFlush();
                           }}
                           className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/12 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition-colors hover:bg-sky-500/22"
                         >
@@ -781,7 +894,7 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
                       <div className="flex min-h-[68px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#080C13] p-3">
                         <YoutubeCtaOverlayCard
                           placement={item}
-                          channelName={activeChannelBrand || channelName}
+                          channelName={livePreviewChannelName}
                           logoUrl={logoUrl}
                           compact
                         />
@@ -1035,7 +1148,8 @@ export const YoutubeCtaManagerModal: React.FC<YoutubeCtaManagerModalProps> = ({
           </span>
           <button
             type="button"
-            onClick={onClose}
+            data-testid="youtube-cta-modal-confirm-btn"
+            onClick={() => void handleCloseWithFlush()}
             className="cursor-pointer rounded-lg border border-white/[0.14] bg-white/[0.07] px-4 py-1.5 text-xs font-medium text-[#F1F5F9] transition-colors hover:bg-white/[0.14]"
           >
             Tamam

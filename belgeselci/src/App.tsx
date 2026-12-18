@@ -1139,7 +1139,7 @@ export default function App() {
 
   // Hydrate project-isolated brand config & logo whenever active projectSlug changes or CTA modal opens (v4.9.1 / v5.2.6-hotfix)
   const lastBrandSlugRef = useRef<string>('');
-  const channelNameSaveTimerRef = useRef<number | null>(null);
+  const channelNameSaveSeqRef = useRef<number>(0);
   useEffect(() => {
     const cleanSlug = projectSlug.trim();
     if (lastBrandSlugRef.current !== cleanSlug) {
@@ -1147,9 +1147,12 @@ export default function App() {
       setActiveProjectBrandConfig(null);
     }
     let brandActive = true;
+    const reqSeqAtFetch = channelNameSaveSeqRef.current;
     void fetchBrandStatus(cleanSlug || undefined)
       .then((res) => {
         if (!brandActive || !res) return;
+        // Latest-wins: if user saved a newer channelName while fetch was in flight, do not revert it
+        if (reqSeqAtFetch !== channelNameSaveSeqRef.current) return;
         const resolvedName = pickFirstRealCtaChannelName(
           res.channelName,
           res.defaults?.channelName
@@ -1180,9 +1183,15 @@ export default function App() {
   }, [projectSlug, youtubeCtaModalOpen]);
 
   const handleSaveProjectChannelName = useCallback(
-    (rawChannelName: string) => {
-      const cleanName = rawChannelName.slice(0, 80);
+    async (rawChannelName: string): Promise<void> => {
+      const cleanName = rawChannelName.trim().slice(0, 80);
+      // v5.2.20: Single-character partial input (e.g. "S") must never be persisted
+      if (cleanName.length > 0 && cleanName.length < 2) {
+        return;
+      }
+      const reqSeq = ++channelNameSaveSeqRef.current;
       const trimmedReal = pickFirstRealCtaChannelName(cleanName);
+
       setActiveProjectBrandConfig((prev) => {
         const base: BrandPackagingConfig = prev ?? {
           introEnabled: true,
@@ -1199,27 +1208,37 @@ export default function App() {
           musicDuckDb: studioDefaults.brandMusicDuckDb ?? -24,
         };
         const next: BrandPackagingConfig = { ...base };
-        if (cleanName.trim()) {
-          next.channelName = cleanName;
-        } else {
+        if (trimmedReal) {
+          next.channelName = trimmedReal;
+        } else if (!cleanName) {
           delete next.channelName;
         }
         return next;
       });
+
       if (trimmedReal) {
         setStudioDefaults((prev) => ({
           ...prev,
           channelName: trimmedReal,
         }));
       }
-      if (channelNameSaveTimerRef.current !== null) {
-        window.clearTimeout(channelNameSaveTimerRef.current);
-      }
+
       const slugToSave = projectSlug.trim() || undefined;
-      channelNameSaveTimerRef.current = window.setTimeout(() => {
-        channelNameSaveTimerRef.current = null;
-        void saveBrandConfig({ channelName: cleanName.trim() }, slugToSave).catch(() => undefined);
-      }, 320);
+      try {
+        const saved = await saveBrandConfig({ channelName: cleanName }, slugToSave);
+        // Latest-wins: ignore stale responses from slower earlier requests
+        if (reqSeq !== channelNameSaveSeqRef.current) return;
+        const confirmedName = pickFirstRealCtaChannelName(
+          saved?.defaults?.channelName
+        );
+        if (confirmedName) {
+          setActiveProjectBrandConfig((prev) =>
+            prev ? { ...prev, channelName: confirmedName } : prev
+          );
+        }
+      } catch {
+        // Silent fallback — local optimistic state stays intact
+      }
     },
     [projectSlug, studioDefaults]
   );
@@ -5050,6 +5069,7 @@ export default function App() {
             sfxTrack={sfxTrack}
             studioFlow={studioFlow}
             studioDefaults={studioDefaults}
+            projectChannelName={activeProjectBrandConfig?.channelName ?? null}
             motionThemeId={motionThemeId}
             visualMoodPreset={visualMoodPreset}
             culturalMotif={culturalMotif}

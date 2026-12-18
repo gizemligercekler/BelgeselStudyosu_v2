@@ -4247,12 +4247,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
     [onUpdateScene, projectSlug, buildCurrentTimelinePayload]
   );
 
-  // v5.0.1: Atomic batch SFX volume/mute apply across all scenes sharing the same SFX file
+  // v5.2.20: Atomic full-project batch SFX volume/mute apply across ALL scenes (0..N-1) sharing the same SFX file
   const handleBatchApplySameSfx = useCallback(
     (params: { targetSfxPath: string; volumeDb?: number | null; muteAutoSfx?: boolean }) => {
       const result = applySfxPatchToMatchingScenes({
         scenes: latestScenesForMotionRef.current,
         autoMatchByKey: autoSfxPreviewMap,
+        matchedRealSfxBySceneIndex,
         targetSfxPath: params.targetSfxPath,
         volumeDb: params.volumeDb,
         muteAutoSfx: params.muteAutoSfx,
@@ -4274,7 +4275,13 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
           // Silent fallback
         });
     },
-    [autoSfxPreviewMap, onBatchUpdateScenes, projectSlug, buildCurrentTimelinePayload]
+    [
+      autoSfxPreviewMap,
+      matchedRealSfxBySceneIndex,
+      onBatchUpdateScenes,
+      projectSlug,
+      buildCurrentTimelinePayload,
+    ]
   );
 
   // v5.0.1: Persistent per-SFX default dB preference (`sfx-library/user_sfx_defaults.json`)
@@ -7342,7 +7349,12 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                               sceneMatchedRealSfx?.relPath ||
                               null;
                             const matchingCount = effSfxPath
-                              ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPath)
+                              ? countScenesSharingSfx(
+                                  scenes,
+                                  autoSfxPreviewMap,
+                                  effSfxPath,
+                                  matchedRealSfxBySceneIndex
+                                )
                               : 0;
                             const savedDefaultDb = effSfxPath
                               ? (resolveUserDefaultDbForSfxFile(userSfxDefaults, effSfxPath) ?? null)
@@ -7356,6 +7368,14 @@ export const Step2Timeline: React.FC<Step2TimelineProps> = ({
                                 isLoadingLibrary={isLoadingSfxLibrary}
                                 onEnsureLibraryLoaded={ensureSfxLibraryLoaded}
                                 matchingSceneCount={matchingCount}
+                                getMatchingSceneCount={(sfxPath) =>
+                                  countScenesSharingSfx(
+                                    scenes,
+                                    autoSfxPreviewMap,
+                                    sfxPath,
+                                    matchedRealSfxBySceneIndex
+                                  )
+                                }
                                 savedUserDefaultDb={savedDefaultDb}
                                 userSfxDefaults={userSfxDefaults}
                                 onBatchApplySameSfx={handleBatchApplySameSfx}

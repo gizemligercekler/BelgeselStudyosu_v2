@@ -98,7 +98,10 @@ import {
   matchRealSfxForScenes,
   summarizeRealSfxEvents,
 } from '../utils/sfxMatcher';
-import { pickFirstRealCtaChannelName } from '../utils/youtubeCtaCatalog';
+import {
+  isValidRealCtaChannelName,
+  pickFirstRealCtaChannelName,
+} from '../utils/youtubeCtaCatalog';
 import {
   analyzePacingRadarApi,
   buildProjectAudioUrl,
@@ -200,6 +203,7 @@ interface Step3ExportProps {
   qaAuditRefreshNonce?: number;
   onProjectBrandConfigChange?: (config: BrandPackagingConfig) => void;
   onProjectBrandLogoUrlChange?: (logoUrl: string | null) => void;
+  projectChannelName?: string | null;
   motionThemeId?: MotionThemeId;
   visualMoodPreset?: VisualMoodPreset;
   culturalMotif?: CulturalMotifId;
@@ -254,6 +258,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   qaAuditRefreshNonce = 0,
   onProjectBrandConfigChange,
   onProjectBrandLogoUrlChange,
+  projectChannelName = null,
   motionThemeId,
   visualMoodPreset,
   culturalMotif,
@@ -568,6 +573,15 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [isUploadingBrandMusic, setIsUploadingBrandMusic] = useState(false);
   const [brandActionError, setBrandActionError] = useState<string | null>(null);
   const [playingBrandMusicName, setPlayingBrandMusicName] = useState<string | null>(null);
+
+  // v5.2.20: Keep Step3Export brandConfig.channelName synchronized with live projectChannelName edits
+  useEffect(() => {
+    const validLiveName = pickFirstRealCtaChannelName(projectChannelName);
+    if (!validLiveName) return;
+    setBrandConfig((prev) =>
+      prev.channelName === validLiveName ? prev : { ...prev, channelName: validLiveName }
+    );
+  }, [projectChannelName]);
 
   // YouTube Engagement CTA Animations (default ON)
   const [localYoutubeCtaEnabled, setLocalYoutubeCtaEnabled] = useState<boolean>(
@@ -1955,6 +1969,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
       const wantsOutro = brandConfig.outroEnabled;
       const wantsMusic = brandConfig.musicEnabled && activeBrandMusicNames.length > 0;
       const effectiveChannelName = pickFirstRealCtaChannelName(
+        projectChannelName,
         brandConfig.channelName,
         studioDefaults?.channelName
       );
@@ -2606,6 +2621,66 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 </span>
               </div>
             )}
+
+            {/* v5.2.20: Pre-Render Single-Line Brand & Channel Name Confirmation */}
+            {(() => {
+              const activeBrandChannel = pickFirstRealCtaChannelName(
+                projectChannelName,
+                brandConfig.channelName,
+                studioDefaults?.channelName
+              );
+              const ctaIsActive = youtubeCtaPlacements.length > 0 || youtubeCtaEnabled;
+              const channelMissingOrShort = !isValidRealCtaChannelName(activeBrandChannel);
+              const showCtaChannelWarning = ctaIsActive && channelMissingOrShort;
+              return (
+                <div
+                  data-testid="pre-render-brand-summary"
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-[11px] ${
+                    showCtaChannelWarning
+                      ? 'border-amber-400/50 bg-amber-500/12 text-amber-100'
+                      : 'border-white/[0.08] bg-[#0B0F17]/65 text-[#CBD5E1]'
+                  }`}
+                >
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span>
+                      📺 Marka:{' '}
+                      <strong
+                        className={
+                          showCtaChannelWarning
+                            ? 'text-amber-200'
+                            : activeBrandChannel
+                              ? 'text-[#F8FAFC]'
+                              : 'text-[#94A3B8]'
+                        }
+                      >
+                        {activeBrandChannel || 'Belirtilmedi'}
+                      </strong>
+                      {' · '}Logo:{' '}
+                      <strong className={brandHasLogo ? 'text-emerald-300' : 'text-[#94A3B8]'}>
+                        {brandHasLogo ? '✓' : '—'}
+                      </strong>
+                    </span>
+                    {showCtaChannelWarning && (
+                      <span
+                        data-testid="pre-render-channel-warning"
+                        className="rounded border border-rose-400/45 bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-200"
+                      >
+                        ⚠️ YouTube CTA aktif — kanal adı eksik (en az 2 karakter girin)
+                      </span>
+                    )}
+                  </span>
+                  {showCtaChannelWarning && onOpenYoutubeCtaModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenYoutubeCtaModal}
+                      className="cursor-pointer rounded border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10.5px] font-semibold text-amber-100 transition-colors hover:bg-amber-400/25"
+                    >
+                      Kanal Adını Ayarla
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="flex flex-wrap items-center justify-end gap-2.5">
               {hasReadyLocalOutput && (

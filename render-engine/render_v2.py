@@ -11295,6 +11295,7 @@ def _prepare_cached_cta_overlay_files(
             rendered_legacy_map = render_cta_overlays.ensure_cta_overlays(
                 variants=needed_variants,
                 cache_dir=repo_root_dir / "brand-assets" / "cta-cache",
+                project_dir=project_dir,
                 brand_dir=repo_root_dir / "brand-assets",
                 studio_defaults_path=repo_root_dir / "belgeselci" / "studio-defaults.json",
                 channel_name=channel_name_override,
@@ -12699,11 +12700,26 @@ def _run_render_main(args: argparse.Namespace) -> None:
                 if not isinstance(v, str):
                     continue
                 clean = v.strip()
-                if clean and _norm_cta_ph(clean) not in _cta_generic_placeholders:
+                if len(clean) >= 2 and _norm_cta_ph(clean) not in _cta_generic_placeholders:
                     return clean
             return None
 
+        proj_brand_file_cfg: dict = {}
+        try:
+            proj_brand_file_path = base_dir / "brand_config.json"
+            if proj_brand_file_path.is_file():
+                parsed_pb = json.loads(proj_brand_file_path.read_text(encoding="utf-8-sig"))
+                if isinstance(parsed_pb, dict):
+                    proj_brand_file_cfg = parsed_pb
+        except Exception:
+            proj_brand_file_cfg = {}
+
         cta_channel_override = _pick_real_cta_channel(
+            proj_brand_file_cfg.get("channelName"),
+            proj_brand_file_cfg.get("channel_name"),
+            proj_brand_file_cfg.get("brandName"),
+            proj_brand_file_cfg.get("brand_name"),
+            proj_brand_file_cfg.get("channelTitle"),
             data.get("channelName"),
             data.get("channel_name"),
             data.get("brandName"),

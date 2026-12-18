@@ -392,7 +392,12 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
     activeMatchedRealSfx?.relPath ||
     null;
   const matchingPopoverCount = effSfxPathForPopover
-    ? countScenesSharingSfx(scenes, autoSfxPreviewMap, effSfxPathForPopover)
+    ? countScenesSharingSfx(
+        scenes,
+        autoSfxPreviewMap,
+        effSfxPathForPopover,
+        matchedRealSfxBySceneIndex
+      )
     : 0;
   const savedPopoverDefaultDb = effSfxPathForPopover
     ? resolveUserDefaultDbForSfxFile(userSfxDefaults, effSfxPathForPopover) ?? null
@@ -562,6 +567,14 @@ export const ActiveSceneEffectsDock: React.FC<ActiveSceneEffectsDockProps> = ({
               isLoadingLibrary={isLoadingSfxLibrary}
               onEnsureLibraryLoaded={onEnsureSfxLibraryLoaded}
               matchingSceneCount={matchingPopoverCount}
+              getMatchingSceneCount={(sfxPath) =>
+                countScenesSharingSfx(
+                  scenes,
+                  autoSfxPreviewMap,
+                  sfxPath,
+                  matchedRealSfxBySceneIndex
+                )
+              }
               savedUserDefaultDb={savedPopoverDefaultDb}
               userSfxDefaults={userSfxDefaults}
               onBatchApplySameSfx={onBatchApplySameSfx}

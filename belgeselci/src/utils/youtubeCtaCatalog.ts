@@ -252,28 +252,38 @@ export function isGenericCtaChannelPlaceholder(value?: string | null): boolean {
   return GENERIC_CTA_CHANNEL_PLACEHOLDERS.has(normalizePlaceholderKey(raw));
 }
 
+/**
+ * v5.2.20: Single-source-of-truth channel name validator.
+ * Rejects empty strings, generic placeholders, and broken 1-character fragments (e.g. "S").
+ */
+export function isValidRealCtaChannelName(value?: string | null): boolean {
+  const clean = String(value || '').trim();
+  if (clean.length < 2) return false;
+  return !isGenericCtaChannelPlaceholder(clean);
+}
+
 export function isChannelBrandedCtaVariant(variantId?: string | null): boolean {
   const meta = getYoutubeCtaVariantMeta(variantId);
   return CHANNEL_BRANDED_CTA_VARIANTS.has(meta.id);
 }
 
 /**
- * Resolves the active project's real channel name, filtering out empty strings
- * and generic placeholders so real project brand identity always wins.
+ * Resolves the active project's real channel name, filtering out empty strings,
+ * broken 1-character fragments, and generic placeholders so real project brand identity always wins.
  */
 export function resolveYoutubeCtaChannelName(
   channelName?: string | null,
   fallback = 'Belgesel Kanalı'
 ): string {
   const clean = String(channelName || '').trim();
-  if (clean && !isGenericCtaChannelPlaceholder(clean)) {
+  if (isValidRealCtaChannelName(clean)) {
     return clean;
   }
   return fallback;
 }
 
 /**
- * v5.2.6-hotfix: Picks the first non-empty, non-placeholder channel name across
+ * v5.2.6-hotfix / v5.2.20: Picks the first valid (>= 2 chars, non-placeholder) channel name across
  * multiple inheritance layers (project brand -> global brand -> studio defaults -> timeline).
  */
 export function pickFirstRealCtaChannelName(
@@ -281,7 +291,7 @@ export function pickFirstRealCtaChannelName(
 ): string {
   for (const cand of candidates) {
     const clean = String(cand || '').trim();
-    if (clean && !isGenericCtaChannelPlaceholder(clean)) {
+    if (isValidRealCtaChannelName(clean)) {
       return clean;
     }
   }
@@ -289,12 +299,12 @@ export function pickFirstRealCtaChannelName(
 }
 
 /**
- * v5.2.6: Single-source-of-truth CTA title resolver used across React live player,
+ * v5.2.6 / v5.2.20: Single-source-of-truth CTA title resolver used across React live player,
  * YoutubeCtaManagerModal preview, and final render.
- * - Custom non-placeholder user text is always respected.
- * - Empty or legacy generic placeholder (`"Belgesel Kanalı"`, `"Kanal Adı"`, `"YouTube Kanalı"`, etc.)
- *   automatically inherits the active project's real channel name on channel-branded cards
- *   (or whenever a legacy placeholder was stored in `customTitle`).
+ * - Custom non-placeholder user text (>= 2 chars) is always respected.
+ * - Empty, 1-char broken fragments, or legacy generic placeholders (`"Belgesel Kanalı"`, `"Kanal Adı"`,
+ *   `"YouTube Kanalı"`, etc.) automatically inherit the active project's real channel name on
+ *   channel-branded cards (or whenever a legacy placeholder was stored in `customTitle`).
  */
 export function resolveYoutubeCtaDisplayTitle(
   placement: Pick<YoutubeCtaPlacement, 'variantId' | 'customTitle'>,
@@ -304,8 +314,9 @@ export function resolveYoutubeCtaDisplayTitle(
   const rawCustom = String(placement.customTitle || '').trim();
   const realChannel = resolveYoutubeCtaChannelName(channelName, '');
   const customIsPlaceholder = isGenericCtaChannelPlaceholder(rawCustom);
+  const customIsValid = rawCustom.length >= 2 && !customIsPlaceholder;
 
-  if (rawCustom && !customIsPlaceholder) {
+  if (customIsValid) {
     return rawCustom;
   }
   if (isChannelBrandedCtaVariant(meta.id) || customIsPlaceholder) {
