@@ -4610,6 +4610,13 @@ export function isAutopilotCancelledError(err: unknown): err is AutopilotCancell
   return anyErr.code === 'AUTOPILOT_CANCELLED';
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (!err) return false;
+  if (isAutopilotCancelledError(err)) return true;
+  const anyErr = err as { name?: string; code?: string };
+  return anyErr.name === 'AbortError' || anyErr.code === 'ABORT_ERR';
+}
+
 function parseErrorStatus(err: unknown): {
   httpStatus: number;
   upstreamStatus: number;
@@ -6119,6 +6126,56 @@ export async function callOpenAiCompatibleChat(params: {
 
 export const HYDROGEN_FAST_FAILOVER_SHORT_MS = 55_000;
 export const HYDROGEN_FAST_FAILOVER_LONG_MS = 110_000;
+export const DEFAULT_GEMINI_ATTEMPT_TIMEOUT_SHORT_MS = 65_000;
+export const DEFAULT_GEMINI_ATTEMPT_TIMEOUT_LONG_MS = 150_000;
+
+export function resolveEffectiveGeminiAttemptTimeoutMs(options: {
+  canUseHydrogenFastFailover: boolean;
+  hydrogenFastFailoverMs?: number;
+  geminiTimeoutMs?: number;
+}): {
+  effectiveAttemptTimeoutMs: number;
+  resolvedFastFailoverMs?: number;
+  isFastHydrogenTimeoutActive: boolean;
+} {
+  const resolvedFastFailoverMs = options.canUseHydrogenFastFailover
+    ? typeof options.hydrogenFastFailoverMs === 'number' &&
+      Number.isFinite(options.hydrogenFastFailoverMs) &&
+      options.hydrogenFastFailoverMs > 0
+      ? Math.round(options.hydrogenFastFailoverMs)
+      : HYDROGEN_FAST_FAILOVER_SHORT_MS
+    : undefined;
+  const explicitGeminiTimeoutMs =
+    typeof options.geminiTimeoutMs === 'number' &&
+    Number.isFinite(options.geminiTimeoutMs) &&
+    options.geminiTimeoutMs > 0
+      ? Math.round(options.geminiTimeoutMs)
+      : undefined;
+  const isLongTask =
+    typeof options.hydrogenFastFailoverMs === 'number' &&
+    Number.isFinite(options.hydrogenFastFailoverMs) &&
+    options.hydrogenFastFailoverMs >= HYDROGEN_FAST_FAILOVER_LONG_MS;
+  const defaultAttemptTimeoutMs = isLongTask
+    ? DEFAULT_GEMINI_ATTEMPT_TIMEOUT_LONG_MS
+    : DEFAULT_GEMINI_ATTEMPT_TIMEOUT_SHORT_MS;
+  const effectiveAttemptTimeoutMs =
+    typeof resolvedFastFailoverMs === 'number' && typeof explicitGeminiTimeoutMs === 'number'
+      ? Math.min(explicitGeminiTimeoutMs, resolvedFastFailoverMs)
+      : typeof resolvedFastFailoverMs === 'number'
+        ? resolvedFastFailoverMs
+        : typeof explicitGeminiTimeoutMs === 'number'
+          ? explicitGeminiTimeoutMs
+          : defaultAttemptTimeoutMs;
+  const isFastHydrogenTimeoutActive =
+    options.canUseHydrogenFastFailover &&
+    typeof resolvedFastFailoverMs === 'number' &&
+    effectiveAttemptTimeoutMs === resolvedFastFailoverMs;
+  return {
+    effectiveAttemptTimeoutMs,
+    ...(typeof resolvedFastFailoverMs === 'number' ? { resolvedFastFailoverMs } : {}),
+    isFastHydrogenTimeoutActive,
+  };
+}
 
 interface GeminiFailoverCallParams {
   keyPool: string[];
@@ -6282,8 +6339,14 @@ export async function generateContentWithKeyAndModelFailover(
     true
   );
 
+  const makeExternalAbortError = (): AutopilotCancelledError => {
+    const abortErr = new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    abortErr.name = 'AbortError';
+    return abortErr;
+  };
+
   if (signal?.aborted) {
-    throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+    throw makeExternalAbortError();
   }
 
   const throwFlashApprovalRequired = (detailReason?: string): never => {
@@ -6519,7 +6582,7 @@ export async function generateContentWithKeyAndModelFailover(
 
   for (let mIdx = 0; mIdx < modelChain.length; mIdx++) {
     if (signal?.aborted) {
-      throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+      throw makeExternalAbortError();
     }
     const currentModel = modelChain[mIdx];
     const hasNextGeminiModel = mIdx + 1 < modelChain.length;
@@ -6591,42 +6654,31 @@ export async function generateContentWithKeyAndModelFailover(
 
     let primaryRetryableFailures = 0;
 
-    // v5.2.10: Smart fast timeout ONLY when `gemini-4-hydrogen` is active AND `gemini-3.8-flash`
-    // failover is allowed (`allowFlashFallback !== false`). If `allowFlashFallback === false`,
-    // this fast Flash transition NEVER triggers.
+    // v5.2.10 + v5.2.16:
+    // - Smart fast timeout (`55s` / `110s`) when `gemini-4-hydrogen` is active AND `gemini-3.8-flash`
+    //   failover is allowed (`allowFlashFallback !== false`).
+    // - Universal per-key attempt timeout shield (`65s` short / `150s` long) for ALL other Gemini
+    //   calls (`gemini-3.8-flash`, `gemini-4-helium`, or `gemini-4-hydrogen` with `allowFlashFallback: false`)
+    //   so no single API key can ever hang silently for 5+ minutes without advancing to `#k+1/N`.
     const nextGeminiModelForAttempt = hasNextGeminiModel ? modelChain[mIdx + 1] : '';
     const canUseHydrogenFastFailover =
       currentModel === 'gemini-4-hydrogen' &&
       allowFlashFallback &&
       hasNextGeminiModel &&
       isFlashModelName(nextGeminiModelForAttempt);
-    const resolvedFastFailoverMs = canUseHydrogenFastFailover
-      ? typeof hydrogenFastFailoverMs === 'number' &&
-        Number.isFinite(hydrogenFastFailoverMs) &&
-        hydrogenFastFailoverMs > 0
-        ? Math.round(hydrogenFastFailoverMs)
-        : HYDROGEN_FAST_FAILOVER_SHORT_MS
-      : undefined;
-    const explicitGeminiTimeoutMs =
-      typeof geminiTimeoutMs === 'number' &&
-      Number.isFinite(geminiTimeoutMs) &&
-      geminiTimeoutMs > 0
-        ? Math.round(geminiTimeoutMs)
-        : undefined;
-    const effectiveAttemptTimeoutMs =
-      typeof resolvedFastFailoverMs === 'number' && typeof explicitGeminiTimeoutMs === 'number'
-        ? Math.min(explicitGeminiTimeoutMs, resolvedFastFailoverMs)
-        : typeof resolvedFastFailoverMs === 'number'
-          ? resolvedFastFailoverMs
-          : explicitGeminiTimeoutMs;
-    const isFastHydrogenTimeoutActive =
-      canUseHydrogenFastFailover &&
-      typeof resolvedFastFailoverMs === 'number' &&
-      effectiveAttemptTimeoutMs === resolvedFastFailoverMs;
+    const {
+      effectiveAttemptTimeoutMs,
+      resolvedFastFailoverMs,
+      isFastHydrogenTimeoutActive,
+    } = resolveEffectiveGeminiAttemptTimeoutMs({
+      canUseHydrogenFastFailover,
+      hydrogenFastFailoverMs,
+      geminiTimeoutMs,
+    });
 
     for (let kStep = 0; kStep < keysToTry.length; kStep++) {
       if (signal?.aborted) {
-        throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+        throw makeExternalAbortError();
       }
       const entry = keysToTry[kStep];
       const keyIdx = entry.origIdx;
@@ -6674,11 +6726,17 @@ export async function generateContentWithKeyAndModelFailover(
             }
           }
 
-          const timeoutSecDisplay = Math.max(1, Math.round(effectiveAttemptTimeoutMs! / 1000));
+          const timeoutSecDisplay = Math.max(1, Math.round(effectiveAttemptTimeoutMs / 1000));
           const makeTimeoutErr = () => {
             const timeoutErr = new Error(
               `${currentModel} isteği ${timeoutSecDisplay}sn içinde yanıt vermedi (timeout)`
-            ) as Error & { isHydrogenFastTimeout?: boolean };
+            ) as Error & {
+              isHydrogenFastTimeout?: boolean;
+              isGeminiAttemptTimeout?: boolean;
+              attemptTimeoutSec?: number;
+            };
+            timeoutErr.isGeminiAttemptTimeout = true;
+            timeoutErr.attemptTimeoutSec = timeoutSecDisplay;
             if (isFastHydrogenTimeoutActive) {
               timeoutErr.isHydrogenFastTimeout = true;
             }
@@ -6686,8 +6744,26 @@ export async function generateContentWithKeyAndModelFailover(
           };
 
           let timerId: ReturnType<typeof setTimeout> | null = null;
+          let rejectOnParentAbort: (() => void) | null = null;
           const timeoutPromise = new Promise<never>((_, reject) => {
+            if (signal?.aborted) {
+              attemptCtrl.abort();
+              reject(makeExternalAbortError());
+              return;
+            }
+            rejectOnParentAbort = () => {
+              attemptCtrl.abort();
+              reject(makeExternalAbortError());
+            };
+            if (signal) {
+              signal.addEventListener('abort', rejectOnParentAbort, { once: true });
+            }
             timerId = setTimeout(() => {
+              if (signal?.aborted) {
+                attemptCtrl.abort();
+                reject(makeExternalAbortError());
+                return;
+              }
               timedOut = true;
               attemptCtrl.abort();
               reject(makeTimeoutErr());
@@ -6717,21 +6793,38 @@ export async function generateContentWithKeyAndModelFailover(
             });
           };
 
+          let underlyingPromise: Promise<
+            Awaited<ReturnType<GoogleGenAI['models']['generateContent']>>
+          >;
           try {
-            return await Promise.race([runUnderlyingCall(), timeoutPromise]);
+            underlyingPromise = Promise.resolve(runUnderlyingCall());
+          } catch (syncErr) {
+            underlyingPromise = Promise.reject(syncErr);
+          }
+
+          try {
+            return await Promise.race([underlyingPromise, timeoutPromise]);
           } catch (innerErr) {
-            if (timedOut && !signal?.aborted) {
+            if (signal?.aborted) {
+              throw makeExternalAbortError();
+            }
+            if (timedOut) {
               throw makeTimeoutErr();
             }
             throw innerErr;
           } finally {
             if (timerId !== null) clearTimeout(timerId);
-            if (signal) signal.removeEventListener('abort', onParentAbort);
+            if (signal) {
+              signal.removeEventListener('abort', onParentAbort);
+              if (rejectOnParentAbort) {
+                signal.removeEventListener('abort', rejectOnParentAbort);
+              }
+            }
           }
         };
         const response = await callGemini();
         if (signal?.aborted) {
-          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+          throw makeExternalAbortError();
         }
         // Advance round-robin cursor so subsequent calls spread load across all active keys
         geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
@@ -6761,7 +6854,7 @@ export async function generateContentWithKeyAndModelFailover(
         };
       } catch (err) {
         if (isAutopilotCancelledError(err) || signal?.aborted) {
-          throw new AutopilotCancelledError('Otopilot kullanıcı tarafından iptal edildi.');
+          throw makeExternalAbortError();
         }
         lastErr = err;
         const isHydrogenFastTimeout = Boolean(
@@ -6785,6 +6878,72 @@ export async function generateContentWithKeyAndModelFailover(
               fallbackReason,
             },
           });
+          break;
+        }
+
+        const isGeminiAttemptTimeout = Boolean(
+          (err as { isGeminiAttemptTimeout?: boolean } | null)?.isGeminiAttemptTimeout
+        );
+        if (isGeminiAttemptTimeout) {
+          hadRetryableOrBusyFailure = true;
+          geminiKeyRoundRobinCursor = (keyIdx + 1) % keyPool.length;
+          const timeoutSecDisplay =
+            (err as { attemptTimeoutSec?: number } | null)?.attemptTimeoutSec ||
+            Math.max(1, Math.round(effectiveAttemptTimeoutMs / 1000));
+          const hasAnotherKeyTry = kStep + 1 < keysToTry.length;
+          const hasAnotherModel = mIdx + 1 < modelChain.length;
+
+          if (hasAnotherKeyTry) {
+            studioLogger.warn(
+              label,
+              `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} ${timeoutSecDisplay}sn yanıt vermedi (timeout) → sonraki anahtar deneniyor`,
+              {
+                provider: 'gemini',
+                model: currentModel,
+                key: `#${keyIdx + 1}/${keyPool.length}`,
+              }
+            );
+            continue;
+          }
+
+          fallbackFrom = fallbackFrom || currentModel;
+          fallbackReason = `${currentModel} ${timeoutSecDisplay}sn timeout`;
+          if (hasAnotherModel) {
+            const nextModel = modelChain[mIdx + 1];
+            studioLogger.warn(
+              label,
+              `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} ${timeoutSecDisplay}sn yanıt vermedi (timeout) → yedek model '${nextModel}' deneniyor`,
+              {
+                provider: 'gemini',
+                model: currentModel,
+                key: `#${keyIdx + 1}/${keyPool.length}`,
+                fallbackFrom,
+                fallbackReason,
+              }
+            );
+          } else if (useGeminiThenCustomFallback && !customFallbackAlreadyTried) {
+            studioLogger.warn(
+              label,
+              `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} ${timeoutSecDisplay}sn yanıt vermedi (timeout) → son kale Colab (${llmConfig!.customModel}) deneniyor`,
+              {
+                provider: 'gemini',
+                model: currentModel,
+                key: `#${keyIdx + 1}/${keyPool.length}`,
+                fallbackFrom,
+                fallbackReason,
+              }
+            );
+          } else {
+            studioLogger.warn(
+              label,
+              `${currentModel} · Anahtar #${keyIdx + 1}/${keyPool.length} ${timeoutSecDisplay}sn yanıt vermedi (timeout) (sonraki anahtar yok)`,
+              {
+                provider: 'gemini',
+                model: currentModel,
+                key: `#${keyIdx + 1}/${keyPool.length}`,
+              }
+            );
+          }
           break;
         }
 
@@ -21811,6 +21970,23 @@ KURALLAR:
   });
 
   app.post('/api/media/auto-classify-intake', async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    const abortOnDisconnect = () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    };
+    req.on('aborted', abortOnDisconnect);
+    req.on('close', () => {
+      if (req.destroyed && !res.writableEnded) abortOnDisconnect();
+    });
+    res.on('close', abortOnDisconnect);
+    let cancelLogged = false;
+    const logIntakeCancelOnce = () => {
+      if (cancelLogged) return;
+      cancelLogged = true;
+      studioLogger.warn('POST /api/media/auto-classify-intake', 'Kullanıcı tarafından durduruldu');
+    };
     try {
       const body = (req.body || {}) as {
         maxItems?: unknown;
@@ -21830,17 +22006,10 @@ KURALLAR:
             .slice(0, 500)
         : undefined;
 
-      const abortController = new AbortController();
-      const abortOnDisconnect = () => {
-        if (!res.writableEnded && !abortController.signal.aborted) {
-          abortController.abort();
-        }
-      };
-      req.on('aborted', abortOnDisconnect);
-      req.on('close', () => {
-        if (req.destroyed && !res.writableEnded) abortOnDisconnect();
-      });
-      res.on('close', abortOnDisconnect);
+      studioLogger.info(
+        'POST /api/media/auto-classify-intake',
+        `Başladı (maxItems=${maxItems ?? 'tümü'} · includeManualReview=${includeManualReview})`
+      );
       const { libraryRoot, extraIntakeDirs } = resolveMediaIntakeTargets();
       const { llmInvoker, visionInvoker } = await buildStrictMediaIntakeInvokers(
         req,
@@ -21859,23 +22028,31 @@ KURALLAR:
         signal: abortController.signal,
       });
 
-      studioLogger.log({
-        tag: 'API-OK',
-        level: 'info',
-        category: 'POST /api/media/auto-classify-intake',
-        message: `Otonom tasnif sonucu: status=${result.status}, processed=${result.processed}, moved=${result.moved}, deduplicated=${result.deduplicated}, manualReview=${result.manualReviewNeeded}, remaining=${result.remainingPendingCount}`,
-        context: {
-          model: result.modelUsed || undefined,
-          deferredLlmOffline: result.deferredLlmOffline,
-          maxItems,
-          includeManualReview,
-        },
-      });
+      if ((result as { aborted?: boolean }).aborted === true || abortController.signal.aborted) {
+        logIntakeCancelOnce();
+      } else {
+        studioLogger.log({
+          tag: 'API-OK',
+          level: 'info',
+          category: 'POST /api/media/auto-classify-intake',
+          message: `Otonom tasnif sonucu: status=${result.status}, processed=${result.processed}, moved=${result.moved}, deduplicated=${result.deduplicated}, manualReview=${result.manualReviewNeeded}, remaining=${result.remainingPendingCount}`,
+          context: {
+            model: result.modelUsed || undefined,
+            deferredLlmOffline: result.deferredLlmOffline,
+            maxItems,
+            includeManualReview,
+          },
+        });
+      }
 
       if (!res.writableEnded) {
         res.json(result);
       }
     } catch (err) {
+      if (isAbortLikeError(err) || abortController.signal.aborted) {
+        logIntakeCancelOnce();
+        return;
+      }
       if (res.writableEnded) return;
       const msg =
         err instanceof Error ? err.message : 'Otonom medya tasnifi sırasında hata oluştu.';
@@ -22402,6 +22579,12 @@ KURALLAR:
   app.post('/api/archive/items/clean-names', async (req: Request, res: Response) => {
     const abortController = new AbortController();
     attachRequestDisconnectAbort(req, res, abortController);
+    let cancelLogged = false;
+    const logCleanCancelOnce = () => {
+      if (cancelLogged) return;
+      cancelLogged = true;
+      studioLogger.warn('POST /api/archive/items/clean-names', 'Kullanıcı tarafından durduruldu');
+    };
     try {
       const body = (req.body || {}) as {
         ids?: unknown;
@@ -22430,6 +22613,12 @@ KURALLAR:
             )
         : [];
 
+      const countDesc = requestedIds.length > 0 ? `${requestedIds.length} öğe` : `${maxItems} öğe`;
+      studioLogger.info(
+        'POST /api/archive/items/clean-names',
+        `Başladı (${countDesc} · useLlm=${useLlm})`
+      );
+
       const invokers = useLlm
         ? await buildStrictMediaIntakeInvokers(req, abortController.signal)
         : undefined;
@@ -22446,6 +22635,10 @@ KURALLAR:
         parseJsonArray: parseJsonArrayFromLlmResponse,
         signal: abortController.signal,
       });
+
+      if (cleaned.aborted === true || abortController.signal.aborted) {
+        logCleanCancelOnce();
+      }
 
       if (cleaned.errors.length > 0) {
         studioLogger.warn(
@@ -22473,7 +22666,11 @@ KURALLAR:
         });
       }
     } catch (err) {
-      if (abortController.signal.aborted || res.writableEnded) return;
+      if (isAbortLikeError(err) || abortController.signal.aborted) {
+        logCleanCancelOnce();
+        return;
+      }
+      if (res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Arşiv isim temizleme başarısız oldu.';
       console.error('[POST /api/archive/items/clean-names] error:', msg);
       res.status(500).json({ error: msg });
@@ -22587,6 +22784,12 @@ KURALLAR:
   app.post('/api/archive/items/deep-audit', async (req: Request, res: Response) => {
     const abortController = new AbortController();
     attachRequestDisconnectAbort(req, res, abortController);
+    let cancelLogged = false;
+    const logDeepAuditCancelOnce = () => {
+      if (cancelLogged) return;
+      cancelLogged = true;
+      studioLogger.warn('POST /api/archive/items/deep-audit', 'Kullanıcı tarafından durduruldu');
+    };
     try {
       const body = (req.body || {}) as {
         category?: unknown;
@@ -22604,6 +22807,11 @@ KURALLAR:
           ? Math.max(0, Math.min(25, Math.floor(rawMax)))
           : 6;
 
+      studioLogger.info(
+        'POST /api/archive/items/deep-audit',
+        `Başladı (${maxItems} öğe · ${category ? `kategori=${category}` : 'tüm arşiv'} · onlyUnaudited=${onlyUnaudited}${resetAuditMarks ? ' · resetAuditMarks=true' : ''})`
+      );
+
       const invokers = await buildStrictMediaIntakeInvokers(req, abortController.signal);
       const result = await runDeepArchiveAudit({
         mediaLibraryRoot: ARCHIVE_ROOT_DIR,
@@ -22616,11 +22824,18 @@ KURALLAR:
         parseJsonArray: parseJsonArrayFromLlmResponse,
         signal: abortController.signal,
       });
+      if ((result as { aborted?: boolean }).aborted === true || abortController.signal.aborted) {
+        logDeepAuditCancelOnce();
+      }
       if (!res.writableEnded) {
         res.json(result);
       }
     } catch (err) {
-      if (abortController.signal.aborted || res.writableEnded) return;
+      if (isAbortLikeError(err) || abortController.signal.aborted) {
+        logDeepAuditCancelOnce();
+        return;
+      }
+      if (res.writableEnded) return;
       const msg = err instanceof Error ? err.message : 'Derin isim ve görsel denetimi başarısız oldu.';
       console.error('[POST /api/archive/items/deep-audit] error:', msg);
       res.status(500).json({ error: msg });

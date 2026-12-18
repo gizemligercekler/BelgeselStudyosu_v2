@@ -387,6 +387,10 @@ export class StudioLogger {
     });
   }
 
+  public info(category: string, message: string, context?: Record<string, unknown>): StudioLogEntry {
+    return this.log({ tag: 'API-OK', level: 'info', category, message, context });
+  }
+
   public warn(category: string, message: string, context?: Record<string, unknown>): StudioLogEntry {
     return this.log({ tag: 'UYARI', level: 'warn', category, message, context });
   }
