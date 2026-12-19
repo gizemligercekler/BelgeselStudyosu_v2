@@ -102,6 +102,7 @@ import {
   isValidRealCtaChannelName,
   pickFirstRealCtaChannelName,
 } from '../utils/youtubeCtaCatalog';
+import { formatYouTubeChapters } from '../utils/youtubeChapters';
 import {
   analyzePacingRadarApi,
   buildProjectAudioUrl,
@@ -422,7 +423,36 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
   const [musicPromptModelUsed, setMusicPromptModelUsed] = useState<string | null>(null);
   const [musicPromptError, setMusicPromptError] = useState<string | null>(null);
   const [musicResultCopied, setMusicResultCopied] = useState(false);
+  const [copiedYouTubeChapters, setCopiedYouTubeChapters] = useState(false);
   const musicPromptAbortRef = useRef<AbortController | null>(null);
+
+  // v5.2.21: 0-Quota 1-click YouTube Chapter Timestamps (`00:00 Giriş`, `01:42 ...`)
+  const youtubeChaptersResult = useMemo(
+    () =>
+      formatYouTubeChapters(scenes, {
+        chapterTitles,
+        totalDurationSec: totalAudioDuration,
+      }),
+    [scenes, chapterTitles, totalAudioDuration]
+  );
+  const hasYouTubeChaptersToCopy =
+    chapterTitles.length > 0 || youtubeChaptersResult.chapters.length >= 2;
+
+  const handleCopyYouTubeChapters = async () => {
+    if (!hasYouTubeChaptersToCopy || !youtubeChaptersResult.text) return;
+    const copied = await copyMusicText(youtubeChaptersResult.text);
+    if (copied) {
+      setCopiedYouTubeChapters(true);
+      window.setTimeout(() => setCopiedYouTubeChapters(false), 2000);
+      notifySuccess(
+        'YouTube Bölümleri Kopyalandı',
+        `${youtubeChaptersResult.chapters.length} bölüm zaman damgası panoya kopyalandı.`
+      );
+      logAction('youtube_chapters_copied', `count=${youtubeChaptersResult.chapters.length}`);
+    } else {
+      notifyError('Kopyalama Hatası', 'Panoya erişilemedi; tarayıcı iznini kontrol edin.');
+    }
+  };
 
   const defaultMusicTopic = useMemo(() => {
     const cleanedSlug = String(projectSlug || '')
@@ -2320,6 +2350,23 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {hasYouTubeChaptersToCopy && (
+            <button
+              type="button"
+              onClick={() => void handleCopyYouTubeChapters()}
+              title={`YouTube açıklamasına yapıştırılacak ${youtubeChaptersResult.chapters.length} bölüm zaman damgasını tek tıkla kopyala (00:00 Giriş...)`}
+              className="flex shrink-0 items-center gap-1.5 rounded-md border border-white/[0.12] bg-[#131924] px-3 py-2 text-xs font-medium text-[#E2E8F0] transition-colors hover:border-[#D99B26]/50 hover:bg-[#1A2230] hover:text-[#FEF0C7]"
+            >
+              {copiedYouTubeChapters ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Kopyalandı</span>
+                </>
+              ) : (
+                <span>⏱️ YouTube Bölümleri</span>
+              )}
+            </button>
+          )}
           {onOpenYoutubePackager && (
             <button
               type="button"
@@ -3649,7 +3696,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                     type="button"
                     disabled={isLocalRenderRunning}
                     onClick={openMusicPromptModal}
-                    title="Lyria / Suno / Udio için belgesele özel enstrümantal fon müziği promptu üret"
+                    title="Lyria 4 / Lyria 3.5 / Suno / Udio için belgesele özel enstrümantal fon müziği promptu üret"
                     className="flex items-center gap-1 rounded-md border border-[#D99B26]/45 bg-[#D99B26]/12 px-2.5 py-1 text-xs font-medium text-[#FDE68A] transition-colors hover:bg-[#D99B26]/22 disabled:opacity-50"
                   >
                     <span aria-hidden="true">🎼</span>
@@ -5510,7 +5557,7 @@ export const Step3Export: React.FC<Step3ExportProps> = ({
                 <span className="text-base" aria-hidden="true">🎼</span>
                 <div>
                   <h3 className="text-sm font-semibold text-[#F1F5F9]">
-                    Belgesel Fon Müziği Promptu (Lyria / Suno / Udio)
+                    Belgesel Fon Müziği Promptu (Lyria 4 / Lyria 3.5 / Suno / Udio)
                   </h3>
                   <p className="text-[11px] text-[#94A3B8]">
                     Sözsüz · 200Hz–4kHz anlatıcı korumalı · -24 dB &amp; Chapter Swell (+5 dB) uyumlu 2 tema

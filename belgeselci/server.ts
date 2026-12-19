@@ -74,6 +74,8 @@ import type {
   TranscriptSegment,
 } from './src/types/editor.ts';
 import { scoreAndNormalizeScenePlan } from './server/preFlightPlanScorer.ts';
+import { applySceneRetentionGuard } from './server/sceneRetentionGuard.ts';
+import { applyModelCalibrationToGeminiConfig } from './server/llmRoleCalibration.ts';
 import {
   normalizePlannedVisualFxList,
   reconcilePlannedEffectsWithStockMeta,
@@ -4728,7 +4730,7 @@ function parseErrorStatus(err: unknown): {
     friendlyTr =
       `Seçili Gemini modeli şu an geçici olarak yoğun (${upstreamStatus} ${code || 'UNAVAILABLE'}). Kısa beklemenin ardından otomatik yeniden denenecek; sorun sürerse Ayarlar'dan farklı bir model deneyebilirsiniz.`;
   } else if (upstreamStatus === 404) {
-    friendlyTr = `Seçili model bu uç noktada bulunamadı (404). Ayarlar'dan model adını kontrol edin (örn. gemini-3.8-flash veya gemini-4-hydrogen). Detay: ${cleanMsg}`;
+    friendlyTr = `Seçili model bu uç noktada bulunamadı (404). Ayarlar'dan model adını kontrol edin (örn. gemini-4-helium, gemini-4-hydrogen veya gemini-3.8-flash). Detay: ${cleanMsg}`;
   } else if (upstreamStatus === 403 || upstreamStatus === 401 || /API_KEY_INVALID/i.test(cleanMsg)) {
     friendlyTr =
       'Gemini API anahtarı geçersiz veya yetkisiz. Ayarlar penceresindeki anahtarı veya sunucu yapılandırmasını kontrol edin.';
@@ -6314,8 +6316,8 @@ export function buildRoundRobinKeyOrder(
  * - On `503 UNAVAILABLE` (or transient 502/504), rotates to the next available key with
  *   brief pacing.
  * - If all keys remain overloaded/rate-limited on the current model, automatically falls back
- *   through the smart v5.2.9 chain: `gemini-4-hydrogen` -> `gemini-3.8-flash` (when
- *   `allowFlashFallback !== false`) -> `Colab (qwen4:latest)`. `gemini-3.1-flash-lite` is
+ *   through the smart 4-tier chain: `gemini-4-helium` -> `gemini-4-hydrogen` -> `gemini-3.8-flash`
+ *   (when `allowFlashFallback !== false`) -> `Colab (qwen4:latest)`. `gemini-3.1-flash-lite` is
  *   NEVER included in automatic failover.
  */
 export async function generateContentWithKeyAndModelFailover(
@@ -6349,9 +6351,9 @@ export async function generateContentWithKeyAndModelFailover(
     _testHooks,
   } = params;
 
-  // v5.2.9: Default `true` (Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest).
+  // v5.2.19+: Default `true` (Helium -> Hydrogen -> gemini-3.8-flash -> Colab qwen4:latest).
   // Explicit `false` in params OR SettingsModal (`llmConfig.allowFlashFallback === false`)
-  // strictly blocks ALL Flash models and falls straight back to Colab / 0-LLM.
+  // strictly blocks ALL Flash models and falls straight back to Helium -> Hydrogen -> Colab / 0-LLM.
   const allowFlashFallback = resolveAllowFlashFallback(
     params.allowFlashFallback,
     llmConfig?.allowFlashFallback,
@@ -6370,18 +6372,18 @@ export async function generateContentWithKeyAndModelFailover(
 
   const throwFlashApprovalRequired = (detailReason?: string): never => {
     const logLine =
-      '[UYARI] Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.';
+      '[UYARI] Helium/Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.';
     console.warn(logLine);
     studioLogger.warn(
       label,
-      'Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.',
+      'Helium/Hydrogen ve Colab şu an meşgul; kullanıcı onayı olmadan Flash kullanılmadı.',
       {
         ...(detailReason ? { detail: detailReason.slice(0, 180) } : {}),
         provider: llmConfig?.provider || 'gemini',
       }
     );
     throw new FlashApprovalRequiredError(
-      'Hem Gemini Hydrogen hem Colab şu an meşgul/ulaşılamıyor. Sistem sizin izniniz olmadan Flash modeline geçmedi.',
+      'Hem Gemini Helium/Hydrogen hem Colab şu an meşgul/ulaşılamıyor. Sistem sizin izniniz olmadan Flash modeline geçmedi.',
       detailReason
     );
   };
@@ -6483,7 +6485,7 @@ export async function generateContentWithKeyAndModelFailover(
     };
   };
 
-  // Central LLM Router: support Colab / Ollama / vLLM (OpenAI-compatible) directly or with Gemini Hydrogen fallback
+  // Central LLM Router: support Colab / Ollama / vLLM (OpenAI-compatible) directly or with Gemini Helium/Hydrogen fallback
   if (
     llmConfig &&
     (llmConfig.provider === 'custom_openai' ||
@@ -6614,8 +6616,8 @@ export async function generateContentWithKeyAndModelFailover(
     // Prefer only ready keys when at least one ready key exists; otherwise:
     // - On primary non-flash model (mIdx === 0) with a fallback (gemini-3.8-flash or Colab),
     //   skip hammering cooling keys and advance straight to the next fallback!
-    // - On secondary Gemini fallback (e.g. gemini-3.8-flash), try up to 2 keys even if Hydrogen
-    //   cooled them, since 429 limits can be model-specific.
+    // - On secondary Gemini fallback (e.g. gemini-4-hydrogen / gemini-3.8-flash), try up to 2 keys even if
+    //   the primary model cooled them, since 429 limits can be model-specific.
     const readyKeys = orderedKeys.filter((k) => !k.onCooldown && !invalidKeyIndices.has(k.origIdx));
     const allKeysOnCooldown = readyKeys.length === 0 && orderedKeys.some((k) => k.onCooldown);
     const baseKeysToTry =
@@ -6629,7 +6631,7 @@ export async function generateContentWithKeyAndModelFailover(
           : orderedKeys
               .filter((k) => !invalidKeyIndices.has(k.origIdx))
               .slice(0, Math.min(2, orderedKeys.length));
-    // On primary Hydrogen when a fallback exists (gemini-3.8-flash or Colab), cap ready-key retries to 3
+    // On primary Helium/Hydrogen when a fallback exists (Hydrogen / Flash 3.8 / Colab), cap ready-key retries to 3
     // so failover stays snappy instead of stalling on a busy primary model.
     const keysToTry =
       mIdx === 0 &&
@@ -6711,6 +6713,9 @@ export async function generateContentWithKeyAndModelFailover(
 
       try {
         const callGemini = async () => {
+          // v5.2.21: 3-Model Role Calibration — appends sharp quality shield only when tier-3
+          // `gemini-3.8-flash` runs with a `systemInstruction`; 0 overhead for Helium & Hydrogen.
+          const calibratedConfig = applyModelCalibrationToGeminiConfig(config, currentModel);
           const hasPerCallTimeout =
             typeof effectiveAttemptTimeoutMs === 'number' &&
             Number.isFinite(effectiveAttemptTimeoutMs) &&
@@ -6722,14 +6727,14 @@ export async function generateContentWithKeyAndModelFailover(
                 apiKey,
                 model: currentModel,
                 contents,
-                ...(config ? { config } : {}),
+                ...(calibratedConfig ? { config: calibratedConfig } : {}),
                 ...(signal ? { signal } : {}),
               });
             }
             const ai = createGenAIClient(apiKey);
             const effectiveConfig = signal
-              ? ({ ...(config || {}), abortSignal: signal } as typeof config)
-              : config;
+              ? ({ ...(calibratedConfig || {}), abortSignal: signal } as typeof config)
+              : calibratedConfig;
             return await ai.models.generateContent({
               model: currentModel,
               contents,
@@ -6793,7 +6798,7 @@ export async function generateContentWithKeyAndModelFailover(
           });
 
           const effectiveConfig = {
-            ...(config || {}),
+            ...(calibratedConfig || {}),
             abortSignal: attemptCtrl.signal,
           } as typeof config;
 
@@ -6803,7 +6808,7 @@ export async function generateContentWithKeyAndModelFailover(
                 apiKey,
                 model: currentModel,
                 contents,
-                ...(config ? { config } : {}),
+                ...(calibratedConfig ? { config: calibratedConfig } : {}),
                 signal: attemptCtrl.signal,
               });
             }
@@ -8400,8 +8405,8 @@ async function loadArchiveCandidateVisualPayload(params: {
 }
 
 /**
- * v5.2.15 — Real pixel-level Vision gate for local archive selections (images + video middle frame).
- * Uses the active CuratorLlmInvoker (`gemini-4-hydrogen` -> `gemini-3.8-flash` -> `Colab qwen4`).
+ * v5.2.15 + v5.2.21 — Real pixel-level Vision gate for local archive selections (images + video middle frame).
+ * Uses the active CuratorLlmInvoker (`gemini-4-helium` -> `gemini-4-hydrogen` -> `gemini-3.8-flash` -> `Colab qwen4`).
  */
 export async function verifySelectedArchiveMediaWithVision(params: {
   scene: ArchiveCuratorSceneInput;
@@ -19952,13 +19957,27 @@ ${enrichPayloadText}`;
         console.log(`[/${logLabel}] Pre-Flight v5.0.0: ${preFlight.summary.summaryTr}`);
       }
 
+      // v5.2.21: 0-Quota Deterministic YouTube 2026 Retention & Anti-Monotoni Post-Validator
+      const retentionGuarded = applySceneRetentionGuard(preFlight.scenes);
+      const retentionReport = retentionGuarded.retentionReport;
+      if (
+        retentionReport.cameraDiversifiedCount > 0 ||
+        retentionReport.duplicateTemplateIndices.length > 0 ||
+        retentionReport.warnings.length > 0
+      ) {
+        console.log(
+          `[/${logLabel}] Retention Guard v5.2.21: hookScore=${retentionReport.hookScore}/100 · ilk45s=${retentionReport.first45sSceneCount} sahne (max ${retentionReport.first45sMaxSceneSec}s) · kameraÇeşit=${retentionReport.cameraDiversifiedCount} · uyarı=${retentionReport.warnings.length}`
+        );
+      }
+
       return {
-        scenes: preFlight.scenes,
+        scenes: retentionGuarded.scenes,
         modelUsed: mainModelUsed,
         isHybridMode,
         editorialAdjustments,
         megaScenesReplannedCount,
         preFlightSummary: preFlight.summary,
+        retentionReport,
       };
   };
 
@@ -20095,6 +20114,7 @@ ${enrichPayloadText}`;
         ...(result.megaScenesReplannedCount > 0
           ? { megaScenesReplannedCount: result.megaScenesReplannedCount }
           : {}),
+        ...(result.retentionReport ? { retentionReport: result.retentionReport } : {}),
       });
     } catch (err) {
       const failedPlanJobId =
@@ -22800,8 +22820,8 @@ KURALLAR:
     }
   });
 
-  // v5.0.5 + v5.2.15 — Fast, abort-aware Clean Turkish archive naming & broken name cleanup shield
-  // Priority: gemini-4-hydrogen -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4 -> deterministic 0-LLM fallback
+  // v5.0.5 + v5.2.15 + v5.2.21 — Fast, abort-aware Clean Turkish archive naming & broken name cleanup shield
+  // Priority: gemini-4-helium -> gemini-4-hydrogen -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4 -> deterministic 0-LLM fallback
   app.post('/api/archive/items/clean-names', async (req: Request, res: Response) => {
     const abortController = new AbortController();
     attachRequestDisconnectAbort(req, res, abortController);
@@ -23005,8 +23025,8 @@ KURALLAR:
     }
   });
 
-  // v5.2.11 — Optional Resumable Deep Archive Audit (`deepAuditedAt` / Vision + Iconography + 10-Category Lock)
-  // LLM route: gemini-4-hydrogen (55s fast timeout) -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4
+  // v5.2.11 + v5.2.21 — Optional Resumable Deep Archive Audit (`deepAuditedAt` / Vision + Iconography + 10-Category Lock)
+  // LLM route: gemini-4-helium (55s fast timeout) -> gemini-4-hydrogen -> gemini-3.8-flash (if allowFlashFallback !== false) -> Colab qwen4
   app.post('/api/archive/items/deep-audit', async (req: Request, res: Response) => {
     const abortController = new AbortController();
     attachRequestDisconnectAbort(req, res, abortController);

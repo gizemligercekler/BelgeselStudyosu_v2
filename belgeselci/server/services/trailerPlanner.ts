@@ -1115,7 +1115,7 @@ export async function generateTrailerPlan(params: GenerateTrailerPlanParams): Pr
           generatedAt: new Date().toISOString(),
           projectSlug: params.projectSlug,
           projectTitle,
-          modelUsed: llmRes.modelUsed || 'gemini-4-hydrogen',
+          modelUsed: llmRes.modelUsed || 'gemini-4-helium',
           usedLlm: true,
           totalDurationSec: round2(balanced.reduce((s, it) => s + it.durationSec, 0)),
           actSummary: summarizeTrailerActs(balanced),

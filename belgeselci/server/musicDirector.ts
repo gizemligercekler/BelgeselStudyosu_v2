@@ -2,7 +2,7 @@ import { loadHarness } from './harnessLoader.ts';
 
 /**
  * Mandatory guardrail: Music Director NEVER silently falls back to Flash models.
- * Route is strictly `gemini-4-hydrogen` -> `Colab qwen4:latest`.
+ * Route is strictly `gemini-4-helium` -> `gemini-4-hydrogen` -> `Colab qwen4:latest`.
  */
 export const MUSIC_DIRECTOR_ALLOW_FLASH_FALLBACK = false as const;
 
@@ -108,7 +108,7 @@ export function buildMusicDirectorPrompt(
     '## BELGESEL FON MÜZİĞİ SİPARİŞ PARAMETRELERİ',
     `- Belgesel Başlığı / Konu: ${projectTitle}`,
     `- Dönem / Coğrafya / Etnisite Notu: ${eraEthnicityNote || 'Konudan ve bağlamdan otomatik tespit et'}`,
-    '- Hedef Müzik Motorları: Lyria / Suno / Udio (doğrudan yapıştırılabilir 2 ayrı enstrümantal tema)',
+    '- Hedef Müzik Motorları: Lyria 4 / Lyria 3.5 / Suno / Udio (doğrudan yapıştırılabilir 2 ayrı enstrümantal tema)',
     '- Broadcast Miksaj Hedefi: Sözsüz/enstrümantal, 200Hz–4kHz konuşma alanı temiz, -24 dB anlatıcı altında sıcak yatak, Chapter Swell (+5 dB) yükselişine uyumlu 2–3 dakikalık döngü dostu beste.',
   ];
 
@@ -137,7 +137,7 @@ export function buildMusicDirectorPrompt(
 
   paramLines.push(
     '',
-    'TESLİM TALİMATI: Yukarıdaki belgesel konusuna, dönemine ve coğrafyasına özel 2 farklı mood seçeneği üret (TEMA 1: Ana Atmosferik Tema, TEMA 2: Gerilim / Keşif Teması). Her tema için doğrudan Lyria/Suno/Udio\'ya yapıştırılabilir tek paragraf İngilizce enstrümantal prompt (kesinlikle sözsüz, 200Hz–4kHz konuşma dostu, -24 dB ve Chapter Swell +5 dB uyumlu, 2–3 dk döngü dostu) + 2 satırlık Türkçe enstrüman/BPM notu teslim et.'
+    'TESLİM TALİMATI: Yukarıdaki belgesel konusuna, dönemine ve coğrafyasına özel 2 farklı mood seçeneği üret (TEMA 1: Ana Atmosferik Tema, TEMA 2: Gerilim / Keşif Teması). Her tema için doğrudan Lyria 4 / Lyria 3.5 / Suno / Udio\'ya yapıştırılabilir tek paragraf İngilizce enstrümantal prompt (kesinlikle sözsüz, 200Hz–4kHz konuşma dostu, -24 dB ve Chapter Swell +5 dB uyumlu, 2–3 dk döngü dostu) + 2 satırlık Türkçe enstrüman/BPM notu teslim et.'
   );
 
   const prompt = `${harness}\n\n${paramLines.join('\n')}`.trim();
@@ -158,7 +158,7 @@ function stripWrappingCodeFence(raw: string): string {
 
 /**
  * Generates documentary music prompts inside the studio using the centralized LLM invoker.
- * Strictly enforces `allowFlashFallback: false` (`gemini-4-hydrogen` -> `Colab qwen4:latest` ONLY).
+ * Strictly enforces `allowFlashFallback: false` (`gemini-4-helium` -> `gemini-4-hydrogen` -> `Colab qwen4:latest` ONLY).
  */
 export async function generateMusicPromptWithAi(params: {
   input: MusicDirectorPromptInput;

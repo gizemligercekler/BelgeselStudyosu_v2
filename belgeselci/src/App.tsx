@@ -2204,7 +2204,7 @@ export default function App() {
 
       if (controller.signal.aborted) return;
 
-      const preferredAlignModel = settings.alignmentModel || 'gemini-4-hydrogen';
+      const preferredAlignModel = settings.alignmentModel || 'gemini-4-helium';
       setProgress({
         phase: 'aligning',
         currentChunk: 1,
@@ -2336,7 +2336,7 @@ export default function App() {
 
       const hydrogenSettings: EditorSettings = {
         ...settings,
-        alignmentModel: settings.alignmentModel || 'gemini-4-hydrogen',
+        alignmentModel: settings.alignmentModel || 'gemini-4-helium',
       };
 
       const { scenes: alignedScenes, modelUsed } = await alignImagesWithTranscript(
